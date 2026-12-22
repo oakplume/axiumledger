@@ -48,7 +48,7 @@ html_theme_options = {
     "icon_links": [
         {
             "name": "GitHub",
-            "url": "https://github.com/oakplume/verus-harness",
+            "url": "https://github.com/oakplume/axiumledger",
             "icon": "fa-brands fa-github",
             "type": "fontawesome",
         },

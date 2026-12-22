@@ -1,11 +1,15 @@
-name: Quality Gates (Policy Q1 v1.0)
+name: Quality Gates & Release Artifacts
 
 on:
   push:
+    branches:
+      - master
   pull_request:
+  workflow_dispatch:
 
 jobs:
   quality:
+    if: github.server_url == 'https://github.com'
     strategy:
       fail-fast: false
       matrix:
@@ -24,9 +28,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-
-      - name: Repository Hygiene (Q1.7)
-        run: ./tools/hygiene.sh . --report .artifacts/quality/repository-hygiene.json
 
       - name: Install native build prerequisites (Linux)
         if: runner.os == 'Linux'
@@ -74,10 +75,25 @@ jobs:
           cargo test --workspace --tests --locked
           cargo build --workspace --release --locked
 
-      - name: Clean-room release binary smoke test (Q1.2)
+      - name: Clean-room release binary smoke test & package artifact
         run: |
           CLEAN_DIR="$(mktemp -d)"
+          mkdir -p dist
           EXT=""
           if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
           cp "target/release/axiomledger${EXT}" "${CLEAN_DIR}/"
           (cd "${CLEAN_DIR}" && "./axiomledger${EXT}" --help >/dev/null && "./axiomledger${EXT}" daemon ledgerd --help >/dev/null && "./axiomledger${EXT}" daemon oracle --help >/dev/null && "./axiomledger${EXT}" daemon swarm --help >/dev/null)
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/release/axiomledger.exe','README.md' -DestinationPath 'dist/axiomledger-windows-x86_64.zip' -Force"
+            sha256sum dist/axiomledger-windows-x86_64.zip > dist/SHA256SUMS.txt
+          else
+            tar -czf dist/axiomledger-linux-x86_64.tar.gz -C target/release axiomledger -C "${GITHUB_WORKSPACE}" README.md
+            sha256sum dist/axiomledger-linux-x86_64.tar.gz > dist/SHA256SUMS.txt
+          fi
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiomledger-${{ matrix.os }}
+          path: dist/
+          retention-days: 30

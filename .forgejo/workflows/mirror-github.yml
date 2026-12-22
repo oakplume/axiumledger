@@ -1,4 +1,4 @@
-name: Mirror to GitHub
+name: Build Artifacts & Mirror to GitHub
 
 on:
   push:
@@ -7,6 +7,57 @@ on:
   workflow_dispatch:
 
 jobs:
+  build-artifacts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: https://github.com/actions/checkout@v4
+        with:
+          github-server-url: http://host.docker.internal:3000
+          fetch-depth: 0
+
+      - name: Install native & Python prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake build-essential curl ca-certificates git python3 python3-venv
+
+      - name: Install Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+
+      - name: Build release binary & run clean-room smoke test
+        run: |
+          set -eu
+          cargo build --workspace --release --locked
+          CLEAN_DIR="$(mktemp -d)"
+          cp target/release/axiomledger "${CLEAN_DIR}/"
+          (cd "${CLEAN_DIR}" && ./axiomledger --help >/dev/null && ./axiomledger daemon ledgerd --help >/dev/null && ./axiomledger daemon oracle --help >/dev/null && ./axiomledger daemon swarm --help >/dev/null)
+          mkdir -p dist
+          tar -czf dist/axiomledger-linux-x86_64.tar.gz -C target/release axiomledger -C "${PWD}" README.md
+          sha256sum dist/axiomledger-linux-x86_64.tar.gz > dist/SHA256SUMS.txt
+
+      - name: Build Sphinx documentation bundle
+        run: |
+          set -eu
+          python3 -m venv .venv-docs
+          .venv-docs/bin/python -m pip install --upgrade pip
+          .venv-docs/bin/python -m pip install -r docs/requirements.txt
+          .venv-docs/bin/sphinx-build -b html docs docs/_build/html
+          tar -czf dist/axiomledger-docs-html.tar.gz -C docs/_build/html .
+          sha256sum dist/axiomledger-docs-html.tar.gz >> dist/SHA256SUMS.txt
+
+      - name: Upload Forgejo release & docs artifacts
+        uses: https://data.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: axiomledger-linux-x86_64
+          path: dist/
+
   mirror:
     runs-on: ubuntu-latest
     steps:
