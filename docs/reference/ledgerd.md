@@ -1,11 +1,11 @@
-# `ledgerd`
+# `axiomledger daemon ledgerd`
 
-Single-writer append-only ledger sequencer daemon. Owns the active `.ledger` file, `meta.ledger`, and the content-addressed BLAKE3 blob store.
+Single-writer append-only ledger sequencer daemon (`crates/ledgerd`). Owns the active `.ledger` file, `meta.ledger`, and the content-addressed BLAKE3 blob store. Spawned automatically as an isolated child OS process by `axiomledger up`, or runnable standalone.
 
 ## Command-line options
 
 ```console
-ledgerd \
+axiomledger daemon ledgerd \
   --ledger <ACTIVE_LEDGER_PATH> \
   --meta-ledger <META_LEDGER_PATH> \
   [--blobs-dir <BLOBS_DIR>] \

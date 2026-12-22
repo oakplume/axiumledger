@@ -1,138 +1,85 @@
 # Your first ledger run
 
-This walkthrough runs a complete 5-Gate AxiomLedger lifecycle against a local Git repository using `harness-cli`, `ledgerd`, `verus-oracle`, and `swarm-runtime`.
+This walkthrough runs a complete 5-Gate AxiomLedger lifecycle against a local Git repository using the single `axiomledger` binary. Every command below is identical on Linux and Windows.
 
-:::{note}
-On Windows, use `tcp://127.0.0.1:<port>` addresses for `--propose-addr` and `--tip-addr`. On Linux and macOS, you may use either `ipc:///tmp/<name>.ipc` or `tcp://127.0.0.1:<port>`.
-:::
+## 1. Initialize the workspace
 
-## 1. Generate Ed25519 role keys
+Inside your target Git repository (must have at least one commit), run:
 
-Create a dedicated key directory outside your tracked Git repository and generate one keypair per cryptographic role:
-
-```powershell
-mkdir .\keys
-.\target\release\harness-cli.exe keygen --role human --out .\keys\human.key
-.\target\release\harness-cli.exe keygen --role auditor --out .\keys\auditor.key
-.\target\release\harness-cli.exe keygen --role oracle --out .\keys\oracle.key
-.\target\release\harness-cli.exe keygen --role coordinator --out .\keys\coordinator.key
+```console
+axiomledger init
 ```
 
-Each command writes a 32-byte hex seed file and prints the corresponding 64-character hex public key and 16-byte `agent_uuid` (`BLAKE3(pubkey)[0..16]`). Keep the printed public keys handy for the next steps.
+`axiomledger init` creates `.axiomledger/` (gitignored) containing:
 
-## 2. Start `ledgerd` and `verus-oracle`
+- `keys/{human,auditor,oracle,coordinator}.key` — four Ed25519 32-byte hex seed files generated from OS entropy
+- `ledgers/` — storage directory for `active.ledger` and `meta.ledger`
+- `config.json` — paths, `tcp://127.0.0.1:7100` / `7101` endpoints, and hex public keys only (never private keys)
 
-In Terminal 1, start the single-writer sequencer daemon:
+Every subsequent `axiomledger` command auto-discovers `.axiomledger/config.json` by walking upward from the current directory.
 
-```powershell
-.\target\release\ledgerd.exe `
-  --ledger .\ledgers\active.ledger `
-  --meta-ledger .\ledgers\meta.ledger `
-  --human-root-pubkey <HUMAN_PUBKEY_HEX> `
-  --propose-addr tcp://127.0.0.1:7100 `
-  --tip-addr tcp://127.0.0.1:7101
+## 2. Start all three isolated daemons in one command
+
+In Terminal 1, launch `axiomledger up` (add `--mock-verus` if `cargo verus` is not installed yet):
+
+```console
+# Smoke test with built-in mock workers, or substitute --worker codex / --worker opencode
+axiomledger up --worker mock --workers 4 --mock-verus
 ```
 
-In Terminal 2, start the fresh-context verification oracle pointing at your target Git repository (add `--mock-verus` if you want to test the full pipeline without `cargo verus` installed):
+`axiomledger up` spawns three **separate OS child processes** (`axiomledger daemon ledgerd`, `axiomledger daemon oracle`, and `axiomledger daemon swarm`) so keys, memory, and untrusted agent execution remain isolated, and shuts all three down cleanly on `Ctrl+C`.
 
-```powershell
-.\target\release\verus-oracle.exe `
-  --repo C:\path\to\target-repo `
-  --propose-addr tcp://127.0.0.1:7100 `
-  --tip-addr tcp://127.0.0.1:7101 `
-  --key .\keys\oracle.key `
-  --mock-verus
-```
+## 3. Prepare `intent.md`, `specs/`, `audit.md`, and `dag.json`
 
-## 3. Prepare `intent.md`, `specs/`, and `dag.json`
-
-Create a project intent file (`intent.md`), a directory of specification files (`specs/`), an auditor report (`audit.md`), and a task DAG (`dag.json`):
+Create your project intent (`intent.md`), specification directory (`specs/`), auditor review (`audit.md`), and acyclic task DAG (`dag.json`):
 
 ```json
-{
-  "tasks": [
-    { "id": "task_a", "target_module": "crates/app/src/core.rs", "depends_on": [] },
-    { "id": "task_b", "target_module": "crates/app/src/parser.rs", "depends_on": ["task_a"] },
-    { "id": "task_c", "target_module": "crates/app/src/writer.rs", "depends_on": ["task_a"] },
-    { "id": "task_d", "target_module": "crates/app/src/lib.rs", "depends_on": ["task_b", "task_c"] }
-  ]
-}
+[
+  { "id": "task_a", "target_module": "crates/app/src/core.rs", "depends_on": [] },
+  { "id": "task_b", "target_module": "crates/app/src/parser.rs", "depends_on": ["task_a"] },
+  { "id": "task_c", "target_module": "crates/app/src/writer.rs", "depends_on": ["task_a"] },
+  { "id": "task_d", "target_module": "crates/app/src/lib.rs", "depends_on": ["task_b", "task_c"] }
+]
 ```
 
 ## 4. Advance Gates 1 through 4
 
-Submit each signed gate block through `harness-cli`:
+In Terminal 2, submit each signed gate block (keys, public keys, repo root, and endpoints are auto-loaded from `.axiomledger/config.json`):
 
-```powershell
-# Gate 1: Submit intent and authorize role public keys (Human)
-.\target\release\harness-cli.exe submit-intent `
-  --file .\intent.md `
-  --key .\keys\human.key `
-  --auditor-pubkey <AUDITOR_PUBKEY_HEX> `
-  --oracle-pubkey <ORACLE_PUBKEY_HEX> `
-  --coordinator-pubkey <COORDINATOR_PUBKEY_HEX> `
-  --propose-addr tcp://127.0.0.1:7100
+```console
+# Gate 1 (Human): submit intent and authorize role public keys
+axiomledger submit-intent --file ./intent.md
 
-# Gate 2: Validate draft blueprint (External Auditor)
-.\target\release\harness-cli.exe audit-blueprint `
-  --report .\audit.md `
-  --specs C:\path\to\target-repo\specs `
-  --key .\keys\auditor.key `
-  --propose-addr tcp://127.0.0.1:7100
+# Gate 2 (External Auditor): validate draft blueprint (or reject-blueprint --report ./audit.md)
+axiomledger audit-blueprint --report ./audit.md --specs ./specs
 
-# Gate 3: Freeze BLAKE3 hashes of specs and hardened root files (Human)
-.\target\release\harness-cli.exe confirm-blueprint `
-  --specs C:\path\to\target-repo\specs `
-  --repo-root C:\path\to\target-repo `
-  --key .\keys\human.key `
-  --propose-addr tcp://127.0.0.1:7100
+# Gate 3 (Human): freeze BLAKE3 hashes of specs/ and hardened root files
+axiomledger confirm-blueprint --specs ./specs
 
-# Gate 4: Confirm DAG and unlock AutonomousExecution (Human)
-.\target\release\harness-cli.exe confirm-dag `
-  --dag .\dag.json `
-  --key .\keys\human.key `
-  --propose-addr tcp://127.0.0.1:7100
+# Gate 4 (Human): confirm DAG and unlock AutonomousExecution
+axiomledger confirm-dag --dag ./dag.json
 ```
 
-## 5. Run the swarm and watch the live board
+## 5. Monitor the live swarm board
 
-In Terminal 3, tail the live swarm board:
+Tail live DAG locks, worker statuses, and `BoardPost::Handoff` entries over `nng` `Pub0`:
 
-```powershell
-.\target\release\harness-cli.exe swarm-board `
-  --propose-addr tcp://127.0.0.1:7100 `
-  --tip-addr tcp://127.0.0.1:7101 `
-  --follow
+```console
+axiomledger swarm-board --follow
 ```
 
-In Terminal 4, start `swarm-runtime` (using `--mock` for a smoke test, or `--worker-cmd` with Codex / OpenCode as described in the {doc}`../user_guide/index`):
-
-```powershell
-.\target\release\swarm-runtime.exe `
-  --repo C:\path\to\target-repo `
-  --propose-addr tcp://127.0.0.1:7100 `
-  --tip-addr tcp://127.0.0.1:7101 `
-  --coordinator-key .\keys\coordinator.key `
-  --workers 4 `
-  --mock
-```
+Workers immediately claim `task_a`, then `task_b` and `task_c` in parallel inside isolated `.worktrees/wt-<task_id>` directories, then `task_d`. Each commit is independently checked by `axiomledger daemon oracle`.
 
 ## 6. Verify and seal (Gate 5)
 
-Once every task in the DAG reaches `COMPLETED`, the ledger automatically transitions to `AwaitingExternalVerification`. Record the External Auditor's verification report and seal the ledger:
+Once every task reaches `Completed`, the ledger automatically transitions to `AwaitingExternalVerification`. Record the External Auditor's verification report and seal the ledger:
 
-```powershell
-# Gate 5a: External Auditor signs off on the final commit
-.\target\release\harness-cli.exe verify-work `
-  --report .\test-report.md `
-  --commit <FINAL_GIT_COMMIT_HASH> `
-  --key .\keys\auditor.key `
-  --propose-addr tcp://127.0.0.1:7100
+```console
+# Gate 5a (External Auditor): approve final commit (or reject-work --report ./test.md --reopen task_b)
+axiomledger verify-work --report ./test-report.md --commit <FINAL_GIT_COMMIT_HASH>
 
-# Gate 5b: Human seals the ledger and anchors it in meta.ledger
-.\target\release\harness-cli.exe seal `
-  --key .\keys\human.key `
-  --propose-addr tcp://127.0.0.1:7100
+# Gate 5b (Human): seal the ledger and anchor it in meta.ledger
+axiomledger seal
 ```
 
-Once sealed, `ledgerd` rejects all subsequent blocks and records the `(genesis_hash, blueprint_manifest_hash, final_tip_hash, sealed_at_ns)` anchor in `meta.ledger`.
+Once sealed, `ledgerd` rejects all subsequent blocks and anchors `(genesis_hash, blueprint_manifest_hash, final_tip_hash, sealed_at_ns)` in `meta.ledger`. Press `Ctrl+C` in Terminal 1 to stop all three daemons.

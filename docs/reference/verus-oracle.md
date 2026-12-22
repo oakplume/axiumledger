@@ -1,11 +1,11 @@
-# `verus-oracle`
+# `axiomledger daemon oracle`
 
-Fresh-context `@verifier` daemon holding `ORACLE_KEY`. Subscribes to `ledgerd`'s `Pub0` socket and verifies every `ProofCandidate` commit asynchronously.
+Fresh-context `@verifier` daemon (`crates/verus-oracle`) holding `ORACLE_KEY`. Subscribes to `ledgerd`'s `Pub0` socket and verifies every `ProofCandidate` commit asynchronously. Spawned automatically as an isolated child OS process by `axiomledger up`, or runnable standalone.
 
 ## Command-line options
 
 ```console
-verus-oracle \
+axiomledger daemon oracle \
   --repo <TARGET_GIT_REPO_PATH> \
   --propose-addr <NNG_REP_ADDR> \
   --tip-addr <NNG_PUB_ADDR> \

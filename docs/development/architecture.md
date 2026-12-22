@@ -9,7 +9,7 @@ AxiomLedger is organized as a six-crate Cargo workspace with strict separation b
 - `crates/ledgerd` — Single-writer sequencer daemon owning `<genesis_hash>.ledger`, `meta.ledger`, BLAKE3 blob store, and `nng` `Rep0`/`Pub0` sockets.
 - `crates/verus-oracle` — Fresh-context `@verifier` daemon enforcing frozen spec manifests, trusted-boundary diff audits, and `cargo verus verify -- --no-cheating`.
 - `crates/swarm-runtime` — `@coordinator` and `@worker-*` pool managing isolated `git worktree`s and pluggable `WorkerExecutor` commands.
-- `crates/harness-cli` — Key management, 5-Gate workflow submissions, and live `swarm-board` inspection.
+- `crates/harness-cli` — Single release binary (`axiomledger`), workspace `init` + `.axiomledger/config.json` auto-discovery, process-isolated `up` / `daemon` supervisor, 5-Gate workflow submissions, and live `swarm-board` inspection.
 
 ## Hard invariants
 

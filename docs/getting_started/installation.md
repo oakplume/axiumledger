@@ -1,50 +1,43 @@
 # Installation
 
-AxiomLedger is distributed as a pure Rust Cargo workspace (`verus-harness`) with a pinned `rust-toolchain.toml` and authoritative `Cargo.lock`.
+AxiomLedger is distributed as a pure Rust Cargo workspace with a pinned `rust-toolchain.toml` and authoritative `Cargo.lock`, producing a **single release binary** (`axiomledger` / `axiomledger.exe`) that spawns isolated child OS processes for each daemon.
 
-## Prerequisites
+## Option 1: Download a prebuilt release binary
+
+Download the latest Linux (`axiomledger-linux-x86_64.tar.gz`) or Windows (`axiomledger-windows-x86_64.zip`) archive from [GitHub Releases](https://github.com/oakplume/axiumledger/releases/tag/latest), extract `axiomledger` (or `axiomledger.exe`), and place it on your `PATH`.
+
+## Option 2: Build from source
 
 Before building from source, verify that the following tools are available on your `PATH`:
 
 - **Rust toolchain** matching `rust-toolchain.toml` (`cargo`, `rustc`, `rustfmt`, `clippy`)
 - **CMake** (required by `nng-sys` when compiling the `nng` IPC transport; on Windows with Visual Studio Build Tools, ensure the Visual Studio bundled CMake precedes any older CMake installation on `PATH`)
-- **Git** (used by `swarm-runtime` for isolated `git worktree` execution and by `verus-oracle` for clean-room commit checkouts)
-- **`cargo verus`** (required for production Verus proof verification; optional when running `verus-oracle --mock-verus` for CI or non-Verus repositories)
+- **Git** (used for isolated `git worktree` execution and clean-room oracle checkouts)
+- **`cargo verus`** (required for production Verus proof verification; optional when running `axiomledger up --mock-verus` for CI or non-Verus repositories)
 
-## Build from the source checkout
-
-Clone the repository, enable the tracked Git hooks, and compile all workspace binaries with `--locked` so your dependency graph matches `Cargo.lock` exactly:
+Clone the repository, enable the tracked Git hooks, and build the single release binary with `--locked`:
 
 ```console
-git clone http://127.0.0.1:3000/oakplume/verus-harness.git
-cd verus-harness
+git clone https://github.com/oakplume/axiumledger.git
+cd axiumledger
 git config core.hooksPath .githooks
 cargo build --workspace --release --locked
 ```
 
-On Windows PowerShell:
+This produces one self-contained executable under `target/release/`:
 
-```powershell
-cargo build --workspace --release --locked
-Get-ChildItem .\target\release\*.exe | Select-Object Name
-```
+- `target/release/axiomledger` (Linux / macOS)
+- `target\release\axiomledger.exe` (Windows)
 
-The release build produces four standalone binaries under `target/release/`:
+## Verify the binary
 
-- `ledgerd` — single-writer append-only sequencer daemon
-- `verus-oracle` — fresh-context `@verifier` daemon
-- `swarm-runtime` — `@coordinator` and parallel `@worker-*` pool
-- `harness-cli` — Human Root Key, External Auditor, and live `swarm-board` CLI
-
-## Verify the binaries
-
-Confirm each binary starts and prints its CLI usage from any working directory outside the repository checkout:
+Confirm `axiomledger` and its isolated daemon subcommands print usage from any directory outside the repository checkout:
 
 ```console
-./target/release/harness-cli --help
-./target/release/ledgerd --help
-./target/release/verus-oracle --help
-./target/release/swarm-runtime --help
+axiomledger --help
+axiomledger daemon ledgerd --help
+axiomledger daemon oracle --help
+axiomledger daemon swarm --help
 ```
 
-All binaries are self-contained and do not rely on repository-relative paths.
+The binary is self-contained and does not rely on repository-relative paths.

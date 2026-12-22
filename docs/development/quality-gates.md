@@ -31,4 +31,4 @@ cargo build --workspace --release --locked
 
 - **Unit-only line coverage:** At least `95.00%` across all six first-party production crates verified without rounding (`covered_lines * 100 >= 95 * total_lines`).
 - **Repository hygiene:** `is-this-vibecoded@0.2.0` must exit `0`, emit valid JSON, report `risk_level == "low"`, and score `0..=49`.
-- **Clean-room binary check:** Release binaries (`harness-cli`, `ledgerd`, `verus-oracle`, `swarm-runtime`) must run cleanly from a directory outside the repository checkout.
+- **Clean-room binary check:** The single release binary (`axiomledger` / `axiomledger.exe`) and its daemon subcommands (`daemon ledgerd|oracle|swarm --help`) must run cleanly from a directory outside the repository checkout.

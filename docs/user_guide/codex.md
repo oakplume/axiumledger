@@ -1,61 +1,48 @@
-# Using AxiomLedger with Codex
+# Using AxiomLedger with Codex (and Claude Code)
 
-`swarm-runtime` integrates directly with the OpenAI Codex CLI via `CommandWorkerExecutor` (`--worker-cmd` and `--worker-arg`). Each worker receives an isolated `git worktree`, invokes Codex non-interactively, commits the result on exit `0`, and submits `ProofCandidate` to `ledgerd`.
+`axiomledger` includes a built-in cross-platform `--worker codex` preset and template placeholders for custom CLIs like Claude Code — no `.ps1` or `.sh` wrapper scripts are required.
 
-## Environment variables injected per task
+## Prerequisites (Codex)
 
-When `swarm-runtime` executes `--worker-cmd`, its working directory is set to the task's isolated worktree and the following environment variables are exported:
-
-- `SWARM_TASK_ID` — The claimed DAG task identifier
-- `SWARM_TARGET_MODULE` — The target module or file path from `dag.json`
-- `SWARM_WORKTREE_PATH` — Absolute path to the isolated `git worktree`
-- `SWARM_PARENT_HANDOFF_COUNT` — Number of parent `BoardPost::Handoff` entries observed for this task's dependencies
-
-Whatever the worker command writes to `stdout` is automatically stored in `ledgerd`'s BLAKE3 blob store and attached to the task's `BoardPost::Handoff` block.
-
-## Worker wrapper script
-
-Create `run-codex-worker.ps1` (Windows) or `run-codex-worker.sh` (Linux/macOS):
-
-```powershell
-# run-codex-worker.ps1
-$prompt = @"
-You are an AxiomLedger swarm worker operating inside an isolated git worktree ($env:SWARM_WORKTREE_PATH).
-Implement task '$env:SWARM_TASK_ID' for target module '$env:SWARM_TARGET_MODULE'.
-Rules:
-- Do NOT modify any frozen specification files.
-- Do NOT add #[verus::trusted], #[verus::trusted(spec)], #[verifier::external], assume(), or admit().
-- Run local tests or cargo verus verify before exiting.
-- Print a concise handoff summary for downstream tasks to stdout.
-"@
-
-codex exec --full-auto $prompt
-exit $LASTEXITCODE
-```
+Install and sign in to OpenAI Codex CLI (uses your ChatGPT Plus/Pro/Team login or `OPENAI_API_KEY`):
 
 ```console
-#!/usr/bin/env bash
-# run-codex-worker.sh
-set -euo pipefail
-PROMPT="Implement task '${SWARM_TASK_ID}' for module '${SWARM_TARGET_MODULE}' in worktree '${SWARM_WORKTREE_PATH}'. Do not modify frozen spec files or introduce #[verus::trusted], assume(), or admit(). Print a concise handoff summary to stdout."
-exec codex exec --full-auto "${PROMPT}"
+npm install -g @openai/codex
+codex login
 ```
 
-## Launch `swarm-runtime` with Codex workers
+## Launch AxiomLedger with Codex workers
 
-After completing Gates 1–4 (see {doc}`../getting_started/quickstart`), start `swarm-runtime`:
+Initialize your target Git repository and start all three isolated daemons with `--worker codex`:
 
-```powershell
-.\target\release\swarm-runtime.exe `
-  --repo C:\path\to\target-repo `
-  --propose-addr tcp://127.0.0.1:7100 `
-  --tip-addr tcp://127.0.0.1:7101 `
-  --coordinator-key .\keys\coordinator.key `
-  --workers 4 `
-  --worker-cmd powershell `
-  --worker-arg -NoProfile `
-  --worker-arg -File `
-  --worker-arg .\run-codex-worker.ps1
+```console
+axiomledger init
+axiomledger up --worker codex --workers 4
 ```
 
-If `verus-oracle` rejects a Codex worker's commit, `swarm-runtime` automatically re-queues the task to `READY`. After three consecutive rejections, `@coordinator` publishes an `Escalation` block on the swarm board.
+*(Add `--mock-verus` if testing on a repository without `cargo verus` installed.)*
+
+When a worker claims a `READY` DAG node, `axiomledger daemon swarm` creates `.worktrees/wt-<task_id>`, resolves `codex` (including `codex.cmd` on Windows), and runs `codex exec --full-auto "<prompt>"` inside that isolated worktree while exporting:
+
+- `SWARM_TASK_ID` — claimed DAG task identifier
+- `SWARM_TARGET_MODULE` — target module path from `dag.json`
+- `SWARM_WORKTREE_PATH` — path to the isolated `git worktree`
+- `SWARM_PARENT_HANDOFF_COUNT` — number of parent `BoardPost::Handoff` entries observed
+
+When Codex exits `0`, `axiomledger` automatically commits the worktree, stores `stdout` in the BLAKE3 blob store as a `BoardPost::Handoff`, and submits `ProofCandidate` for `axiomledger daemon oracle` to verify.
+
+## Using Claude Code workers
+
+Any CLI agent can be invoked with `--worker-cmd` and repeatable `--worker-arg` flags using `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`, and `{prompt}` placeholders:
+
+```console
+axiomledger up --workers 2 \
+  --worker-cmd claude \
+  --worker-arg -p \
+  --worker-arg "{prompt}" \
+  --worker-arg --model \
+  --worker-arg claude-sonnet-4-5 \
+  --worker-arg --dangerously-skip-permissions
+```
+
+If `verus-oracle` rejects a worker's commit, `swarm-runtime` automatically re-queues the task to `READY`. After three consecutive rejections, `@coordinator` publishes a `BoardPost::Escalation` block on the swarm board.
