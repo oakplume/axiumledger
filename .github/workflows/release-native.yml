@@ -1,0 +1,130 @@
+name: Build Native Windows & macOS Releases
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    if: github.server_url == 'https://github.com'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Build release binary & run clean-room smoke test
+        shell: pwsh
+        run: |
+          cargo build --workspace --release --locked
+          $clean = Join-Path $env:TEMP "axiomledger-clean"
+          New-Item -ItemType Directory -Force -Path $clean | Out-Null
+          Copy-Item target\release\axiomledger.exe $clean
+          Push-Location $clean
+          .\axiomledger.exe --help | Out-Null
+          .\axiomledger.exe daemon ledgerd --help | Out-Null
+          .\axiomledger.exe daemon oracle --help | Out-Null
+          .\axiomledger.exe daemon swarm --help | Out-Null
+          Pop-Location
+
+      - name: Package .exe, .zip, and .msi installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\axiomledger.exe dist\axiomledger-windows-x86_64.exe
+          Compress-Archive -Path target\release\axiomledger.exe, README.md -DestinationPath dist\axiomledger-windows-x86_64.zip -Force
+
+          dotnet tool install --global wix --version 5.0.2
+          $env:PATH = "$env:USERPROFILE\.dotnet\tools;$env:PATH"
+          wix build packaging\wix\axiomledger.wxs `
+            -arch x64 `
+            -d Version=0.1.0 `
+            -d BinaryPath=target\release\axiomledger.exe `
+            -o dist\axiomledger-0.1.0-x86_64.msi
+
+          Get-FileHash dist\axiomledger-* -Algorithm SHA256 |
+            ForEach-Object { "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)" } |
+            Set-Content -Encoding ascii dist\SHA256SUMS-windows.txt
+
+      - name: Upload Windows workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiomledger-windows-x86_64
+          path: dist/
+
+      - name: Attach Windows assets to GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag") { $env:GITHUB_REF_NAME } else { "latest" }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "AxiomLedger $tag" --notes "Automated release binaries." --target $env:GITHUB_SHA
+          }
+          gh release upload $tag dist\* --clobber
+
+  macos:
+    if: github.server_url == 'https://github.com'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: aarch64
+          - os: macos-13
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - name: Ensure CMake is installed
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+
+      - name: Build release binary & run clean-room smoke test
+        run: |
+          set -eu
+          cargo build --workspace --release --locked
+          CLEAN_DIR="$(mktemp -d)"
+          cp target/release/axiomledger "${CLEAN_DIR}/"
+          (cd "${CLEAN_DIR}" && ./axiomledger --help >/dev/null && ./axiomledger daemon ledgerd --help >/dev/null && ./axiomledger daemon oracle --help >/dev/null && ./axiomledger daemon swarm --help >/dev/null)
+          mkdir -p dist
+          tar -czf "dist/axiomledger-macos-${{ matrix.arch }}.tar.gz" -C target/release axiomledger -C "${PWD}" README.md
+          (cd dist && shasum -a 256 "axiomledger-macos-${{ matrix.arch }}.tar.gz" > "SHA256SUMS-macos-${{ matrix.arch }}.txt")
+
+      - name: Upload macOS workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: axiomledger-macos-${{ matrix.arch }}
+          path: dist/
+
+      - name: Attach macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          TAG="latest"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then TAG="${GITHUB_REF_NAME}"; fi
+          gh release view "${TAG}" >/dev/null 2>&1 || \
+            gh release create "${TAG}" --title "AxiomLedger ${TAG}" --notes "Automated release binaries." --target "${GITHUB_SHA}"
+          gh release upload "${TAG}" dist/* --clobber

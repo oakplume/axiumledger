@@ -1,0 +1,31 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="AxiomLedger"
+           Manufacturer="Oakplume"
+           Version="$(var.Version)"
+           UpgradeCode="7A9B4C2E-6F1D-4E8A-B3C5-2D1E8F9A0B1C"
+           Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AxiomLedger is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="AxiomLedger">
+        <Directory Id="BINFOLDER" Name="bin">
+          <Component Id="AxiomLedgerExe" Guid="3E8D1C4A-9B2F-4D6E-8A7C-5F0B1E2D3C4A">
+            <File Id="AxiomLedgerBinary" Source="$(var.BinaryPath)" KeyPath="yes" />
+            <Environment Id="AxiomLedgerPath"
+                         Name="PATH"
+                         Value="[BINFOLDER]"
+                         Permanent="no"
+                         Part="last"
+                         Action="set"
+                         System="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="AxiomLedger CLI" Level="1">
+      <ComponentRef Id="AxiomLedgerExe" />
+    </Feature>
+  </Package>
+</Wix>
