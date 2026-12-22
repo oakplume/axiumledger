@@ -1,0 +1,1155 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ledger_core::TaskStatus;
+use ledger_proto::{sign_block, FileHash, SigningKey, TaskNode, Tx, GENESIS_PREV_HASH};
+use ledgerd::{LedgerClient, ProposeResponse, SequencerConfig, SequencerServer};
+
+use crate::audit::{audit_diff_added_lines, check_frozen_spec_manifest, run_mock_verus_scan};
+use crate::cli::{load_signing_key, parse_config_from, run_with_args};
+use crate::daemon::OracleDaemon;
+use crate::error::OracleError;
+use crate::git::{CheckoutOutcome, TempCheckout};
+use crate::pipeline::{
+    extract_state_snapshot, is_cas_conflict, submit_verdict_with_ops, verify_and_submit,
+    verify_commit, OracleConfig, VerificationOutcome,
+};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+    id: u64,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("verus-oracle-ut-{pid}-{id}-{label}"));
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path, id }
+    }
+
+    fn propose_addr(&self) -> String {
+        format!(
+            "ipc://verus-oracle-ut-{}-{}-propose",
+            std::process::id(),
+            self.id
+        )
+    }
+
+    fn tip_addr(&self) -> String {
+        format!(
+            "ipc://verus-oracle-ut-{}-{}-tip",
+            std::process::id(),
+            self.id
+        )
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn run_git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .expect("invoke git");
+    assert!(
+        output.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn init_test_repo(dir: &Path) -> (String, Vec<FileHash>) {
+    run_git(dir, &["init"]);
+    run_git(dir, &["config", "user.name", "Oracle Test"]);
+    run_git(dir, &["config", "user.email", "oracle-test@example.com"]);
+
+    let spec_dir = dir.join("specs");
+    fs::create_dir_all(&spec_dir).expect("create specs dir");
+    let spec_content = b"pub fn spec_invariant(x: u64) -> bool { x == x }\n";
+    fs::write(spec_dir.join("core.rs"), spec_content).expect("write spec file");
+
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).expect("create src dir");
+    fs::write(
+        src_dir.join("lib.rs"),
+        "pub fn add(a: u64, b: u64) -> u64 { a.wrapping_add(b) }\n",
+    )
+    .expect("write src file");
+
+    run_git(dir, &["add", "."]);
+    run_git(dir, &["commit", "-m", "initial commit"]);
+
+    let commit = run_git(dir, &["rev-parse", "HEAD"]);
+    let manifest = vec![FileHash {
+        path: "specs/core.rs".to_string(),
+        blake3: *blake3::hash(spec_content).as_bytes(),
+    }];
+    (commit, manifest)
+}
+
+fn key_from_seed(seed: u8) -> SigningKey {
+    SigningKey::from_bytes(&[seed; 32])
+}
+
+fn submit_and_ack(
+    client: &LedgerClient,
+    signer: &SigningKey,
+    height: &mut u64,
+    tip: &mut [u8; 32],
+    timestamp_ns: i64,
+    tx: Tx,
+) {
+    let block = sign_block(signer, *height, *tip, timestamp_ns, tx).expect("sign block");
+    match client.propose_block(*tip, block).expect("propose block") {
+        ProposeResponse::Ack {
+            height: ack_h,
+            block_hash,
+        } => {
+            assert_eq!(ack_h, *height);
+            *height += 1;
+            *tip = block_hash;
+        }
+        other => panic!("expected Ack, got {other:?}"),
+    }
+}
+
+fn bootstrap_ledger_to_execution(
+    client: &LedgerClient,
+    human: &SigningKey,
+    auditor: &SigningKey,
+    oracle: &SigningKey,
+    coordinator: &SigningKey,
+    manifest: Vec<FileHash>,
+    tasks: Vec<TaskNode>,
+) -> (u64, [u8; 32]) {
+    let mut height = 0;
+    let mut tip = GENESIS_PREV_HASH;
+
+    submit_and_ack(
+        client,
+        human,
+        &mut height,
+        &mut tip,
+        100,
+        Tx::IntentSubmitted {
+            instructions_hash: [1u8; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coordinator.verifying_key().to_bytes(),
+        },
+    );
+    submit_and_ack(
+        client,
+        auditor,
+        &mut height,
+        &mut tip,
+        200,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: [2u8; 32],
+            audit_report_hash: [3u8; 32],
+        },
+    );
+    submit_and_ack(
+        client,
+        human,
+        &mut height,
+        &mut tip,
+        300,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: manifest,
+        },
+    );
+    submit_and_ack(
+        client,
+        human,
+        &mut height,
+        &mut tip,
+        400,
+        Tx::DagConfirmed { tasks },
+    );
+
+    (height, tip)
+}
+
+#[cfg(windows)]
+fn write_mock_script(
+    dir: &Path,
+    name: &str,
+    stdout_msg: &str,
+    stderr_msg: &str,
+    code: i32,
+) -> PathBuf {
+    let path = dir.join(format!("{name}.cmd"));
+    let mut script = String::from("@echo off\r\n");
+    if !stdout_msg.is_empty() {
+        script.push_str(&format!("echo {stdout_msg}\r\n"));
+    }
+    if !stderr_msg.is_empty() {
+        script.push_str(&format!("echo {stderr_msg} 1>&2\r\n"));
+    }
+    script.push_str(&format!("exit /b {code}\r\n"));
+    fs::write(&path, script).expect("write mock cmd script");
+    path
+}
+
+#[cfg(not(windows))]
+fn write_mock_script(
+    dir: &Path,
+    name: &str,
+    stdout_msg: &str,
+    stderr_msg: &str,
+    code: i32,
+) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(format!("{name}.sh"));
+    let mut script = String::from("#!/bin/sh\n");
+    if !stdout_msg.is_empty() {
+        script.push_str(&format!("echo '{stdout_msg}'\n"));
+    }
+    if !stderr_msg.is_empty() {
+        script.push_str(&format!("echo '{stderr_msg}' >&2\n"));
+    }
+    script.push_str(&format!("exit {code}\n"));
+    fs::write(&path, script).expect("write mock sh script");
+    let mut perms = fs::metadata(&path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&path, perms).expect("chmod");
+    path
+}
+
+#[test]
+fn spec_manifest_check_valid_missing_mismatch_and_invalid_paths() {
+    let tmp = TempDir::new("spec-check");
+    let spec_file = tmp.path.join("specs").join("inv.rs");
+    fs::create_dir_all(spec_file.parent().expect("parent")).expect("mkdir");
+    let bytes = b"pub fn ok() -> bool { true }\n";
+    fs::write(&spec_file, bytes).expect("write spec");
+
+    let valid_entry = FileHash {
+        path: "specs/inv.rs".to_string(),
+        blake3: *blake3::hash(bytes).as_bytes(),
+    };
+    check_frozen_spec_manifest(&tmp.path, std::slice::from_ref(&valid_entry))
+        .expect("matching spec must pass");
+
+    let mismatched = FileHash {
+        path: "specs/inv.rs".to_string(),
+        blake3: [0xaa; 32],
+    };
+    let err =
+        check_frozen_spec_manifest(&tmp.path, &[mismatched]).expect_err("hash mismatch must fail");
+    assert!(err.contains("hash mismatch"));
+
+    let missing = FileHash {
+        path: "specs/missing.rs".to_string(),
+        blake3: [0u8; 32],
+    };
+    let err =
+        check_frozen_spec_manifest(&tmp.path, &[missing]).expect_err("missing spec must fail");
+    assert!(err.contains("missing or unreadable"));
+
+    for bad_path in ["", "../escape.rs", "/etc/passwd"] {
+        let entry = FileHash {
+            path: bad_path.to_string(),
+            blake3: [0u8; 32],
+        };
+        let err =
+            check_frozen_spec_manifest(&tmp.path, &[entry]).expect_err("invalid path must fail");
+        assert!(err.contains("invalid frozen spec path"));
+    }
+}
+
+#[test]
+fn diff_audit_detects_all_banned_patterns_and_allows_clean_rust() {
+    let clean_diff = "\
++++ b/src/lib.rs
++pub fn my_assume_helper(x: u64) -> u64 { x }
++pub fn call_helper() -> u64 { my_assume_helper(1) }
++++ b/README.md
++documentation line
++++ /dev/null
++deleted
+";
+    audit_diff_added_lines(clean_diff).expect("clean diff must pass");
+
+    let patterns = [
+        concat!("#[", "verus::trusted]"),
+        concat!("#[", "verus::trusted(spec)]"),
+        concat!("#[ ", "verus::trusted ]"),
+        concat!("#[", "verifier::external]"),
+        concat!("#[", "verifier::external_body]"),
+        concat!("assu", "me_specification"),
+        concat!("assu", "me(false);"),
+        concat!("adm", "it();"),
+    ];
+
+    for pat in patterns {
+        let diff = format!("+++ b/src/proof.rs\n+{pat}\n");
+        let violations = audit_diff_added_lines(&diff).expect_err("banned pattern must fail");
+        assert_eq!(violations.len(), 1);
+        assert!(violations[0].contains("src/proof.rs"));
+    }
+
+    // Raw diff without +++ header still scans added lines
+    let raw = format!("+{}\n", concat!("adm", "it()"));
+    let violations = audit_diff_added_lines(&raw).expect_err("raw diff violation must fail");
+    assert!(violations[0].contains("<diff>"));
+}
+
+#[test]
+fn mock_verus_scan_accepts_clean_and_rejects_proof_escapes() {
+    let tmp = TempDir::new("mock-scan");
+    fs::create_dir_all(tmp.path.join("src")).expect("mkdir src");
+    fs::create_dir_all(tmp.path.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(tmp.path.join("target")).expect("mkdir target");
+
+    // Ignored directories can contain anything
+    fs::write(
+        tmp.path.join(".git").join("ignored.rs"),
+        concat!("adm", "it()"),
+    )
+    .expect("write");
+    fs::write(
+        tmp.path.join("target").join("ignored.rs"),
+        concat!("assu", "me(false)"),
+    )
+    .expect("write");
+
+    fs::write(
+        tmp.path.join("src").join("lib.rs"),
+        "pub fn double(x: u64) -> u64 { x.wrapping_mul(2) }\n",
+    )
+    .expect("write clean rs");
+
+    let first = run_mock_verus_scan(&tmp.path).expect("scan clean");
+    let second = run_mock_verus_scan(&tmp.path).expect("rescan clean");
+    assert_eq!(first, second, "artifact_hash must be deterministic");
+    assert!(matches!(first, VerificationOutcome::Verified { .. }));
+
+    let bad_cases = [
+        concat!("fn f() { ", "assu", "me(false); }"),
+        concat!("fn f() { ", "adm", "it(); }"),
+        concat!("#[", "verifier::external_body]\nfn f() {}"),
+        concat!("pub ", "assu", "me_specification [ foo ] ();"),
+    ];
+
+    for bad in bad_cases {
+        fs::write(tmp.path.join("src").join("bad.rs"), bad).expect("write bad rs");
+        let outcome = run_mock_verus_scan(&tmp.path).expect("scan bad");
+        assert!(
+            matches!(outcome, VerificationOutcome::Rejected { .. }),
+            "expected Rejected for {bad}"
+        );
+    }
+}
+
+#[test]
+fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
+    let repo = TempDir::new("repo");
+    let (base_commit, manifest) = init_test_repo(&repo.path);
+
+    // 1. Valid commit under mock_verus
+    let outcome = verify_commit(&repo.path, &base_commit, &manifest, true, None)
+        .expect("verify valid commit");
+    assert!(matches!(outcome, VerificationOutcome::Verified { .. }));
+
+    // 2. Invalid commit references -> Rejected
+    for bad_ref in [
+        "",
+        "--option-injection",
+        "deadbeef00000000000000000000000000000000",
+    ] {
+        let outcome = verify_commit(&repo.path, bad_ref, &manifest, true, None)
+            .expect("invalid commit should return Rejected");
+        assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
+    }
+
+    // 3. Non-existent repo -> OracleError::Git
+    let missing_repo = repo.path.join("no-such-repo");
+    let err = verify_commit(&missing_repo, &base_commit, &manifest, true, None)
+        .expect_err("missing repo must error");
+    assert!(matches!(err, OracleError::Git(_)));
+
+    // 4. Real verus execution via custom script (success, failure with stderr, failure silent, missing bin)
+    let scripts = TempDir::new("scripts");
+    let ok_bin = write_mock_script(&scripts.path, "verus_ok", "verification passed", "", 0);
+    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, Some(&ok_bin))
+        .expect("verify with ok script");
+    assert!(matches!(outcome, VerificationOutcome::Verified { .. }));
+
+    let fail_bin = write_mock_script(
+        &scripts.path,
+        "verus_fail",
+        "checking...",
+        "assertion failed",
+        1,
+    );
+    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, Some(&fail_bin))
+        .expect("verify with fail script");
+    match outcome {
+        VerificationOutcome::Rejected { reason, .. } => {
+            assert!(reason.contains("assertion failed"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    let silent_fail = write_mock_script(&scripts.path, "verus_silent_fail", "", "", 2);
+    let outcome = verify_commit(
+        &repo.path,
+        &base_commit,
+        &manifest,
+        false,
+        Some(&silent_fail),
+    )
+    .expect("verify with silent fail script");
+    assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
+
+    let missing_bin = scripts.path.join("does_not_exist_verus_bin");
+    let err = verify_commit(
+        &repo.path,
+        &base_commit,
+        &manifest,
+        false,
+        Some(&missing_bin),
+    )
+    .expect_err("missing verus bin must error");
+    assert!(matches!(err, OracleError::VerusExec(_)));
+
+    // Also exercise the cargo-named binary branch
+    let fake_cargo = scripts.path.join("cargo");
+    let err = verify_commit(
+        &repo.path,
+        &base_commit,
+        &manifest,
+        false,
+        Some(&fake_cargo),
+    )
+    .expect_err("missing fake cargo bin must error");
+    assert!(matches!(err, OracleError::VerusExec(_)));
+
+    // 5. Commit mutating frozen spec -> Rejected
+    fs::write(
+        repo.path.join("specs").join("core.rs"),
+        "pub fn spec_invariant(x: u64) -> bool { x != x }\n",
+    )
+    .expect("mutate spec");
+    run_git(&repo.path, &["add", "."]);
+    run_git(&repo.path, &["commit", "-m", "mutate spec"]);
+    let mutated_commit = run_git(&repo.path, &["rev-parse", "HEAD"]);
+    let outcome = verify_commit(&repo.path, &mutated_commit, &manifest, true, None)
+        .expect("verify mutated spec commit");
+    assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
+
+    // 6. Commit with trusted attribute -> Rejected by diff audit
+    run_git(&repo.path, &["checkout", &base_commit]);
+    fs::write(
+        repo.path.join("src").join("lib.rs"),
+        format!(
+            "{}\npub fn bypass() {{}}\n",
+            concat!("#[", "verus::trusted]")
+        ),
+    )
+    .expect("write trusted attr");
+    run_git(&repo.path, &["add", "."]);
+    run_git(&repo.path, &["commit", "-m", "add trusted"]);
+    let trusted_commit = run_git(&repo.path, &["rev-parse", "HEAD"]);
+    let outcome = verify_commit(&repo.path, &trusted_commit, &manifest, true, None)
+        .expect("verify trusted commit");
+    match outcome {
+        VerificationOutcome::Rejected { reason, .. } => {
+            assert!(reason.contains("trusted-boundary audit failed"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+}
+
+#[test]
+fn cli_key_loading_parsing_and_run_with_args() {
+    let tmp = TempDir::new("cli");
+    let key_path = tmp.path.join("oracle.key");
+    let hex_key = "0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789\n";
+    fs::write(&key_path, hex_key).expect("write key");
+
+    let loaded = load_signing_key(&key_path).expect("load valid key");
+    assert_eq!(loaded.to_bytes()[0], 0x01);
+
+    let short_key = tmp.path.join("short.key");
+    fs::write(&short_key, "abcd").expect("write short");
+    assert!(matches!(
+        load_signing_key(&short_key),
+        Err(OracleError::InvalidHexKey(_))
+    ));
+
+    let bad_hex = tmp.path.join("bad.key");
+    fs::write(&bad_hex, "z".repeat(64)).expect("write bad hex");
+    assert!(matches!(
+        load_signing_key(&bad_hex),
+        Err(OracleError::InvalidHexKey(_))
+    ));
+
+    let cfg = parse_config_from([
+        "verus-oracle",
+        "--repo",
+        tmp.path.to_str().expect("utf8"),
+        "--propose-addr",
+        &tmp.propose_addr(),
+        "--tip-addr",
+        &tmp.tip_addr(),
+        "--key",
+        key_path.to_str().expect("utf8"),
+        "--mock-verus",
+    ])
+    .expect("parse valid args");
+    assert!(cfg.mock_verus);
+    assert!(cfg.verus_bin.is_none());
+
+    assert!(matches!(
+        parse_config_from(["verus-oracle", "--unknown-flag"]),
+        Err(OracleError::CliArgs(_))
+    ));
+
+    // run_with_args failure on invalid args
+    let stop = AtomicBool::new(true);
+    assert_eq!(
+        run_with_args(["verus-oracle", "--bad"], &stop),
+        ExitCode::FAILURE
+    );
+
+    // run_with_args failure on invalid tip_addr scheme
+    assert_eq!(
+        run_with_args(
+            [
+                "verus-oracle",
+                "--repo",
+                tmp.path.to_str().expect("utf8"),
+                "--propose-addr",
+                &tmp.propose_addr(),
+                "--tip-addr",
+                "invalid://endpoint",
+                "--key",
+                key_path.to_str().expect("utf8"),
+                "--mock-verus",
+            ],
+            &stop
+        ),
+        ExitCode::FAILURE
+    );
+
+    // run_with_args clean start and stop against live ledgerd
+    let human = key_from_seed(1);
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("bp.ledger"),
+        meta_ledger_path: tmp.path.join("meta.ledger"),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+    })
+    .expect("start server");
+
+    let stop_flag = AtomicBool::new(true);
+    let code = run_with_args(
+        [
+            "verus-oracle",
+            "--repo",
+            tmp.path.to_str().expect("utf8"),
+            "--propose-addr",
+            server.propose_addr(),
+            "--tip-addr",
+            server.tip_addr(),
+            "--key",
+            key_path.to_str().expect("utf8"),
+            "--mock-verus",
+        ],
+        &stop_flag,
+    );
+    assert_eq!(code, ExitCode::SUCCESS);
+    server.shutdown().expect("shutdown server");
+}
+
+#[test]
+fn verify_and_submit_and_daemon_catchup() {
+    let tmp = TempDir::new("daemon-catchup");
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let (valid_commit, manifest) = init_test_repo(&repo_dir);
+
+    let human = key_from_seed(10);
+    let auditor = key_from_seed(11);
+    let oracle = key_from_seed(12);
+    let coordinator = key_from_seed(13);
+    let worker = key_from_seed(14);
+
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("bp.ledger"),
+        meta_ledger_path: tmp.path.join("meta.ledger"),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+    })
+    .expect("start server");
+
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect client");
+    let tasks = vec![
+        TaskNode {
+            id: "task-1".to_string(),
+            target_module: "src/lib.rs".to_string(),
+            depends_on: vec![],
+        },
+        TaskNode {
+            id: "task-2".to_string(),
+            target_module: "src/lib.rs".to_string(),
+            depends_on: vec!["task-1".to_string()],
+        },
+    ];
+    let (mut height, mut tip) = bootstrap_ledger_to_execution(
+        &client,
+        &human,
+        &auditor,
+        &oracle,
+        &coordinator,
+        manifest,
+        tasks,
+    );
+
+    // Worker claims task-1 and submits proofCandidate BEFORE oracle starts (tests catch-up!)
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        500,
+        Tx::LockClaim {
+            task_id: "task-1".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        600,
+        Tx::ProofCandidate {
+            task_id: "task-1".to_string(),
+            git_commit_hash: valid_commit.clone(),
+        },
+    );
+
+    let config = OracleConfig {
+        repo_path: repo_dir,
+        propose_addr: server.propose_addr().to_string(),
+        tip_addr: server.tip_addr().to_string(),
+        oracle_signing_key: oracle.clone(),
+        mock_verus: true,
+        verus_bin: None,
+    };
+
+    let daemon = OracleDaemon::start(config.clone()).expect("start oracle daemon");
+
+    // Wait for catch-up to verify task-1 and unlock task-2 to Ready
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let ProposeResponse::StateSnapshot { tasks, .. } = client.get_state().expect("get state")
+        {
+            let t1 = tasks.iter().find(|t| t.id == "task-1").expect("task-1");
+            let t2 = tasks.iter().find(|t| t.id == "task-2").expect("task-2");
+            if t1.status == TaskStatus::Completed && t2.status == TaskStatus::Ready {
+                break;
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for catch-up");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Calling verify_and_submit on an already-completed task skips submission cleanly
+    let skipped = verify_and_submit(&config, "task-1", &valid_commit)
+        .expect("skipping already-verified task must succeed");
+    assert!(matches!(skipped, VerificationOutcome::Verified { .. }));
+
+    // Unauthorized oracle key must return ProposalRejected when task is pending
+    // Refresh tip & submit task-2 candidate
+    let (h, t) = match client.get_state().expect("get state") {
+        ProposeResponse::StateSnapshot {
+            height, tip_hash, ..
+        } => (height, tip_hash),
+        other => panic!("unexpected {other:?}"),
+    };
+    height = h;
+    tip = t;
+    daemon.shutdown().expect("shutdown oracle");
+
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        700,
+        Tx::LockClaim {
+            task_id: "task-2".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        800,
+        Tx::ProofCandidate {
+            task_id: "task-2".to_string(),
+            git_commit_hash: valid_commit.clone(),
+        },
+    );
+
+    let wrong_key_cfg = OracleConfig {
+        oracle_signing_key: key_from_seed(99),
+        ..config
+    };
+    let err = verify_and_submit(&wrong_key_cfg, "task-2", &valid_commit)
+        .expect_err("wrong oracle key must be rejected by ledgerd");
+    assert!(matches!(err, OracleError::ProposalRejected(_)));
+
+    server.shutdown().expect("shutdown server");
+}
+
+#[test]
+fn git_helpers_diff_error_and_default_cargo_verus_path() {
+    // 1. diff_commit error on nonexistent rev + default cargo verus_bin=None path
+    let repo = TempDir::new("git-extra");
+    let (base_commit, manifest) = init_test_repo(&repo.path);
+    let checkout = match TempCheckout::create(&repo.path, &base_commit).expect("checkout") {
+        CheckoutOutcome::Ready(co) => co,
+        CheckoutOutcome::InvalidCommit(msg) => panic!("unexpected invalid commit: {msg}"),
+    };
+    let err = checkout
+        .diff_commit("nonexistent-rev-0000")
+        .expect_err("diff_commit on unknown rev must fail");
+    assert!(matches!(err, OracleError::Git(_)));
+    drop(checkout);
+
+    // Default verus_bin: None runs `cargo verus verify -- --no-cheating` (rejects because no Cargo.toml)
+    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, None)
+        .expect("cargo invocation should return Rejected on non-cargo dir");
+    assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
+
+    // Word-boundary scanner continues past non-bounded prefix to catch later violation
+    let combined_line = format!(
+        "+++ b/src/lib.rs\n+my_{}1); {}false);\n",
+        concat!("assu", "me("),
+        concat!("assu", "me(")
+    );
+    let violations = audit_diff_added_lines(&combined_line)
+        .expect_err("second word-bounded call must be caught");
+    assert_eq!(violations.len(), 1);
+
+    // CAS conflict helper classification
+    assert!(is_cas_conflict("CAS prev_hash mismatch: height 5"));
+    assert!(is_cas_conflict("prev_hash mismatch"));
+    assert!(!is_cas_conflict("unauthorized signer"));
+}
+
+#[test]
+fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
+    let tmp = TempDir::new("daemon-live");
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let (valid_commit, manifest) = init_test_repo(&repo_dir);
+
+    // Create a second commit that violates mock-verus
+    fs::write(
+        repo_dir.join("src").join("lib.rs"),
+        format!("pub fn cheat() {{ {}false); }}\n", concat!("assu", "me(")),
+    )
+    .expect("write cheat");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "cheat commit"]);
+    let bad_commit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let human = key_from_seed(20);
+    let auditor = key_from_seed(21);
+    let oracle = key_from_seed(22);
+    let coordinator = key_from_seed(23);
+    let worker = key_from_seed(24);
+
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("bp.ledger"),
+        meta_ledger_path: tmp.path.join("meta.ledger"),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+    })
+    .expect("start server");
+
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect client");
+    let tasks = vec![TaskNode {
+        id: "task-live".to_string(),
+        target_module: "src/lib.rs".to_string(),
+        depends_on: vec![],
+    }];
+    let (mut height, mut tip) = bootstrap_ledger_to_execution(
+        &client,
+        &human,
+        &auditor,
+        &oracle,
+        &coordinator,
+        manifest,
+        tasks,
+    );
+
+    let daemon = OracleDaemon::start(OracleConfig {
+        repo_path: repo_dir.clone(),
+        propose_addr: server.propose_addr().to_string(),
+        tip_addr: server.tip_addr().to_string(),
+        oracle_signing_key: oracle.clone(),
+        mock_verus: true,
+        verus_bin: None,
+    })
+    .expect("start live daemon");
+    thread::sleep(Duration::from_millis(100));
+
+    // Submit bad commit over Pub0 -> ProofRejected
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        500,
+        Tx::LockClaim {
+            task_id: "task-live".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        600,
+        Tx::ProofCandidate {
+            task_id: "task-live".to_string(),
+            git_commit_hash: bad_commit,
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let ProposeResponse::StateSnapshot {
+            height: h,
+            tip_hash: t,
+            tasks,
+            ..
+        } = client.get_state().expect("get state")
+        {
+            let task = tasks.iter().find(|x| x.id == "task-live").expect("task");
+            if task.status == TaskStatus::Ready && task.retry_count == 1 {
+                height = h;
+                tip = t;
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live reject"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Submit valid commit over Pub0 -> ProofVerified
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        700,
+        Tx::LockClaim {
+            task_id: "task-live".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        800,
+        Tx::ProofCandidate {
+            task_id: "task-live".to_string(),
+            git_commit_hash: valid_commit,
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let ProposeResponse::StateSnapshot { tasks, .. } = client.get_state().expect("get state")
+        {
+            let task = tasks.iter().find(|x| x.id == "task-live").expect("task");
+            if task.status == TaskStatus::Completed {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for live verify"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Drop OracleHandle directly (exercises Drop impl)
+    drop(daemon);
+
+    // Exercise run_with_args sleep loop by flipping stop flag from another thread
+    let key_path = tmp.path.join("oracle.key");
+    let hex_key = "11".repeat(32);
+    fs::write(&key_path, hex_key).expect("write key");
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_clone = std::sync::Arc::clone(&stop);
+    let flipper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(60));
+        stop_clone.store(true, Ordering::Release);
+    });
+    let code = run_with_args(
+        [
+            "verus-oracle",
+            "--repo",
+            repo_dir.to_str().expect("utf8"),
+            "--propose-addr",
+            server.propose_addr(),
+            "--tip-addr",
+            server.tip_addr(),
+            "--key",
+            key_path.to_str().expect("utf8"),
+            "--mock-verus",
+        ],
+        &stop,
+    );
+    flipper.join().expect("join flipper");
+    assert_eq!(code, ExitCode::SUCCESS);
+
+    // Exercise daemon resilience when initial catch-up fails (invalid propose_addr)
+    let bad_catchup = OracleDaemon::start(OracleConfig {
+        repo_path: repo_dir.clone(),
+        propose_addr: "invalid://propose".to_string(),
+        tip_addr: server.tip_addr().to_string(),
+        oracle_signing_key: oracle.clone(),
+        mock_verus: true,
+        verus_bin: None,
+    })
+    .expect("start daemon with invalid propose_addr");
+    thread::sleep(Duration::from_millis(80));
+    bad_catchup.shutdown().expect("shutdown bad catchup daemon");
+
+    server.shutdown().expect("shutdown server");
+}
+
+#[test]
+fn daemon_survives_verification_errors_in_catchup_and_pub0() {
+    let tmp = TempDir::new("daemon-errors");
+    let human = key_from_seed(30);
+    let auditor = key_from_seed(31);
+    let oracle = key_from_seed(32);
+    let coordinator = key_from_seed(33);
+    let worker = key_from_seed(34);
+
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("bp.ledger"),
+        meta_ledger_path: tmp.path.join("meta.ledger"),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+    })
+    .expect("start server");
+
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect");
+    let tasks = vec![
+        TaskNode {
+            id: "err-1".to_string(),
+            target_module: "src/a.rs".to_string(),
+            depends_on: vec![],
+        },
+        TaskNode {
+            id: "err-2".to_string(),
+            target_module: "src/b.rs".to_string(),
+            depends_on: vec![],
+        },
+    ];
+    let (mut height, mut tip) = bootstrap_ledger_to_execution(
+        &client,
+        &human,
+        &auditor,
+        &oracle,
+        &coordinator,
+        vec![],
+        tasks,
+    );
+
+    // Put err-1 in PendingVerification before daemon starts with missing repo_path
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        500,
+        Tx::LockClaim {
+            task_id: "err-1".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        510,
+        Tx::ProofCandidate {
+            task_id: "err-1".to_string(),
+            git_commit_hash: "0123456789abcdef".to_string(),
+        },
+    );
+
+    let daemon = OracleDaemon::start(OracleConfig {
+        repo_path: tmp.path.join("missing-repo"),
+        propose_addr: server.propose_addr().to_string(),
+        tip_addr: server.tip_addr().to_string(),
+        oracle_signing_key: oracle,
+        mock_verus: true,
+        verus_bin: None,
+    })
+    .expect("start daemon with missing repo");
+    thread::sleep(Duration::from_millis(120));
+
+    // Also trigger live Pub0 ProofCandidate error on err-2
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        600,
+        Tx::LockClaim {
+            task_id: "err-2".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        610,
+        Tx::ProofCandidate {
+            task_id: "err-2".to_string(),
+            git_commit_hash: "fedcba9876543210".to_string(),
+        },
+    );
+    thread::sleep(Duration::from_millis(120));
+
+    daemon.shutdown().expect("shutdown error daemon");
+    server.shutdown().expect("shutdown server");
+}
+
+#[test]
+fn cas_retry_and_unexpected_response_handling() {
+    let key = key_from_seed(40);
+    let outcome = VerificationOutcome::Verified {
+        artifact_hash: [0x55; 32],
+    };
+
+    let make_snapshot = |height: u64, tip: [u8; 32]| ProposeResponse::StateSnapshot {
+        phase: ledger_core::WorkflowPhase::AutonomousExecution,
+        height,
+        tip_hash: tip,
+        tasks: vec![ledger_core::TaskState {
+            id: "t-cas".to_string(),
+            target_module: "src/lib.rs".to_string(),
+            depends_on: vec![],
+            status: TaskStatus::PendingVerification,
+            locked_by: Some([1u8; 16]),
+            lease_until_ns: Some(9_999_999),
+            pending_commit: Some("abc123".to_string()),
+            retry_count: 0,
+        }],
+        swarm_board: vec![],
+        frozen_spec_manifest: vec![],
+    };
+
+    // 1. Unexpected response in extract_state_snapshot
+    let err = extract_state_snapshot(ProposeResponse::Blocks { blocks: vec![] })
+        .err()
+        .expect("non-snapshot must fail");
+    assert!(matches!(err, OracleError::UnexpectedResponse(_)));
+
+    // 2. CAS conflict on attempt 1, Ack on attempt 2
+    let attempts = std::cell::Cell::new(0usize);
+    submit_verdict_with_ops(
+        &key,
+        "t-cas",
+        "abc123",
+        &outcome,
+        || {
+            let n = attempts.get();
+            Ok(make_snapshot(5 + n as u64, [n as u8; 32]))
+        },
+        |_prev, _blk| {
+            let next = attempts.get() + 1;
+            attempts.set(next);
+            if next == 1 {
+                Ok(ProposeResponse::Rejected {
+                    reason: "CAS prev_hash mismatch: tip moved".to_string(),
+                })
+            } else {
+                Ok(ProposeResponse::Ack {
+                    height: 6,
+                    block_hash: [0xaa; 32],
+                })
+            }
+        },
+    )
+    .expect("CAS retry must succeed on second attempt");
+    assert_eq!(attempts.get(), 2);
+
+    // 3. Exhausted CAS retries
+    let err = submit_verdict_with_ops(
+        &key,
+        "t-cas",
+        "abc123",
+        &outcome,
+        || Ok(make_snapshot(10, [1u8; 32])),
+        |_prev, _blk| {
+            Ok(ProposeResponse::Rejected {
+                reason: "CAS prev_hash mismatch".to_string(),
+            })
+        },
+    )
+    .expect_err("exhausted CAS retries must return error");
+    assert!(matches!(
+        err,
+        OracleError::CasRetriesExhausted { attempts: 16 }
+    ));
+
+    // 4. Unexpected response from propose_block
+    let err = submit_verdict_with_ops(
+        &key,
+        "t-cas",
+        "abc123",
+        &outcome,
+        || Ok(make_snapshot(10, [1u8; 32])),
+        |_prev, _blk| Ok(ProposeResponse::Blocks { blocks: vec![] }),
+    )
+    .expect_err("unexpected propose_block response must fail");
+    assert!(matches!(err, OracleError::UnexpectedResponse(_)));
+}

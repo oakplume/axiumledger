@@ -1,0 +1,15 @@
+[package]
+name = "verus-oracle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3 = "1.5"
+clap = { version = "4.5", features = ["derive"] }
+ledger-core = { version = "0.1.0", path = "../ledger-core" }
+ledger-proto = { version = "0.1.0", path = "../ledger-proto" }
+ledgerd = { version = "0.1.0", path = "../ledgerd" }
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"

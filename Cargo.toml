@@ -4,6 +4,7 @@ members = [
     "crates/ledger-proto",
     "crates/ledger-core",
     "crates/ledgerd",
+    "crates/verus-oracle",
     "crates/harness-cli",
 ]
 
