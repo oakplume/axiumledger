@@ -1,6 +1,9 @@
 /target/
+.axiomledger/
 .worktrees/
 .artifacts/
 ledgers/*.ledger
 *.key
 *.pem
+docs/_build/
+.venv-docs/

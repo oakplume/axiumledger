@@ -999,3 +999,522 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
 
     server.shutdown().expect("shutdown sequencer");
 }
+
+#[test]
+fn init_workspace_and_config_discovery_work_cross_platform() {
+    use crate::config::{discover_config, init_workspace, load_config_file, InitOptions};
+
+    let tmp = TempDir::new("init-workspace");
+    let opts = InitOptions {
+        root_dir: tmp.path.clone(),
+        repo: tmp.path.clone(),
+        propose_addr: "tcp://127.0.0.1:7190".to_string(),
+        tip_addr: "tcp://127.0.0.1:7191".to_string(),
+        force: false,
+    };
+
+    let first = init_workspace(&opts).expect("init workspace");
+    assert!(first.config_path.is_file());
+    assert!(first.key_path(KeyRole::Human).is_file());
+    assert!(first.key_path(KeyRole::Auditor).is_file());
+    assert!(first.key_path(KeyRole::Oracle).is_file());
+    assert!(first.key_path(KeyRole::Coordinator).is_file());
+    assert_eq!(first.config.repo, ".");
+    assert_eq!(first.repo_path(), tmp.path.join("."));
+    assert!(first.ledger_path().ends_with("active.ledger"));
+    assert!(first.meta_ledger_path().ends_with("meta.ledger"));
+
+    // Idempotent re-init preserves existing keys.
+    let second = init_workspace(&opts).expect("re-init workspace");
+    assert_eq!(first.pubkey(KeyRole::Human), second.pubkey(KeyRole::Human));
+    assert_eq!(
+        first.pubkey(KeyRole::Auditor),
+        second.pubkey(KeyRole::Auditor)
+    );
+    assert_eq!(
+        first.pubkey(KeyRole::Oracle),
+        second.pubkey(KeyRole::Oracle)
+    );
+    assert_eq!(
+        first.pubkey(KeyRole::Coordinator),
+        second.pubkey(KeyRole::Coordinator)
+    );
+
+    // --force regenerates keys.
+    let mut forced_opts = opts.clone();
+    forced_opts.force = true;
+    let forced = init_workspace(&forced_opts).expect("forced init");
+    assert_ne!(first.pubkey(KeyRole::Human), forced.pubkey(KeyRole::Human));
+
+    // Discovery from a nested subdirectory finds .axiomledger/config.json.
+    let nested = tmp.path.join("a/b/c");
+    fs::create_dir_all(&nested).expect("create nested dir");
+    let discovered = discover_config(None, &nested)
+        .expect("discover config")
+        .expect("config should be found");
+    assert_eq!(discovered.config, forced.config);
+
+    // Explicit config path loads directly.
+    let explicit = discover_config(Some(&forced.config_path), &nested)
+        .expect("explicit discover")
+        .expect("explicit config found");
+    assert_eq!(explicit.config, forced.config);
+
+    let reloaded = load_config_file(&forced.config_path).expect("reload config");
+    assert_eq!(reloaded.root_dir, tmp.path);
+
+    // Relative sub-repo path is normalized.
+    let sub_repo = tmp.path.join("subrepo");
+    fs::create_dir_all(&sub_repo).expect("create subrepo");
+    let sub_loaded = init_workspace(&InitOptions {
+        root_dir: tmp.path.clone(),
+        repo: sub_repo,
+        propose_addr: "tcp://127.0.0.1:7190".to_string(),
+        tip_addr: "tcp://127.0.0.1:7191".to_string(),
+        force: false,
+    })
+    .expect("init with subrepo");
+    assert_eq!(sub_loaded.config.repo, "subrepo");
+
+    // Empty temp dir without config returns None.
+    let empty_dir = TempDir::new("no-config");
+    let missing = discover_config(None, &empty_dir.path).expect("discover in empty dir");
+    assert!(missing.is_none());
+}
+
+#[test]
+fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use swarm_runtime::WorkerPreset;
+
+    use crate::config::{init_workspace, InitOptions};
+    use crate::supervisor::{build_daemon_specs, run_daemon, run_up, DaemonKind, UpOptions};
+
+    let tmp = TempDir::new("supervisor-specs");
+    let loaded = init_workspace(&InitOptions {
+        root_dir: tmp.path.clone(),
+        repo: tmp.path.clone(),
+        propose_addr: "tcp://127.0.0.1:7192".to_string(),
+        tip_addr: "tcp://127.0.0.1:7193".to_string(),
+        force: false,
+    })
+    .expect("init workspace");
+
+    let preset_specs = build_daemon_specs(
+        &loaded,
+        &UpOptions {
+            worker: Some(WorkerPreset::Codex),
+            workers: 2,
+            worker_cmd: None,
+            worker_args: Vec::new(),
+            mock_verus: true,
+            verus_bin: Some(PathBuf::from("cargo-verus")),
+            no_swarm: false,
+        },
+    );
+    assert_eq!(preset_specs.len(), 3);
+    assert_eq!(preset_specs[0].name, "ledgerd");
+    assert!(preset_specs[0].args.contains(&"ledgerd".to_string()));
+    assert_eq!(preset_specs[1].name, "oracle");
+    assert!(preset_specs[1].args.contains(&"--mock-verus".to_string()));
+    assert!(preset_specs[1].args.contains(&"--verus-bin".to_string()));
+    assert_eq!(preset_specs[2].name, "swarm");
+    assert!(preset_specs[2].args.contains(&"--worker".to_string()));
+    assert!(preset_specs[2].args.contains(&"codex".to_string()));
+
+    let custom_specs = build_daemon_specs(
+        &loaded,
+        &UpOptions {
+            worker: None,
+            workers: 1,
+            worker_cmd: Some("opencode".to_string()),
+            worker_args: vec!["run".to_string(), "{prompt}".to_string()],
+            mock_verus: false,
+            verus_bin: None,
+            no_swarm: false,
+        },
+    );
+    assert!(custom_specs[2].args.contains(&"--worker-cmd".to_string()));
+    assert!(custom_specs[2].args.contains(&"opencode".to_string()));
+    assert!(custom_specs[2].args.contains(&"--worker-arg".to_string()));
+
+    let no_swarm_specs = build_daemon_specs(
+        &loaded,
+        &UpOptions {
+            worker: None,
+            workers: 1,
+            worker_cmd: None,
+            worker_args: Vec::new(),
+            mock_verus: false,
+            verus_bin: None,
+            no_swarm: true,
+        },
+    );
+    assert_eq!(no_swarm_specs.len(), 2);
+
+    // Zero workers fails fast before spawning any child process.
+    let stop = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let zero_err = run_up(
+        Path::new("axiomledger"),
+        &loaded,
+        &UpOptions {
+            worker: Some(WorkerPreset::Mock),
+            workers: 0,
+            worker_cmd: None,
+            worker_args: Vec::new(),
+            mock_verus: true,
+            verus_bin: None,
+            no_swarm: false,
+        },
+        &stop,
+        &mut out,
+    )
+    .expect_err("workers=0 must fail");
+    assert!(matches!(zero_err, CliError::InvalidArgument(_)));
+
+    // Daemon subcommands handle --help cleanly.
+    assert_eq!(
+        run_daemon(
+            DaemonKind::Ledgerd {
+                args: vec!["--help".to_string()]
+            },
+            &stop
+        ),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_daemon(
+            DaemonKind::Oracle {
+                args: vec!["--help".to_string()]
+            },
+            &stop
+        ),
+        std::process::ExitCode::SUCCESS
+    );
+    assert_eq!(
+        run_daemon(
+            DaemonKind::Swarm {
+                args: vec!["--help".to_string()]
+            },
+            &stop
+        ),
+        std::process::ExitCode::SUCCESS
+    );
+}
+
+#[test]
+fn cli_init_and_config_auto_fill_simplified_gate_commands() {
+    use crate::{execute_command, Command};
+
+    let tmp = TempDir::new("simplified-cli");
+    let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let propose_addr = format!("ipc:///tmp/verus-cli-simple-{pid}-{seq}-propose.ipc");
+    let tip_addr = format!("ipc:///tmp/verus-cli-simple-{pid}-{seq}-tip.ipc");
+
+    let init_out = run_cli(&[
+        "axiomledger",
+        "init",
+        "--dir",
+        tmp.path.to_str().expect("path"),
+        "--propose-addr",
+        &propose_addr,
+        "--tip-addr",
+        &tip_addr,
+    ])
+    .expect("axiomledger init");
+    assert!(init_out.contains("initialized="));
+    assert!(init_out.contains(&propose_addr));
+
+    let config_path = tmp.path.join(".axiomledger/config.json");
+    let loaded = crate::config::load_config_file(&config_path).expect("load config");
+    let human_key = load_signing_key(&loaded.key_path(KeyRole::Human)).expect("load human key");
+
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: loaded.ledger_path(),
+        meta_ledger_path: loaded.meta_ledger_path(),
+        blobs_dir: None,
+        human_root_pubkey: human_key.verifying_key().to_bytes(),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: Some(300_000_000_000),
+    })
+    .expect("start sequencer");
+
+    let intent_path = tmp.path.join("intent.md");
+    fs::write(&intent_path, "# Simplified intent\n").expect("write intent");
+    let audit_path = tmp.path.join("audit.md");
+    fs::write(&audit_path, "# Audit OK\n").expect("write audit");
+    let specs_dir = tmp.path.join("specs");
+    fs::create_dir_all(&specs_dir).expect("create specs");
+    fs::write(specs_dir.join("spec.rs"), "pub fn ok() -> bool { true }\n").expect("write spec");
+    let dag_path = tmp.path.join("dag.json");
+    fs::write(
+        &dag_path,
+        r#"[{"id":"task_1","target_module":"crates/demo","depends_on":[]}]"#,
+    )
+    .expect("write dag");
+
+    let cfg_arg = config_path.to_str().expect("config path");
+
+    // Gate 1 without passing --key, --propose-addr, or any role pubkeys!
+    let out1 = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "submit-intent",
+        "--file",
+        intent_path.to_str().expect("intent"),
+    ])
+    .expect("simplified submit-intent");
+    assert!(out1.contains("committed=IntentSubmitted"));
+
+    // Gate 2 without --key or --propose-addr!
+    let out2 = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "audit-blueprint",
+        "--report",
+        audit_path.to_str().expect("audit"),
+        "--specs",
+        specs_dir.to_str().expect("specs"),
+    ])
+    .expect("simplified audit-blueprint");
+    assert!(out2.contains("committed=BlueprintValidated"));
+
+    // Gate 3 without --key, --repo-root, or --propose-addr!
+    let out3 = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "confirm-blueprint",
+        "--specs",
+        specs_dir.to_str().expect("specs"),
+    ])
+    .expect("simplified confirm-blueprint");
+    assert!(out3.contains("committed=BlueprintConfirmed"));
+
+    // Gate 4 without --key or --propose-addr!
+    let out4 = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "confirm-dag",
+        "--dag",
+        dag_path.to_str().expect("dag"),
+    ])
+    .expect("simplified confirm-dag");
+    assert!(out4.contains("committed=DagConfirmed"));
+
+    // swarm-board without --propose-addr!
+    let board = run_cli(&["axiomledger", "--config", cfg_arg, "swarm-board"])
+        .expect("simplified swarm-board");
+    assert!(board.contains("Phase: AutonomousExecution"));
+
+    // Missing required flags when no config is provided must produce clear errors.
+    let err_no_cfg = execute_command(
+        Command::Seal {
+            key: None,
+            propose_addr: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("seal without config or flags must fail");
+    assert!(matches!(err_no_cfg, CliError::InvalidArgument(_)));
+
+    let err_no_propose = execute_command(
+        Command::Seal {
+            key: Some(loaded.key_path(KeyRole::Human)),
+            propose_addr: None,
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("seal without propose-addr must fail");
+    assert!(matches!(err_no_propose, CliError::InvalidArgument(_)));
+
+    let err_no_pubkey = execute_command(
+        Command::SubmitIntent {
+            file: intent_path.clone(),
+            key: Some(loaded.key_path(KeyRole::Human)),
+            auditor_pubkey: None,
+            oracle_pubkey: None,
+            coordinator_pubkey: None,
+            propose_addr: Some(propose_addr.clone()),
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("submit-intent without auditor-pubkey must fail");
+    assert!(matches!(err_no_pubkey, CliError::InvalidArgument(_)));
+
+    let err_up_no_cfg = execute_command(
+        Command::Up {
+            worker: None,
+            workers: 1,
+            worker_cmd: None,
+            worker_args: Vec::new(),
+            mock_verus: true,
+            verus_bin: None,
+            no_swarm: true,
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("up without config must fail");
+    assert!(matches!(err_up_no_cfg, CliError::InvalidArgument(_)));
+
+    // Daemon subcommand through run_with_args (clap help and non-zero failure).
+    let daemon_help =
+        run_cli(&["axiomledger", "daemon", "ledgerd", "--help"]).expect("daemon ledgerd --help");
+    assert!(daemon_help.contains("Usage:"));
+
+    let daemon_bad = run_cli(&["axiomledger", "daemon", "ledgerd", "--unknown-flag-xyz"])
+        .expect_err("invalid daemon flag must fail");
+    assert!(matches!(daemon_bad, CliError::InvalidArgument(_)));
+
+    server.shutdown().expect("shutdown sequencer");
+}
+
+#[test]
+fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+    use swarm_runtime::WorkerPreset;
+
+    use crate::config::{init_workspace, InitOptions};
+    use crate::supervisor::{run_up, UpOptions};
+
+    let tmp = TempDir::new("supervisor-run-up");
+    let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let propose_addr = format!("ipc:///tmp/verus-sup-{pid}-{seq}-propose.ipc");
+    let tip_addr = format!("ipc:///tmp/verus-sup-{pid}-{seq}-tip.ipc");
+
+    let loaded = init_workspace(&InitOptions {
+        root_dir: tmp.path.clone(),
+        repo: tmp.path.clone(),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        force: false,
+    })
+    .expect("init workspace");
+
+    let opts = UpOptions {
+        worker: Some(WorkerPreset::Mock),
+        workers: 1,
+        worker_cmd: None,
+        worker_args: Vec::new(),
+        mock_verus: true,
+        verus_bin: None,
+        no_swarm: false,
+    };
+
+    // 1. Missing executable returns an I/O error cleanly.
+    let stop = AtomicBool::new(false);
+    let mut out = Vec::new();
+    let spawn_err = run_up(
+        Path::new("nonexistent-axiomledger-binary-xyz"),
+        &loaded,
+        &opts,
+        &stop,
+        &mut out,
+    )
+    .expect_err("missing binary must fail");
+    assert!(matches!(spawn_err, CliError::Io(_)));
+
+    fn write_test_script(path: &Path, windows_body: &str, unix_body: &str) {
+        if cfg!(windows) {
+            fs::write(path, windows_body).expect("write cmd");
+        } else {
+            fs::write(path, unix_body).expect("write sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(path).expect("metadata").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(path, perms).expect("chmod +x");
+            }
+        }
+    }
+
+    // 2. Early-exiting ledgerd child fails wait_for_ledgerd_ready immediately.
+    let early_exit_exe = if cfg!(windows) {
+        tmp.path.join("exit_fast.cmd")
+    } else {
+        tmp.path.join("exit_fast.sh")
+    };
+    write_test_script(
+        &early_exit_exe,
+        "@echo off\r\nexit /b 1\r\n",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let mut out_early = Vec::new();
+    let early_err = run_up(&early_exit_exe, &loaded, &opts, &stop, &mut out_early)
+        .expect_err("early-exiting ledgerd must fail");
+    assert!(matches!(early_err, CliError::InvalidArgument(_)));
+
+    // 3. With a live sequencer on propose_addr and a fake binary that keeps ledgerd/oracle
+    //    alive while swarm exits 0, run_up logs swarm completion and stops cleanly on Ctrl+C.
+    let human_key = load_signing_key(&loaded.key_path(KeyRole::Human)).expect("load human key");
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: loaded.ledger_path(),
+        meta_ledger_path: loaded.meta_ledger_path(),
+        blobs_dir: None,
+        human_root_pubkey: human_key.verifying_key().to_bytes(),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: Some(300_000_000_000),
+    })
+    .expect("start sequencer");
+
+    let fake_exe = if cfg!(windows) {
+        tmp.path.join("fake_axiomledger.cmd")
+    } else {
+        tmp.path.join("fake_axiomledger.sh")
+    };
+    write_test_script(
+        &fake_exe,
+        "@echo off\r\nif \"%2\"==\"swarm\" exit /b 0\r\nping -n 6 127.0.0.1 >nul\r\n",
+        "#!/bin/sh\nif [ \"$2\" = \"swarm\" ]; then exit 0; fi\nsleep 5\n",
+    );
+
+    let stop_shared = Arc::new(AtomicBool::new(false));
+    let stop_trigger = Arc::clone(&stop_shared);
+    let stopper = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(350));
+        stop_trigger.store(true, Ordering::Release);
+    });
+
+    let mut out_ok = Vec::new();
+    run_up(&fake_exe, &loaded, &opts, &stop_shared, &mut out_ok)
+        .expect("run_up should stop cleanly");
+    stopper.join().expect("stopper thread");
+
+    let ok_text = String::from_utf8(out_ok).expect("utf8 output");
+    assert!(ok_text.contains("started=ledgerd"));
+    assert!(ok_text.contains("started=oracle"));
+    assert!(ok_text.contains("started=swarm"));
+    assert!(ok_text.contains("completed=swarm status=0"));
+    assert!(ok_text.contains("status=stopped"));
+
+    // 4. If a daemon exits with non-zero status while running, run_up terminates all and errors.
+    let fail_oracle_exe = if cfg!(windows) {
+        tmp.path.join("fail_oracle.cmd")
+    } else {
+        tmp.path.join("fail_oracle.sh")
+    };
+    write_test_script(
+        &fail_oracle_exe,
+        "@echo off\r\nif \"%2\"==\"oracle\" exit /b 2\r\nping -n 6 127.0.0.1 >nul\r\n",
+        "#!/bin/sh\nif [ \"$2\" = \"oracle\" ]; then exit 2; fi\nsleep 5\n",
+    );
+    let stop_never = AtomicBool::new(false);
+    let mut out_fail = Vec::new();
+    let fail_err = run_up(&fail_oracle_exe, &loaded, &opts, &stop_never, &mut out_fail)
+        .expect_err("failing oracle must abort run_up");
+    assert!(matches!(fail_err, CliError::InvalidArgument(_)));
+
+    server.shutdown().expect("shutdown sequencer");
+}

@@ -1520,3 +1520,101 @@ async fn worker_skips_proof_candidate_when_lease_expires_mid_execution() {
 
     server.shutdown().expect("shutdown server");
 }
+
+#[test]
+fn worker_presets_and_arg_templates_render_deterministically() {
+    use crate::executor::{
+        render_arg_template, render_default_worker_prompt, resolve_program_in_path, WorkerPreset,
+    };
+
+    assert_eq!(WorkerPreset::Codex.as_str(), "codex");
+    assert_eq!(WorkerPreset::Opencode.as_str(), "opencode");
+    assert_eq!(WorkerPreset::Mock.as_str(), "mock");
+
+    let codex = CommandWorkerExecutor::from_preset(WorkerPreset::Codex).expect("codex preset");
+    assert_eq!(codex.program(), "codex");
+    assert_eq!(codex.args(), &["exec", "--full-auto", "{prompt}"]);
+
+    let opencode =
+        CommandWorkerExecutor::from_preset(WorkerPreset::Opencode).expect("opencode preset");
+    assert_eq!(opencode.program(), "opencode");
+    assert_eq!(opencode.args(), &["run", "{prompt}"]);
+
+    assert!(CommandWorkerExecutor::from_preset(WorkerPreset::Mock).is_none());
+
+    let ctx = TaskExecutionContext {
+        task_id: "task_alpha".to_string(),
+        target_module: "crates/demo/src/lib.rs".to_string(),
+        worktree_path: PathBuf::from("/tmp/wt-task_alpha"),
+        parent_handoffs: Vec::new(),
+        parent_handoff_blobs: Vec::new(),
+    };
+
+    let prompt = render_default_worker_prompt(&ctx);
+    assert!(prompt.contains("task_alpha"));
+    assert!(prompt.contains("crates/demo/src/lib.rs"));
+    assert!(prompt.contains("frozen spec files"));
+
+    let rendered = render_arg_template(
+        "id={task_id};mod={target_module};wt={worktree_path};n={parent_handoff_count}",
+        &ctx,
+    );
+    assert!(rendered.contains("id=task_alpha"));
+    assert!(rendered.contains("mod=crates/demo/src/lib.rs"));
+    assert!(rendered.contains("n=0"));
+
+    let with_prompt = render_arg_template("{prompt}", &ctx);
+    assert_eq!(with_prompt, prompt);
+
+    assert_eq!(
+        resolve_program_in_path("./custom/bin", None),
+        PathBuf::from("./custom/bin")
+    );
+    assert_eq!(
+        resolve_program_in_path("tool.exe", None),
+        PathBuf::from("tool.exe")
+    );
+    assert_eq!(
+        resolve_program_in_path("nonexistent_tool_xyz", None),
+        PathBuf::from("nonexistent_tool_xyz")
+    );
+
+    let tmp = TempTestDir::new("resolve-path");
+    let fake_bin = if cfg!(windows) {
+        tmp.path.join("myagent.cmd")
+    } else {
+        tmp.path.join("myagent")
+    };
+    fs::write(&fake_bin, "echo ok").expect("write fake bin");
+    let path_env = std::env::join_paths([&tmp.path]).expect("join paths");
+    assert_eq!(
+        resolve_program_in_path("myagent", Some(path_env.as_os_str())),
+        fake_bin
+    );
+}
+
+#[test]
+fn cli_parses_worker_preset_flag() {
+    use crate::executor::WorkerPreset;
+
+    let tmp = TempTestDir::new("cli-preset");
+    let key_path = tmp.path.join("coord.key");
+    write_hex_key(&key_path, &key_from_seed(42));
+
+    let cfg = parse_config_from([
+        "swarm-runtime",
+        "--repo",
+        tmp.path.to_str().expect("utf8 path"),
+        "--propose-addr",
+        "tcp://127.0.0.1:7100",
+        "--tip-addr",
+        "tcp://127.0.0.1:7101",
+        "--coordinator-key",
+        key_path.to_str().expect("utf8 key"),
+        "--worker",
+        "codex",
+    ])
+    .expect("parse codex preset");
+    assert_eq!(cfg.worker_preset, Some(WorkerPreset::Codex));
+    assert!(!cfg.mock);
+}

@@ -79,7 +79,5 @@ jobs:
           CLEAN_DIR="$(mktemp -d)"
           EXT=""
           if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
-          for bin in harness-cli ledgerd verus-oracle swarm-runtime; do
-            cp "target/release/${bin}${EXT}" "${CLEAN_DIR}/"
-          done
-          (cd "${CLEAN_DIR}" && for bin in harness-cli ledgerd verus-oracle swarm-runtime; do "./${bin}${EXT}" --help >/dev/null; done)
+          cp "target/release/axiomledger${EXT}" "${CLEAN_DIR}/"
+          (cd "${CLEAN_DIR}" && "./axiomledger${EXT}" --help >/dev/null && "./axiomledger${EXT}" daemon ledgerd --help >/dev/null && "./axiomledger${EXT}" daemon oracle --help >/dev/null && "./axiomledger${EXT}" daemon swarm --help >/dev/null)

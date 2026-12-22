@@ -4,17 +4,24 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Human Root Key and External Auditor CLI plus live swarm-board viewer for verus-harness"
+description = "Unified AxiomLedger CLI, process-isolated daemon supervisor, and live swarm-board viewer"
+
+[[bin]]
+name = "axiomledger"
+path = "src/main.rs"
 
 [dependencies]
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
 getrandom = "0.3"
 ledger-core = { version = "0.1.0", path = "../ledger-core" }
 ledger-proto = { version = "0.1.0", path = "../ledger-proto" }
 ledgerd = { version = "0.1.0", path = "../ledgerd" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+swarm-runtime = { version = "0.1.0", path = "../swarm-runtime" }
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+verus-oracle = { version = "0.1.0", path = "../verus-oracle" }

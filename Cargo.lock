@@ -362,15 +362,18 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
+ "ctrlc",
  "getrandom",
  "ledger-core",
  "ledger-proto",
  "ledgerd",
  "serde",
  "serde_json",
+ "swarm-runtime",
  "thiserror",
  "tracing",
  "tracing-subscriber",
+ "verus-oracle",
 ]
 
 [[package]]
@@ -457,7 +460,6 @@ dependencies = [
  "blake3",
  "clap",
  "crc32fast",
- "ctrlc",
  "ledger-core",
  "ledger-proto",
  "nng",
@@ -747,7 +749,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
- "ctrlc",
  "getrandom",
  "ledger-core",
  "ledger-proto",
@@ -923,7 +924,6 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "clap",
- "ctrlc",
  "ledger-core",
  "ledger-proto",
  "ledgerd",

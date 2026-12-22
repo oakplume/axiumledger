@@ -12,7 +12,7 @@ use ledger_proto::SigningKey;
 
 use crate::coordinator::{Coordinator, CoordinatorConfig};
 use crate::error::SwarmError;
-use crate::executor::{CommandWorkerExecutor, MockWorkerExecutor, WorkerExecutor};
+use crate::executor::{CommandWorkerExecutor, MockWorkerExecutor, WorkerExecutor, WorkerPreset};
 use crate::rpc::load_signing_key;
 use crate::worker::{WorkerPool, WorkerPoolConfig};
 
@@ -47,11 +47,15 @@ pub struct CliArgs {
     #[arg(long, default_value_t = false)]
     pub mock: bool,
 
-    /// External command executed per task when `--mock` is false.
+    /// Built-in cross-platform worker preset (`codex`, `opencode`, `mock`).
+    #[arg(long, value_enum)]
+    pub worker: Option<WorkerPreset>,
+
+    /// External command executed per task when `--mock` and `--worker` are not set.
     #[arg(long, default_value = "cargo")]
     pub worker_cmd: String,
 
-    /// Arguments passed to `--worker-cmd` (may be repeated).
+    /// Arguments passed to `--worker-cmd` (may be repeated; supports `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`, `{prompt}`).
     #[arg(long = "worker-arg", allow_hyphen_values = true)]
     pub worker_args: Vec<String>,
 }
@@ -64,6 +68,7 @@ pub struct RuntimeConfig {
     pub coordinator_signing_key: SigningKey,
     pub workers: usize,
     pub mock: bool,
+    pub worker_preset: Option<WorkerPreset>,
     pub worker_cmd: String,
     pub worker_args: Vec<String>,
 }
@@ -84,6 +89,7 @@ impl CliArgs {
             coordinator_signing_key,
             workers: self.workers,
             mock: self.mock,
+            worker_preset: self.worker,
             worker_cmd: self.worker_cmd,
             worker_args: self.worker_args,
         })
@@ -150,6 +156,11 @@ fn run_runtime(cli: CliArgs, stop: &AtomicBool) -> Result<(), SwarmError> {
 
     let executor: Arc<dyn WorkerExecutor> = if config.mock {
         Arc::new(MockWorkerExecutor::new())
+    } else if let Some(preset) = config.worker_preset {
+        match CommandWorkerExecutor::from_preset(preset) {
+            Some(cmd_executor) => Arc::new(cmd_executor),
+            None => Arc::new(MockWorkerExecutor::new()),
+        }
     } else {
         Arc::new(CommandWorkerExecutor::new(
             config.worker_cmd,

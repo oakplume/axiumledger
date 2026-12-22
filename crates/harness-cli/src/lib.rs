@@ -2,8 +2,10 @@
 //! and live `swarm-board` inspection.
 
 pub mod board;
+pub mod config;
 pub mod crypto;
 pub mod manifest;
+pub mod supervisor;
 #[cfg(test)]
 mod tests;
 
@@ -12,17 +14,25 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ledger_proto::{sign_block, Hash32, Tx};
 use ledgerd::{LedgerClient, LedgerdError, ProposeResponse, TipSubscriber};
+use swarm_runtime::WorkerPreset;
 
 use crate::board::{follow_tip_blocks, format_blob_preview, render_state_snapshot_with_blobs};
+use crate::config::{
+    discover_config, init_workspace, InitOptions, LoadedConfig, DEFAULT_PROPOSE_ADDR,
+    DEFAULT_TIP_ADDR,
+};
 use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
 use crate::manifest::{
     build_spec_manifest, collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file,
 };
+use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 
 const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
 
@@ -80,20 +90,71 @@ impl KeyRole {
     }
 }
 
-/// Top-level CLI parser for `harness-cli`.
+/// Top-level CLI parser for `axiomledger`.
 #[derive(Debug, Parser)]
 #[command(
-    name = "harness-cli",
-    about = "Human Root Key & External Auditor CLI for verus-harness"
+    name = "axiomledger",
+    about = "Unified AxiomLedger CLI, process-isolated daemon supervisor, and live swarm-board viewer"
 )]
 pub struct Cli {
+    /// Optional explicit path to `.axiomledger/config.json` (auto-discovered by default).
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
 
-/// Supported subcommands for keys, 5-gate workflow transitions, and live board inspection.
+/// Supported subcommands for workspace setup, daemon supervision, 5-gate transitions, and live inspection.
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Initialize `.axiomledger/` with role keys, ledger storage, and `config.json`.
+    Init {
+        /// Project root directory where `.axiomledger/` is created (defaults to current directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Target Git repository path (defaults to the project root directory).
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        /// `nng` address for `ledgerd`'s `Rep0` proposal socket.
+        #[arg(long, default_value = DEFAULT_PROPOSE_ADDR)]
+        propose_addr: String,
+        /// `nng` address for `ledgerd`'s `Pub0` tip broadcast socket.
+        #[arg(long, default_value = DEFAULT_TIP_ADDR)]
+        tip_addr: String,
+        /// Regenerate existing role key files if they already exist.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Start `ledgerd`, `verus-oracle`, and `swarm-runtime` as isolated child OS processes.
+    Up {
+        /// Built-in cross-platform worker preset (`codex`, `opencode`, `mock`).
+        #[arg(long, value_enum)]
+        worker: Option<WorkerPreset>,
+        /// Number of concurrent workers in the pool.
+        #[arg(long, default_value_t = 4)]
+        workers: usize,
+        /// Custom worker executable when `--worker` is not set.
+        #[arg(long)]
+        worker_cmd: Option<String>,
+        /// Arguments passed to `--worker-cmd` (may be repeated; supports `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`, `{prompt}`).
+        #[arg(long = "worker-arg", allow_hyphen_values = true)]
+        worker_args: Vec<String>,
+        /// Use deterministic CI mock verifier instead of invoking `cargo verus`.
+        #[arg(long, default_value_t = false)]
+        mock_verus: bool,
+        /// Optional explicit path to the Verus or Cargo binary when `--mock-verus` is false.
+        #[arg(long)]
+        verus_bin: Option<PathBuf>,
+        /// Start only `ledgerd` and `verus-oracle` without spawning `swarm-runtime`.
+        #[arg(long, default_value_t = false)]
+        no_swarm: bool,
+    },
+    /// Run a single isolated daemon process (`ledgerd`, `oracle`, or `swarm`).
+    Daemon {
+        #[command(subcommand)]
+        kind: DaemonKind,
+    },
     /// Generate a new Ed25519 keypair using OS entropy and save the 32-byte hex seed.
     Keygen {
         #[arg(long, value_enum)]
@@ -106,15 +167,15 @@ pub enum Command {
         #[arg(long)]
         file: PathBuf,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        auditor_pubkey: String,
+        auditor_pubkey: Option<String>,
         #[arg(long)]
-        oracle_pubkey: String,
+        oracle_pubkey: Option<String>,
         #[arg(long)]
-        coordinator_pubkey: String,
+        coordinator_pubkey: Option<String>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 2: Record External Auditor blueprint validation report and draft spec manifest hash.
     AuditBlueprint {
@@ -123,18 +184,18 @@ pub enum Command {
         #[arg(long)]
         specs: PathBuf,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 2 (rejection): Record External Auditor blueprint rejection report and return to revision.
     RejectBlueprint {
         #[arg(long)]
         report: PathBuf,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 3: Freeze deterministic sorted BLAKE3 manifest of all files in `<specs>`.
     ConfirmBlueprint {
@@ -143,23 +204,23 @@ pub enum Command {
         #[arg(long)]
         repo_root: Option<PathBuf>,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 4: Confirm task DAG from `<dag.json>` and enter AutonomousExecution.
     ConfirmDag {
         #[arg(long)]
         dag: PathBuf,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Inspect live workflow phase, DAG task locks, and swarm board posts (optionally tailing Pub0).
     SwarmBoard {
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
         #[arg(long)]
         tip_addr: Option<String>,
         #[arg(long, default_value_t = false)]
@@ -174,9 +235,9 @@ pub enum Command {
         #[arg(long)]
         commit: String,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 5a (rejection): Record External Auditor work rejection report and reopen DAG tasks.
     RejectWork {
@@ -185,20 +246,33 @@ pub enum Command {
         #[arg(long = "reopen", required = true)]
         reopen_tasks: Vec<String>,
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
     /// Gate 5b: Seal the ledger at its current tip hash and anchor in meta.ledger.
     Seal {
         #[arg(long)]
-        key: PathBuf,
+        key: Option<PathBuf>,
         #[arg(long)]
-        propose_addr: String,
+        propose_addr: Option<String>,
     },
 }
 
-/// Entrypoint called by `src/main.rs` using `std::env::args_os()`.
+/// Entrypoint called by `src/main.rs` with a Ctrl+C shutdown flag.
+pub fn run_from_args_with_stop(stop: &AtomicBool) -> ExitCode {
+    init_tracing();
+    let mut stdout = io::stdout().lock();
+    match run_with_args_and_stop(std::env::args_os(), &mut stdout, stop) {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Entrypoint using `std::env::args_os()` without a custom stop signal.
 pub fn run_from_args() -> Result<(), CliError> {
     init_tracing();
     let mut stdout = io::stdout().lock();
@@ -207,6 +281,28 @@ pub fn run_from_args() -> Result<(), CliError> {
 
 /// Parses `args`, executes the selected subcommand, and writes output to `out`.
 pub fn run_with_args<I, T, W>(args: I, out: &mut W) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W: Write,
+{
+    let stop = AtomicBool::new(false);
+    let code = run_with_args_and_stop(args, out, &stop)?;
+    if code == ExitCode::SUCCESS {
+        Ok(())
+    } else {
+        Err(CliError::InvalidArgument(
+            "daemon exited with non-zero status".to_string(),
+        ))
+    }
+}
+
+/// Parses `args` and executes the selected subcommand with an explicit shutdown flag.
+pub fn run_with_args_and_stop<I, T, W>(
+    args: I,
+    out: &mut W,
+    stop: &AtomicBool,
+) -> Result<ExitCode, CliError>
 where
     I: IntoIterator<Item = T>,
     T: Into<OsString> + Clone,
@@ -221,16 +317,150 @@ where
             ) =>
         {
             write!(out, "{err}")?;
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
         Err(err) => return Err(CliError::ArgParse(err.to_string())),
     };
-    execute_command(cli.command, out)
+
+    if let Command::Daemon { kind } = cli.command {
+        return Ok(run_daemon(kind, stop));
+    }
+
+    let cwd = std::env::current_dir()?;
+    let loaded_config = if matches!(cli.command, Command::Init { .. } | Command::Keygen { .. }) {
+        None
+    } else {
+        discover_config(cli.config.as_deref(), &cwd)?
+    };
+
+    execute_command_with_config(cli.command, loaded_config.as_ref(), stop, out)?;
+    Ok(ExitCode::SUCCESS)
 }
 
-/// Executes a parsed [`Command`] and writes human-readable output to `out`.
+/// Executes a parsed [`Command`] without workspace config auto-discovery.
 pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), CliError> {
+    let stop = AtomicBool::new(false);
+    execute_command_with_config(command, None, &stop, out)
+}
+
+fn require_propose_addr(
+    explicit: Option<String>,
+    cfg: Option<&LoadedConfig>,
+) -> Result<String, CliError> {
+    explicit
+        .or_else(|| cfg.map(|c| c.config.propose_addr.clone()))
+        .ok_or_else(|| {
+            CliError::InvalidArgument(
+                "missing --propose-addr (run 'axiomledger init' or pass --propose-addr)"
+                    .to_string(),
+            )
+        })
+}
+
+fn require_key_path(
+    explicit: Option<PathBuf>,
+    cfg: Option<&LoadedConfig>,
+    role: KeyRole,
+) -> Result<PathBuf, CliError> {
+    explicit
+        .or_else(|| cfg.map(|c| c.key_path(role)))
+        .ok_or_else(|| {
+            CliError::InvalidArgument(format!(
+                "missing --key for {} role (run 'axiomledger init' or pass --key)",
+                role.as_str()
+            ))
+        })
+}
+
+fn require_role_pubkey(
+    explicit: Option<String>,
+    cfg: Option<&LoadedConfig>,
+    role: KeyRole,
+    flag: &str,
+) -> Result<String, CliError> {
+    explicit
+        .or_else(|| cfg.map(|c| c.pubkey(role).to_string()))
+        .ok_or_else(|| {
+            CliError::InvalidArgument(format!(
+                "missing {flag} (run 'axiomledger init' or pass {flag})"
+            ))
+        })
+}
+
+/// Executes a parsed [`Command`] using optional auto-discovered workspace config.
+pub fn execute_command_with_config<W: Write>(
+    command: Command,
+    cfg: Option<&LoadedConfig>,
+    stop: &AtomicBool,
+    out: &mut W,
+) -> Result<(), CliError> {
     match command {
+        Command::Init {
+            dir,
+            repo,
+            propose_addr,
+            tip_addr,
+            force,
+        } => {
+            let root_dir = match dir {
+                Some(path) => path,
+                None => std::env::current_dir()?,
+            };
+            let repo_dir = repo.unwrap_or_else(|| root_dir.clone());
+            let loaded = init_workspace(&InitOptions {
+                root_dir,
+                repo: repo_dir,
+                propose_addr,
+                tip_addr,
+                force,
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "initialized={} propose_addr={} tip_addr={} human_pubkey={}",
+                    loaded.config_path.display(),
+                    loaded.config.propose_addr,
+                    loaded.config.tip_addr,
+                    loaded.pubkey(KeyRole::Human),
+                ),
+            )
+        }
+        Command::Up {
+            worker,
+            workers,
+            worker_cmd,
+            worker_args,
+            mock_verus,
+            verus_bin,
+            no_swarm,
+        } => {
+            let loaded = cfg.ok_or_else(|| {
+                CliError::InvalidArgument(
+                    "no .axiomledger/config.json found; run 'axiomledger init' first".to_string(),
+                )
+            })?;
+            let exe = std::env::current_exe()?;
+            let opts = UpOptions {
+                worker,
+                workers,
+                worker_cmd,
+                worker_args,
+                mock_verus,
+                verus_bin,
+                no_swarm,
+            };
+            run_up(&exe, loaded, &opts, stop, out)
+        }
+        Command::Daemon { kind } => {
+            let code = run_daemon(kind, stop);
+            if code == ExitCode::SUCCESS {
+                Ok(())
+            } else {
+                Err(CliError::InvalidArgument(
+                    "daemon exited with non-zero status".to_string(),
+                ))
+            }
+        }
         Command::Keygen { role, out: path } => {
             let result = generate_keypair_file(role, &path)?;
             tracing::info!(role = role.as_str(), path = %path.display(), "generated ed25519 keypair");
@@ -253,6 +483,19 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             coordinator_pubkey,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let auditor_pubkey =
+                require_role_pubkey(auditor_pubkey, cfg, KeyRole::Auditor, "--auditor-pubkey")?;
+            let oracle_pubkey =
+                require_role_pubkey(oracle_pubkey, cfg, KeyRole::Oracle, "--oracle-pubkey")?;
+            let coordinator_pubkey = require_role_pubkey(
+                coordinator_pubkey,
+                cfg,
+                KeyRole::Coordinator,
+                "--coordinator-pubkey",
+            )?;
+
             let instructions_bytes = fs::read(&file)?;
             let external_auditor_pubkey = decode_hex_32("auditor_pubkey", &auditor_pubkey)?;
             let oracle_pubkey = decode_hex_32("oracle_pubkey", &oracle_pubkey)?;
@@ -282,6 +525,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Auditor)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let report_bytes = fs::read(&report)?;
             let manifest = build_spec_manifest(&specs)?;
             let draft_spec_manifest_hash = hash_spec_manifest(&manifest);
@@ -310,6 +556,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Auditor)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let report_bytes = fs::read(&report)?;
             let signing_key = load_signing_key(&key)?;
 
@@ -333,8 +582,12 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let effective_repo_root = repo_root.or_else(|| cfg.map(LoadedConfig::repo_path));
+
             let frozen_spec_manifest =
-                collect_hardened_spec_manifest(&specs, repo_root.as_deref())?;
+                collect_hardened_spec_manifest(&specs, effective_repo_root.as_deref())?;
             let file_count = frozen_spec_manifest.len();
             let signing_key = load_signing_key(&key)?;
 
@@ -356,6 +609,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let tasks = load_dag_file(&dag)?;
             let task_count = tasks.len();
             let signing_key = load_signing_key(&key)?;
@@ -377,6 +633,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             follow,
             max_events,
         } => {
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let tip_addr = tip_addr.or_else(|| cfg.map(|c| c.config.tip_addr.clone()));
+
             let client = LedgerClient::connect(&propose_addr)?;
             let snapshot = extract_state_snapshot(client.get_state()?)?;
             let blob_previews = resolve_board_blobs(&client, &snapshot.swarm_board);
@@ -409,6 +668,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Auditor)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let commit_trimmed = commit.trim();
             if commit_trimmed.is_empty() {
                 return Err(CliError::InvalidArgument(
@@ -440,6 +702,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
+            let key = require_key_path(key, cfg, KeyRole::Auditor)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let mut normalized_tasks = Vec::with_capacity(reopen_tasks.len());
             for task_id in reopen_tasks {
                 let trimmed = task_id.trim();
@@ -470,6 +735,9 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             )
         }
         Command::Seal { key, propose_addr } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+
             let signing_key = load_signing_key(&key)?;
             let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |tip_hash| {
                 Tx::BlueprintSealed {

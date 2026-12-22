@@ -17,7 +17,9 @@ pub use coordinator::{
 };
 pub use error::SwarmError;
 pub use executor::{
+    render_arg_template, render_default_worker_prompt, resolve_program_in_path,
     CommandWorkerExecutor, MockWorkerExecutor, TaskExecutionContext, TaskOutput, WorkerExecutor,
+    WorkerPreset,
 };
 pub use rpc::{
     current_timestamp_ns, extract_state_snapshot, fetch_state_snapshot, generate_ephemeral_keypair,
