@@ -36,7 +36,7 @@ echo "[pre-push] 3/4 Running workspace integration tests..."
 cargo test --workspace --tests --locked
 
 echo "[pre-push] 4/4 Checking Forgejo health at ${FORGEJO_URL}..."
-if ! curl --connect-timeout 5 --max-time 15 -fsS "${FORGEJO_URL%/}/api/v1/version" >/dev/null; then
+if ! curl --connect-timeout 5 --max-time 15 -fsS "${FORGEJO_URL%/}/api/healthz" >/dev/null; then
   echo "[pre-push] FAIL: Local Forgejo service at ${FORGEJO_URL} is unreachable." >&2
   exit 1
 fi

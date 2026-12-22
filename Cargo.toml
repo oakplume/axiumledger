@@ -13,4 +13,4 @@ members = [
 edition = "2021"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
-repository = "http://127.0.0.1:3000/oakplume/verus-harness"
+repository = "http://127.0.0.1:3000/oakplume/axiumledger"
