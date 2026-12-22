@@ -1,4 +1,4 @@
-name: Build Artifacts & Mirror to GitHub
+name: Build Artifacts, Mirror & Publish to GitHub
 
 on:
   push:
@@ -7,57 +7,6 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-artifacts:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: https://github.com/actions/checkout@v4
-        with:
-          github-server-url: http://host.docker.internal:3000
-          fetch-depth: 0
-
-      - name: Install native & Python prerequisites
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends cmake build-essential curl ca-certificates git python3 python3-venv
-
-      - name: Install Rust toolchain
-        run: |
-          if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
-          fi
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          export PATH="$HOME/.cargo/bin:$PATH"
-          rustup toolchain install 1.100.1 --profile minimal
-          rustup default 1.100.1
-
-      - name: Build release binary & run clean-room smoke test
-        run: |
-          set -eu
-          cargo build --workspace --release --locked
-          CLEAN_DIR="$(mktemp -d)"
-          cp target/release/axiomledger "${CLEAN_DIR}/"
-          (cd "${CLEAN_DIR}" && ./axiomledger --help >/dev/null && ./axiomledger daemon ledgerd --help >/dev/null && ./axiomledger daemon oracle --help >/dev/null && ./axiomledger daemon swarm --help >/dev/null)
-          mkdir -p dist
-          tar -czf dist/axiomledger-linux-x86_64.tar.gz -C target/release axiomledger -C "${PWD}" README.md
-          sha256sum dist/axiomledger-linux-x86_64.tar.gz > dist/SHA256SUMS.txt
-
-      - name: Build Sphinx documentation bundle
-        run: |
-          set -eu
-          python3 -m venv .venv-docs
-          .venv-docs/bin/python -m pip install --upgrade pip
-          .venv-docs/bin/python -m pip install -r docs/requirements.txt
-          .venv-docs/bin/sphinx-build -b html docs docs/_build/html
-          tar -czf dist/axiomledger-docs-html.tar.gz -C docs/_build/html .
-          sha256sum dist/axiomledger-docs-html.tar.gz >> dist/SHA256SUMS.txt
-
-      - name: Upload Forgejo release & docs artifacts
-        uses: https://data.forgejo.org/forgejo/upload-artifact@v4
-        with:
-          name: axiomledger-linux-x86_64
-          path: dist/
-
   mirror:
     runs-on: ubuntu-latest
     steps:
@@ -82,3 +31,212 @@ jobs:
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
             push https://github.com/oakplume/axiumledger.git HEAD:refs/heads/master
           echo "Mirrored $(git rev-parse HEAD) to github.com/oakplume/axiumledger (master)."
+
+  build-and-publish:
+    needs: mirror
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: https://github.com/actions/checkout@v4
+        with:
+          github-server-url: http://host.docker.internal:3000
+          fetch-depth: 0
+
+      - name: Install native, MinGW cross-compile & Python prerequisites
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake build-essential curl ca-certificates git zip \
+            gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
+            python3 python3-venv
+
+      - name: Install Rust toolchain and Windows GNU target
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Build Linux release binary & run clean-room smoke test
+        run: |
+          set -eu
+          cargo build --workspace --release --locked
+          CLEAN_DIR="$(mktemp -d)"
+          cp target/release/axiomledger "${CLEAN_DIR}/"
+          (cd "${CLEAN_DIR}" && ./axiomledger --help >/dev/null && ./axiomledger daemon ledgerd --help >/dev/null && ./axiomledger daemon oracle --help >/dev/null && ./axiomledger daemon swarm --help >/dev/null)
+          mkdir -p dist
+          tar -czf dist/axiomledger-linux-x86_64.tar.gz -C target/release axiomledger -C "${PWD}" README.md
+
+      - name: Cross-compile Windows release binary (x86_64-pc-windows-gnu)
+        run: |
+          set -eu
+          cat <<'EOF' > /tmp/mingw-x86_64.cmake
+          set(CMAKE_SYSTEM_NAME Windows)
+          set(CMAKE_C_COMPILER x86_64-w64-mingw32-gcc)
+          set(CMAKE_CXX_COMPILER x86_64-w64-mingw32-g++)
+          set(CMAKE_RC_COMPILER x86_64-w64-mingw32-windres)
+          EOF
+          export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
+          export CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++
+          export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export CMAKE_TOOLCHAIN_FILE_x86_64_pc_windows_gnu=/tmp/mingw-x86_64.cmake
+          if cargo build --workspace --release --locked --target x86_64-pc-windows-gnu; then
+            (cd target/x86_64-pc-windows-gnu/release && zip -q "${GITHUB_WORKSPACE}/dist/axiomledger-windows-x86_64.zip" axiomledger.exe)
+            zip -q -j dist/axiomledger-windows-x86_64.zip README.md
+          else
+            echo "warning: Windows MinGW cross-compile skipped (see GitHub Actions windows-latest job for MSVC binary)" >&2
+          fi
+
+      - name: Build Sphinx HTML docs & checksums
+        run: |
+          set -eu
+          python3 -m venv .venv-docs
+          .venv-docs/bin/python -m pip install --upgrade pip
+          .venv-docs/bin/python -m pip install -r docs/requirements.txt
+          .venv-docs/bin/sphinx-build -b html docs docs/_build/html
+          touch docs/_build/html/.nojekyll
+          tar -czf dist/axiomledger-docs-html.tar.gz -C docs/_build/html .
+          (cd dist && sha256sum axiomledger-* > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Upload Forgejo release & docs artifacts
+        uses: https://data.forgejo.org/forgejo/upload-artifact@v4
+        with:
+          name: axiomledger-release
+          path: dist/
+
+      - name: Publish release binaries to GitHub Releases (latest)
+        env:
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+        run: |
+          set -eu
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.error, urllib.parse, urllib.request
+
+          token = os.environ["PUSH_TOKEN"]
+          repo = "oakplume/axiumledger"
+          tag = "latest"
+          sha = os.popen("git rev-parse HEAD").read().strip()
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "axiomledger-forgejo-mirror",
+          }
+
+          def api(method, url, data=None, content_type="application/json"):
+              req_headers = dict(headers)
+              body = None
+              if data is not None:
+                  if isinstance(data, (dict, list)):
+                      body = json.dumps(data).encode("utf-8")
+                  else:
+                      body = data
+                  req_headers["Content-Type"] = content_type
+              req = urllib.request.Request(url, data=body, headers=req_headers, method=method)
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      raw = resp.read()
+                      return resp.status, json.loads(raw) if raw else {}
+              except urllib.error.HTTPError as err:
+                  raw = err.read().decode("utf-8", errors="replace")
+                  return err.code, raw
+
+          # Get or create the rolling 'latest' release on GitHub
+          status, rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+          if status == 404:
+              status, rel = api(
+                  "POST",
+                  f"https://api.github.com/repos/{repo}/releases",
+                  {
+                      "tag_name": tag,
+                      "target_commitish": "master",
+                      "name": "AxiomLedger Latest Release",
+                      "body": f"Automated Forgejo build for commit `{sha[:12]}`.",
+                      "draft": False,
+                      "prerelease": False,
+                  },
+              )
+              if status not in (200, 201):
+                  raise SystemExit(f"Failed to create GitHub release: HTTP {status} {rel}")
+          elif status != 200:
+              raise SystemExit(f"Failed to query GitHub release: HTTP {status} {rel}")
+          else:
+              api(
+                  "PATCH",
+                  f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+                  {"target_commitish": "master", "body": f"Automated Forgejo build for commit `{sha[:12]}`."},
+              )
+
+          release_id = rel["id"]
+          upload_base = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets"
+
+          # Delete existing assets with matching names before re-uploading
+          _, assets = api("GET", f"https://api.github.com/repos/{repo}/releases/{release_id}/assets")
+          existing = {a["name"]: a["id"] for a in assets} if isinstance(assets, list) else {}
+
+          for path in sorted(pathlib.Path("dist").iterdir()):
+              if not path.is_file():
+                  continue
+              if path.name in existing:
+                  api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[path.name]}")
+              url = f"{upload_base}?name={urllib.parse.quote(path.name)}"
+              status, resp = api("POST", url, path.read_bytes(), content_type="application/octet-stream")
+              if status not in (200, 201):
+                  raise SystemExit(f"Failed to upload {path.name}: HTTP {status} {resp}")
+              print(f"Uploaded {path.name} to GitHub Release '{tag}'.")
+          PY
+
+      - name: Publish Sphinx docs to GitHub Pages (gh-pages branch)
+        env:
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
+        run: |
+          set -eu
+          AUTH_HEADER="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 | tr -d '\n')"
+          PAGES_DIR="$(mktemp -d)"
+          cp -a docs/_build/html/. "${PAGES_DIR}/"
+          touch "${PAGES_DIR}/.nojekyll"
+          (
+            cd "${PAGES_DIR}"
+            git init -q
+            git checkout -q -B gh-pages
+            git config user.name "AxiomLedger Forgejo Bot"
+            git config user.email "bot@oakplume.local"
+            git add -A
+            git commit -q -m "docs: publish Sphinx HTML for $(git -C "${GITHUB_WORKSPACE}" rev-parse --short HEAD)"
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+              push --force https://github.com/oakplume/axiumledger.git gh-pages:refs/heads/gh-pages
+          )
+          rm -rf "${PAGES_DIR}"
+          echo "Published Sphinx docs to github.com/oakplume/axiumledger (gh-pages)."
+
+          # Best-effort: configure GitHub Pages source to gh-pages branch if token has Pages permission
+          python3 - <<'PY'
+          import json, os, urllib.error, urllib.request
+          token = os.environ["PUSH_TOKEN"]
+          url = "https://api.github.com/repos/oakplume/axiumledger/pages"
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "Content-Type": "application/json",
+              "User-Agent": "axiomledger-forgejo-mirror",
+          }
+          payload = json.dumps({"build_type": "legacy", "source": {"branch": "gh-pages", "path": "/"}}).encode()
+          for method in ("POST", "PUT"):
+              req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req) as resp:
+                      print(f"GitHub Pages configured ({method} HTTP {resp.status}).")
+                      break
+              except urllib.error.HTTPError as err:
+                  if err.code == 409 and method == "POST":
+                      continue
+                  print(f"Note: GitHub Pages API {method} returned HTTP {err.code}; ensure Pages source is set to branch 'gh-pages' in repo settings.")
+                  break
+          PY
