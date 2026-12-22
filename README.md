@@ -270,12 +270,15 @@ axiomledger daemon swarm --repo ./target --coordinator-key ./keys/coordinator.ke
 
 ## Explore & Work on the Project
 
-- Read the [quickstart](docs/getting_started/quickstart.md),
-  [user guide](docs/user_guide/index.md),
-  [CLI reference](docs/reference/index.md), and
-  [architecture overview](docs/development/architecture.md).
+- Browse the [live documentation](https://oakplume.github.io/axiumledger/)
+  (hosted from `docs/` on `master`) or the Markdown sources under `docs_src/`:
+  [quickstart](docs_src/getting_started/quickstart.md),
+  [user guide](docs_src/user_guide/index.md),
+  [CLI reference](docs_src/reference/index.md), and
+  [architecture overview](docs_src/development/architecture.md).
+- Rebuild `docs/` from `docs_src/` with `sphinx-build -b html docs_src docs`.
 - Enable Policy Q1 Git hooks with `git config core.hooksPath .githooks`. See
-  [quality gates](docs/development/quality-gates.md) for `rustfmt`,
+  [quality gates](docs_src/development/quality-gates.md) for `rustfmt`,
   `clippy -D warnings`, `cargo machete`, `cargo deny`, and the >= 95.00%
   unit-coverage gate.
 - Source: [Forgejo](http://127.0.0.1:3000/oakplume/axiumledger) ·

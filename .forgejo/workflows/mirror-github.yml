@@ -126,15 +126,10 @@ jobs:
             echo "warning: Linux aarch64 cross-compile failed; continuing with amd64 release" >&2
           fi
 
-      - name: Build Sphinx HTML docs & checksums
+      - name: Package Sphinx HTML docs & checksums
         run: |
           set -eu
-          python3 -m venv .venv-docs
-          .venv-docs/bin/python -m pip install --upgrade pip
-          .venv-docs/bin/python -m pip install -r docs/requirements.txt
-          .venv-docs/bin/sphinx-build -b html docs docs/_build/html
-          touch docs/_build/html/.nojekyll
-          tar -czf dist/axiomledger-docs-html.tar.gz -C docs/_build/html .
+          tar -czf dist/axiomledger-docs-html.tar.gz -C docs .
           (cd dist && sha256sum axiomledger* > SHA256SUMS-linux.txt)
           ls -lh dist/
 
@@ -218,26 +213,3 @@ jobs:
                   raise SystemExit(f"Failed to upload {path.name}: HTTP {status} {resp}")
               print(f"Uploaded {path.name} to GitHub Release '{tag}'.")
           PY
-
-      - name: Publish Sphinx docs to GitHub Pages (gh-pages branch)
-        env:
-          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
-        run: |
-          set -eu
-          AUTH_HEADER="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 | tr -d '\n')"
-          PAGES_DIR="$(mktemp -d)"
-          cp -a docs/_build/html/. "${PAGES_DIR}/"
-          touch "${PAGES_DIR}/.nojekyll"
-          (
-            cd "${PAGES_DIR}"
-            git init -q
-            git checkout -q -B gh-pages
-            git config user.name "AxiomLedger Forgejo Bot"
-            git config user.email "bot@oakplume.local"
-            git add -A
-            git commit -q -m "docs: publish Sphinx HTML for $(git -C "${GITHUB_WORKSPACE}" rev-parse --short HEAD)"
-            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
-              push --force https://github.com/oakplume/axiumledger.git gh-pages:refs/heads/gh-pages
-          )
-          rm -rf "${PAGES_DIR}"
-          echo "Published Sphinx docs to github.com/oakplume/axiumledger (gh-pages)."
