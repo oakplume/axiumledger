@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48" width="240" height="48" role="img" aria-label="AxiomLedger">
+  <g fill="none" stroke="#65d0c9" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="6" y="10" width="28" height="28" rx="4"/>
+    <path d="M13 24h14M20 17v14"/>
+    <path d="M6 17h4M6 31h4M30 17h4M30 31h4"/>
+  </g>
+  <text x="46" y="31" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-size="22" font-weight="700" fill="#ced6dd" letter-spacing="-0.02em">Axiom<tspan fill="#65d0c9">Ledger</tspan></text>
+</svg>
