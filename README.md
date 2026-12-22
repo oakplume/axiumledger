@@ -12,98 +12,260 @@
 AxiomLedger replaces chat-history coordination and mutable task databases with
 an append-only, Ed25519-signed binary `.ledger` log. Every DAG task lock,
 handoff note, proof candidate, and phase gate is deterministically replayed
-from Block 0. A single release binary (`axiomledger`) supervises isolated OS
-processes for sequencing (`ledgerd`), fresh-context Verus verification
-(`verus-oracle`), and parallel `git worktree` execution (`swarm-runtime`) with
-identical commands on Linux and Windows.
+from Block 0. A single release binary (`axiomledger`) supervises three isolated
+OS processes (`ledgerd`, `oracle`, `swarm`) with identical commands on Linux
+and Windows.
 
-## Start a ledger
+---
 
-Rust matching `rust-toolchain.toml`, `cmake` (for `nng-sys`), and `git` are
-required. `cargo verus` is required for formal verification (`--mock-verus`
-runs the deterministic scanner for dry runs or non-Verus repositories).
+## 1. Install the `axiomledger` executable
+
+Prerequisites: Rust matching `rust-toolchain.toml`, `cmake` (for `nng-sys`),
+and `git`. Install `cargo verus` for formal verification (or pass
+`--mock-verus` for dry runs and non-Verus repositories).
 
 ```console
+git clone https://github.com/oakplume/axiumledger.git
+cd axiumledger
 cargo build --workspace --release --locked
-./target/release/axiomledger --help
+```
+
+Copy `target/release/axiomledger` (or `target\release\axiomledger.exe` on
+Windows) onto your `PATH`, or download the prebuilt archive from GitHub/Forgejo
+Actions artifacts, then verify:
+
+```console
+axiomledger --help
+```
+
+---
+
+## 2. Tell Claude, Codex, or Antigravity to run AxiomLedger
+
+AxiomLedger does not embed an LLM — it governs **your** AI coding agent inside
+isolated `git worktree`s and independently verifies every commit.
+
+Initialize your target Git repository once (creates `.axiomledger/` with all 4
+Ed25519 role keys, `ledgers/`, and `.axiomledger/config.json`):
+
+```console
+cd /path/to/your-target-repo
 axiomledger init
-axiomledger up --worker codex
 ```
 
-`axiomledger init` creates `.axiomledger/` (gitignored) with all four Ed25519
-role keys (`human`, `auditor`, `oracle`, `coordinator`), `ledgers/`, and
-`.axiomledger/config.json` (paths, endpoints, and public keys only). Every
-subcommand auto-discovers `.axiomledger/config.json` from the current or any
-parent directory. Start with the [quickstart](docs/getting_started/quickstart.md)
-or [installation guide](docs/getting_started/installation.md).
-
-## How to use
-
-Run the 5-Gate workflow in a second terminal after `axiomledger up`:
+### With Codex (OpenAI)
+Install and sign in (`npm install -g @openai/codex && codex login`), then start
+the harness or tell Codex: *"Run `axiomledger up --worker codex --workers 4` in
+this repo and advance Gates 1–4."*
 
 ```console
-# Gates 1–4 (Human + Auditor sign-off, then autonomous execution)
+axiomledger up --worker codex --workers 4
+```
+
+### With Claude Code (Anthropic)
+Install and sign in (`npm install -g @anthropic-ai/claude-code`), then start
+the harness with Claude Code as the worker (pass `--model` to pick your model,
+e.g. `claude-sonnet-4-5` or `claude-opus-4-1`), or tell Claude: *"Run
+AxiomLedger using Claude Code workers with `<model>`."*
+
+```console
+axiomledger up --workers 2 \
+  --worker-cmd claude \
+  --worker-arg -p \
+  --worker-arg "{prompt}" \
+  --worker-arg --model \
+  --worker-arg claude-sonnet-4-5 \
+  --worker-arg --dangerously-skip-permissions
+```
+
+### With Antigravity (Single Agent or `/swarm`)
+- **Driver mode (Antigravity orchestrates, CLI workers code):** Tell
+  Antigravity: *"Run `axiomledger init`, draft `intent.md`, `specs/`, and
+  `dag.json`, run Gates 1–4, and start `axiomledger up --worker codex` (or
+  `--worker opencode` / `--worker-cmd claude ...`)."*
+- **Coder mode (Antigravity or `/swarm` writes the code directly):** Start only
+  the ledger and oracle, then have Antigravity `/swarm` workers implement each
+  `READY` task and let `verus-oracle` verify every commit:
+
+```console
+axiomledger up --no-swarm
+```
+
+### With OpenCode (Local Models: Ollama / LM Studio / vLLM) or Mock
+Configure `opencode.json` with your local provider and run `--worker opencode`
+(use `--workers 1` for single-GPU setups), or test end-to-end with `--worker
+mock`:
+
+```console
+axiomledger up --worker opencode --workers 1
+axiomledger up --worker mock --workers 4 --mock-verus
+```
+
+*(Any custom CLI can be plugged in via `--worker-cmd` and `--worker-arg` using
+`{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`,
+and `{prompt}`, plus `SWARM_*` environment variables.)*
+
+---
+
+## 3. Create `intent.md` (Gate 1)
+
+Write a plain Markdown file describing the goal, constraints, and acceptance
+criteria:
+
+```markdown
+# Project Intent: Safe Ring Buffer
+Build a bounded, panic-free ring buffer in `crates/ringbuf` with Verus proofs
+for capacity bounds and FIFO ordering. No unsafe code or trusted escapes.
+```
+
+Submit it with your Human key (auto-loaded from `.axiomledger/config.json`
+along with all authorized Auditor, Oracle, and Coordinator public keys):
+
+```console
 axiomledger submit-intent --file ./intent.md
-axiomledger audit-blueprint --report ./audit.md --specs ./specs        # or: reject-blueprint --report ./audit.md
-axiomledger confirm-blueprint --specs ./specs
-axiomledger confirm-dag --dag ./dag.json
-
-# Watch live DAG locks, worker statuses, and board handoffs
-axiomledger swarm-board --follow                                        # optional: --max-events 10
-
-# Gate 5 (once all DAG tasks reach COMPLETED)
-axiomledger verify-work --report ./test.md --commit <FINAL_COMMIT_HASH> # or: reject-work --report ./test.md --reopen task_a
-axiomledger seal
 ```
 
-## Worker & CLI demos
+---
 
-`axiomledger up` ships cross-platform presets and argument templates
-(`{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`,
-`{prompt}`) plus `SWARM_*` environment variables — no `.sh` or `.ps1` wrapper
-scripts required:
+## 4. Structure the Blueprint (`specs/`) and Approve or Disapprove (Gates 2 & 3)
+
+### Blueprint layout & schema
+Place all specification files under a `specs/` directory (nested folders are
+allowed). When Gate 3 freezes the blueprint, AxiomLedger recursively hashes
+every file in `specs/` with BLAKE3 and sorts them into a deterministic
+`Vec<FileHash>` (`{ path, blake3 }`) using normalized `/` separators. When
+`--repo-root` is set (automatic when using `.axiomledger/config.json`),
+`Cargo.toml`, `Cargo.lock`, `build.rs`, and `src/lib.rs` are also frozen into
+the manifest so workers cannot tamper with build wiring.
+
+```text
+your-target-repo/
+├── intent.md
+├── audit.md
+├── dag.json
+└── specs/
+    ├── core.rs
+    └── invariants.rs
+```
+
+### Approve or disapprove the blueprint (Gate 2 — Auditor)
+Write your review in `audit.md`, then either approve or reject:
 
 ```console
-# Built-in worker presets
-axiomledger up --worker codex --workers 4                               # OpenAI Codex CLI (codex exec --full-auto)
-axiomledger up --worker opencode --workers 1                            # OpenCode (local Ollama / LM Studio / vLLM via opencode.json)
-axiomledger up --worker mock --workers 4 --mock-verus                   # Deterministic mock workers + mock verifier
-axiomledger up --no-swarm                                               # Ledger + Oracle only (interactive Antigravity /swarm)
+# Approve draft specs -> advances to AwaitingBlueprintConfirm
+axiomledger audit-blueprint --report ./audit.md --specs ./specs
 
-# Custom worker CLI with template placeholders
-axiomledger up --workers 2 --worker-cmd my-agent \
-  --worker-arg --task --worker-arg "{task_id}" \
-  --worker-arg --module --worker-arg "{target_module}" \
-  --worker-arg --prompt --worker-arg "{prompt}"
+# Disapprove draft specs -> moves to AwaitingBlueprintRevision so specs can be revised
+axiomledger reject-blueprint --report ./audit.md
+```
 
-# All other init, config, keygen, and standalone isolated daemon args
+### Freeze the approved blueprint (Gate 3 — Human)
+
+```console
+axiomledger confirm-blueprint --specs ./specs
+```
+
+After Gate 3, any commit that modifies even one byte of a frozen spec file is
+automatically rejected by `verus-oracle`.
+
+---
+
+## 5. Review and Approve the Tasks (`dag.json`, Gate 4)
+
+Define the parallel task DAG in `dag.json` as either a JSON array of `TaskNode`
+objects or `{ "tasks": [...] }`. Each node has `id`, `target_module`, and
+`depends_on` (must be acyclic with no duplicate IDs):
+
+```json
+[
+  { "id": "task_a", "target_module": "src/parser.rs", "depends_on": [] },
+  { "id": "task_b", "target_module": "src/engine.rs", "depends_on": ["task_a"] },
+  { "id": "task_c", "target_module": "src/cli.rs", "depends_on": ["task_a"] },
+  { "id": "task_d", "target_module": "src/lib.rs", "depends_on": ["task_b", "task_c"] }
+]
+```
+
+Review `dag.json`, then sign Gate 4 to unlock `AutonomousExecution`:
+
+```console
+axiomledger confirm-dag --dag ./dag.json
+```
+
+Workers immediately begin claiming `READY` tasks in parallel (`task_a` first,
+then `task_b` and `task_c` concurrently, then `task_d`).
+
+---
+
+## 6. Monitor Work & Final Approval / Disapproval (Gate 5)
+
+Inspect the live ledger state, task locks, and worker handoffs at any time:
+
+```console
+# One-shot snapshot
+axiomledger swarm-board
+
+# Live stream over nng Pub0 (optionally stop after N events with --max-events 10)
+axiomledger swarm-board --follow
+```
+
+`swarm-board` displays the current `Phase`, block `Height`, tip hash, every
+task's status (`Pending`, `Ready`, `Locked`, `PendingVerification`,
+`Completed`) with retry counts, and all `BoardPost` entries (`Progress`,
+`Handoff`, `Blocker`, `Escalation`).
+
+When all tasks reach `Completed`, the ledger enters
+`AwaitingExternalVerification`. Review the final commit and either approve or
+reopen specific tasks:
+
+```console
+# Approve final work (Gate 5a — Auditor) and seal ledger into meta.ledger (Gate 5b — Human)
+axiomledger verify-work --report ./test.md --commit <FINAL_COMMIT_HASH>
+axiomledger seal
+
+# Or disapprove and reopen specific tasks back into AutonomousExecution
+axiomledger reject-work --report ./test.md --reopen task_b --reopen task_d
+```
+
+---
+
+## 7. What Each Isolated Subprocess Does
+
+`axiomledger up` spawns three **separate OS child processes** from the same
+binary (so keys, memory, and untrusted agent execution stay isolated) and shuts
+them all down on `Ctrl+C`:
+
+| Subprocess | Role | What it does |
+| :--- | :--- | :--- |
+| **`axiomledger daemon ledgerd`** | Single-writer sequencer | Owns `active.ledger`, `meta.ledger`, and the BLAKE3 blob store. Enforces Ed25519 signatures, optimistic CAS locks (`expected_prev_hash == tip_hash`), `sync_data()` durability, and broadcasts committed blocks over `nng` `Pub0`. Holds **no** signing keys. |
+| **`axiomledger daemon oracle`** | Fresh-context `@verifier` | Holds `oracle.key`. Subscribes to `Pub0`, checks out every `ProofCandidate` commit into a clean temp directory, verifies all Gate 3 frozen spec hashes are untouched, scans diffs for forbidden trusted/cheat attributes, runs `cargo verus verify -- --no-cheating` (or `--mock-verus`), and signs `ProofVerified` or `ProofRejected`. |
+| **`axiomledger daemon swarm`** | `@coordinator` + `@worker-*` pool | Holds `coordinator.key`. `@coordinator` expires stalled leases, escalates after repeated rejections, and splits stuck tasks. `@worker-*` acquires ACID `LockClaim`s, creates isolated `.worktrees/wt-<task_id>`, runs your AI CLI (`codex`, `claude`, `opencode`, `mock`, or custom), auto-commits, posts `BoardPost::Handoff`, and submits `ProofCandidate`. |
+
+Each daemon can also be run standalone (e.g. in separate containers or hosts)
+with explicit flags, and any command can target a specific config file via
+`--config <path>` or standalone keys via `axiomledger keygen --role <role> --out <path>`:
+
+```console
 axiomledger init --dir ./ws --repo ./target --propose-addr tcp://127.0.0.1:7200 --tip-addr tcp://127.0.0.1:7201 --force
 axiomledger --config ./ws/.axiomledger/config.json up --worker codex --verus-bin /path/to/cargo-verus
-axiomledger keygen --role human --out ./keys/human.key
 axiomledger daemon ledgerd --ledger ./active.ledger --meta-ledger ./meta.ledger --human-root-pubkey <HEX> --propose-addr tcp://127.0.0.1:7100 --tip-addr tcp://127.0.0.1:7101
 axiomledger daemon oracle --repo ./target --key ./keys/oracle.key --propose-addr tcp://127.0.0.1:7100 --tip-addr tcp://127.0.0.1:7101
 axiomledger daemon swarm --repo ./target --coordinator-key ./keys/coordinator.key --propose-addr tcp://127.0.0.1:7100 --tip-addr tcp://127.0.0.1:7101 --worker codex --workers 4
 ```
 
-## Explore the architecture
+---
 
-- Pure zero-I/O state machine (`ledger-core`) and canonical `postcard` + CRC32 + BLAKE3 + Ed25519 framing (`ledger-proto`).
-- Single-writer optimistic CAS sequencer (`ledgerd`) with `sync_data()` durability, BLAKE3 blob store, and `meta.ledger` sealing.
-- Fresh-context verification oracle (`verus-oracle`) enforcing frozen specs, diff audits, and `cargo verus verify -- --no-cheating`.
-- Parallel `git worktree` worker pool and retry/split/escalation coordinator (`swarm-runtime`).
+## Explore & Work on the Project
 
-Read the [user guide](docs/user_guide/index.md), [CLI reference](docs/reference/index.md), and [architecture overview](docs/development/architecture.md).
-
-## Work on the project
-
-Enable Policy Q1 hooks with `git config core.hooksPath .githooks`. The
-[quality gates guide](docs/development/quality-gates.md) covers `rustfmt`,
-`clippy -D warnings`, `cargo machete`, `cargo deny`, repository hygiene, and
-the >= 95.00% unit-coverage requirement. See
-[building docs](docs/development/documentation.md) for Sphinx previews.
-
-[Source and issues](http://127.0.0.1:3000/oakplume/axiumledger) are maintained
-in the private project.
+- Read the [quickstart](docs/getting_started/quickstart.md),
+  [user guide](docs/user_guide/index.md),
+  [CLI reference](docs/reference/index.md), and
+  [architecture overview](docs/development/architecture.md).
+- Enable Policy Q1 Git hooks with `git config core.hooksPath .githooks`. See
+  [quality gates](docs/development/quality-gates.md) for `rustfmt`,
+  `clippy -D warnings`, `cargo machete`, `cargo deny`, and the >= 95.00%
+  unit-coverage gate.
+- Source: [Forgejo](http://127.0.0.1:3000/oakplume/axiumledger) ·
+  [GitHub](https://github.com/oakplume/axiumledger)
 
 ## License
 
