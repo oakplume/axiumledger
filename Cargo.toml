@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/ledger-proto",
     "crates/ledger-core",
+    "crates/ledgerd",
+    "crates/harness-cli",
 ]
 
 [workspace.package]

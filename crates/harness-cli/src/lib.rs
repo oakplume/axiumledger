@@ -1,0 +1,464 @@
+//! Command-line interface for Ed25519 key management, 5-gate workflow submission,
+//! and live `swarm-board` inspection.
+
+pub mod board;
+pub mod crypto;
+pub mod manifest;
+#[cfg(test)]
+mod tests;
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::{Parser, Subcommand, ValueEnum};
+use ledger_proto::{sign_block, Hash32, Tx};
+use ledgerd::{LedgerClient, LedgerdError, ProposeResponse, TipSubscriber};
+
+use crate::board::{follow_tip_blocks, render_state_snapshot};
+use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
+use crate::manifest::{build_spec_manifest, hash_file, hash_spec_manifest, load_dag_file};
+
+const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
+
+/// Structured errors returned by `harness-cli`.
+#[derive(Debug, thiserror::Error)]
+pub enum CliError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("JSON parse error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("protocol error: {0}")]
+    Proto(#[from] ledger_proto::ProtoError),
+    #[error("ledger daemon error: {0}")]
+    Ledgerd(#[from] LedgerdError),
+    #[error("argument parse error: {0}")]
+    ArgParse(String),
+    #[error("OS entropy error: {0}")]
+    Entropy(String),
+    #[error("system clock error: {0}")]
+    Clock(String),
+    #[error("invalid hex for {field}: {reason}")]
+    InvalidHex { field: String, reason: String },
+    #[error("invalid specs directory {path}: {reason}")]
+    InvalidSpecsDir { path: String, reason: String },
+    #[error("invalid DAG: {0}")]
+    InvalidDag(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("--follow requires --tip-addr")]
+    MissingTipAddr,
+    #[error("proposal rejected by ledgerd: {0}")]
+    ProposalRejected(String),
+    #[error("unexpected response from ledgerd: {0}")]
+    UnexpectedResponse(String),
+}
+
+/// Cryptographic role for `keygen`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum KeyRole {
+    Human,
+    Auditor,
+    Oracle,
+    Coordinator,
+}
+
+impl KeyRole {
+    /// Canonical lowercase label for display output.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Auditor => "auditor",
+            Self::Oracle => "oracle",
+            Self::Coordinator => "coordinator",
+        }
+    }
+}
+
+/// Top-level CLI parser for `harness-cli`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "harness-cli",
+    about = "Human Root Key & External Auditor CLI for verus-harness"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Supported subcommands for keys, 5-gate workflow transitions, and live board inspection.
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Generate a new Ed25519 keypair using OS entropy and save the 32-byte hex seed.
+    Keygen {
+        #[arg(long, value_enum)]
+        role: KeyRole,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Gate 1: Submit initial project intent and authorize role public keys.
+    SubmitIntent {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        auditor_pubkey: String,
+        #[arg(long)]
+        oracle_pubkey: String,
+        #[arg(long)]
+        coordinator_pubkey: String,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Gate 2: Record External Auditor blueprint validation report and draft spec manifest hash.
+    AuditBlueprint {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long)]
+        specs: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Gate 3: Freeze deterministic sorted BLAKE3 manifest of all files in `<specs>`.
+    ConfirmBlueprint {
+        #[arg(long)]
+        specs: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Gate 4: Confirm task DAG from `<dag.json>` and enter AutonomousExecution.
+    ConfirmDag {
+        #[arg(long)]
+        dag: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Inspect live workflow phase, DAG task locks, and swarm board posts (optionally tailing Pub0).
+    SwarmBoard {
+        #[arg(long)]
+        propose_addr: String,
+        #[arg(long)]
+        tip_addr: Option<String>,
+        #[arg(long, default_value_t = false)]
+        follow: bool,
+        #[arg(long)]
+        max_events: Option<usize>,
+    },
+    /// Gate 5a: Record External Auditor final verification report and commit hash.
+    VerifyWork {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Gate 5b: Seal the ledger at its current tip hash and anchor in meta.ledger.
+    Seal {
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+}
+
+/// Entrypoint called by `src/main.rs` using `std::env::args_os()`.
+pub fn run_from_args() -> Result<(), CliError> {
+    init_tracing();
+    let mut stdout = io::stdout().lock();
+    run_with_args(std::env::args_os(), &mut stdout)
+}
+
+/// Parses `args`, executes the selected subcommand, and writes output to `out`.
+pub fn run_with_args<I, T, W>(args: I, out: &mut W) -> Result<(), CliError>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W: Write,
+{
+    let cli = Cli::try_parse_from(args).map_err(|err| CliError::ArgParse(err.to_string()))?;
+    execute_command(cli.command, out)
+}
+
+/// Executes a parsed [`Command`] and writes human-readable output to `out`.
+pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), CliError> {
+    match command {
+        Command::Keygen { role, out: path } => {
+            let result = generate_keypair_file(role, &path)?;
+            tracing::info!(role = role.as_str(), path = %path.display(), "generated ed25519 keypair");
+            write_line(
+                out,
+                &format!(
+                    "role={} out={} pubkey={} agent_uuid={}",
+                    result.role.as_str(),
+                    path.display(),
+                    encode_hex(&result.pubkey),
+                    encode_hex(&result.agent_uuid)
+                ),
+            )
+        }
+        Command::SubmitIntent {
+            file,
+            key,
+            auditor_pubkey,
+            oracle_pubkey,
+            coordinator_pubkey,
+            propose_addr,
+        } => {
+            let instructions_hash = hash_file(&file)?;
+            let external_auditor_pubkey = decode_hex_32("auditor_pubkey", &auditor_pubkey)?;
+            let oracle_pubkey = decode_hex_32("oracle_pubkey", &oracle_pubkey)?;
+            let coordinator_pubkey = decode_hex_32("coordinator_pubkey", &coordinator_pubkey)?;
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
+                Tx::IntentSubmitted {
+                    instructions_hash,
+                    external_auditor_pubkey,
+                    oracle_pubkey,
+                    coordinator_pubkey,
+                }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=IntentSubmitted height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::AuditBlueprint {
+            report,
+            specs,
+            key,
+            propose_addr,
+        } => {
+            let audit_report_hash = hash_file(&report)?;
+            let manifest = build_spec_manifest(&specs)?;
+            let draft_spec_manifest_hash = hash_spec_manifest(&manifest);
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
+                Tx::BlueprintValidated {
+                    draft_spec_manifest_hash,
+                    audit_report_hash,
+                }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=BlueprintValidated height={height} block_hash={} files={}",
+                    encode_hex(&block_hash),
+                    manifest.len()
+                ),
+            )
+        }
+        Command::ConfirmBlueprint {
+            specs,
+            key,
+            propose_addr,
+        } => {
+            let frozen_spec_manifest = build_spec_manifest(&specs)?;
+            let file_count = frozen_spec_manifest.len();
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
+                Tx::BlueprintConfirmed {
+                    frozen_spec_manifest,
+                }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=BlueprintConfirmed height={height} block_hash={} files={file_count}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::ConfirmDag {
+            dag,
+            key,
+            propose_addr,
+        } => {
+            let tasks = load_dag_file(&dag)?;
+            let task_count = tasks.len();
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
+                Tx::DagConfirmed { tasks }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=DagConfirmed height={height} block_hash={} tasks={task_count}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::SwarmBoard {
+            propose_addr,
+            tip_addr,
+            follow,
+            max_events,
+        } => {
+            let client = LedgerClient::connect(&propose_addr)?;
+            let snapshot = extract_state_snapshot(client.get_state()?)?;
+            let rendered = render_state_snapshot(
+                snapshot.phase,
+                snapshot.height,
+                &snapshot.tip_hash,
+                &snapshot.tasks,
+                &snapshot.swarm_board,
+            );
+            write!(out, "{rendered}")?;
+            out.flush()?;
+
+            if follow {
+                let tip_endpoint = tip_addr.ok_or(CliError::MissingTipAddr)?;
+                let subscriber = TipSubscriber::connect(&tip_endpoint)?;
+                let _count = follow_tip_blocks(
+                    &subscriber,
+                    out,
+                    Duration::from_millis(DEFAULT_FOLLOW_POLL_MS),
+                    max_events,
+                )?;
+            }
+            Ok(())
+        }
+        Command::VerifyWork {
+            report,
+            commit,
+            key,
+            propose_addr,
+        } => {
+            let commit_trimmed = commit.trim();
+            if commit_trimmed.is_empty() {
+                return Err(CliError::InvalidArgument(
+                    "--commit must not be empty".to_string(),
+                ));
+            }
+            let test_report_hash = hash_file(&report)?;
+            let signing_key = load_signing_key(&key)?;
+            let final_commit_hash = commit_trimmed.to_string();
+
+            let (height, block_hash) =
+                propose_tx(&propose_addr, &signing_key, |_tip_hash| Tx::WorkVerified {
+                    final_commit_hash,
+                    test_report_hash,
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=WorkVerified height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::Seal { key, propose_addr } => {
+            let signing_key = load_signing_key(&key)?;
+            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |tip_hash| {
+                Tx::BlueprintSealed {
+                    final_tip_hash: tip_hash,
+                }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=BlueprintSealed height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+    }
+}
+
+struct StateView {
+    phase: ledger_core::WorkflowPhase,
+    height: u64,
+    tip_hash: Hash32,
+    tasks: Vec<ledger_core::TaskState>,
+    swarm_board: Vec<ledger_core::BoardEntry>,
+}
+
+fn extract_state_snapshot(response: ProposeResponse) -> Result<StateView, CliError> {
+    match response {
+        ProposeResponse::StateSnapshot {
+            phase,
+            height,
+            tip_hash,
+            tasks,
+            swarm_board,
+            ..
+        } => Ok(StateView {
+            phase,
+            height,
+            tip_hash,
+            tasks,
+            swarm_board,
+        }),
+        other => Err(CliError::UnexpectedResponse(format!("{other:?}"))),
+    }
+}
+
+fn extract_ack(response: ProposeResponse) -> Result<(u64, Hash32), CliError> {
+    match response {
+        ProposeResponse::Ack { height, block_hash } => {
+            tracing::info!(height, block_hash = %encode_hex(&block_hash), "block committed");
+            Ok((height, block_hash))
+        }
+        ProposeResponse::Rejected { reason } => Err(CliError::ProposalRejected(reason)),
+        other => Err(CliError::UnexpectedResponse(format!("{other:?}"))),
+    }
+}
+
+fn propose_tx<F>(
+    propose_addr: &str,
+    signing_key: &ledger_proto::SigningKey,
+    build_tx: F,
+) -> Result<(u64, Hash32), CliError>
+where
+    F: FnOnce(Hash32) -> Tx,
+{
+    let client = LedgerClient::connect(propose_addr)?;
+    let snapshot = extract_state_snapshot(client.get_state()?)?;
+
+    let timestamp_ns = current_timestamp_ns()?;
+    let tx = build_tx(snapshot.tip_hash);
+    let block = sign_block(
+        signing_key,
+        snapshot.height,
+        snapshot.tip_hash,
+        timestamp_ns,
+        tx,
+    )?;
+
+    extract_ack(client.propose_block(snapshot.tip_hash, block)?)
+}
+
+fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {
+    writeln!(out, "{line}")?;
+    Ok(())
+}
+
+fn current_timestamp_ns() -> Result<i64, CliError> {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|err| CliError::Clock(err.to_string()))?;
+    i64::try_from(duration.as_nanos()).map_err(|err| CliError::Clock(err.to_string()))
+}
+
+fn init_tracing() {
+    if let Err(err) = tracing_subscriber::fmt().with_target(false).try_init() {
+        tracing::debug!(error = %err, "tracing subscriber already initialized");
+    }
+}

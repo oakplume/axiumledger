@@ -1,0 +1,114 @@
+//! Deterministic file hashing, specification directory manifests, and DAG JSON loading.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ledger_proto::{FileHash, Hash32, TaskNode};
+use serde::Deserialize;
+
+use crate::CliError;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DagFileFormat {
+    List(Vec<TaskNode>),
+    Wrapped { tasks: Vec<TaskNode> },
+}
+
+/// Computes the BLAKE3 digest of a single file.
+pub fn hash_file(path: &Path) -> Result<Hash32, CliError> {
+    let data = fs::read(path)?;
+    Ok(*blake3::hash(&data).as_bytes())
+}
+
+/// Walks `specs_dir` recursively and builds a lexicographically sorted `FileHash` manifest.
+///
+/// Relative paths are normalized with `/` separators so manifests are identical across platforms.
+pub fn build_spec_manifest(specs_dir: &Path) -> Result<Vec<FileHash>, CliError> {
+    let metadata = fs::metadata(specs_dir)?;
+    if !metadata.is_dir() {
+        return Err(CliError::InvalidSpecsDir {
+            path: specs_dir.display().to_string(),
+            reason: "path is not a directory".to_string(),
+        });
+    }
+
+    let mut files = Vec::new();
+    collect_files_recursive(specs_dir, specs_dir, &mut files)?;
+
+    if files.is_empty() {
+        return Err(CliError::InvalidSpecsDir {
+            path: specs_dir.display().to_string(),
+            reason: "specs directory contains no files".to_string(),
+        });
+    }
+
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut manifest = Vec::with_capacity(files.len());
+    for (rel_path, full_path) in files {
+        let digest = hash_file(&full_path)?;
+        manifest.push(FileHash {
+            path: rel_path,
+            blake3: digest,
+        });
+    }
+    Ok(manifest)
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    current: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), CliError> {
+    for entry_res in fs::read_dir(current)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            collect_files_recursive(root, &path, out)?;
+        } else if file_type.is_file() {
+            let rel = path.strip_prefix(root).unwrap_or(&path);
+            let normalized = normalize_relative_path(rel);
+            out.push((normalized, path));
+        }
+    }
+    Ok(())
+}
+
+fn normalize_relative_path(rel: &Path) -> String {
+    let parts: Vec<String> = rel
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    parts.join("/")
+}
+
+/// Computes a deterministic BLAKE3 digest over a sorted specification manifest.
+pub fn hash_spec_manifest(manifest: &[FileHash]) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    for entry in manifest {
+        let path_bytes = entry.path.as_bytes();
+        hasher.update(&(path_bytes.len() as u64).to_le_bytes());
+        hasher.update(path_bytes);
+        hasher.update(&entry.blake3);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Parses a DAG definition JSON file into a list of [`TaskNode`]s.
+///
+/// Accepts either a top-level JSON array of task nodes or an object `{"tasks": [...]}`.
+pub fn load_dag_file(path: &Path) -> Result<Vec<TaskNode>, CliError> {
+    let contents = fs::read_to_string(path)?;
+    let parsed: DagFileFormat = serde_json::from_str(&contents)?;
+    let tasks = match parsed {
+        DagFileFormat::List(tasks) | DagFileFormat::Wrapped { tasks } => tasks,
+    };
+    if tasks.is_empty() {
+        return Err(CliError::InvalidDag(
+            "DAG JSON must contain at least one task".to_string(),
+        ));
+    }
+    Ok(tasks)
+}
