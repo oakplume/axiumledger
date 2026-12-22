@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+FORGEJO_URL="${FORGEJO_URL:-http://127.0.0.1:3000}"
+
+echo "[pre-push] 1/4 Running full-history repository hygiene (Q1.7)..."
+./tools/hygiene.sh . --report .artifacts/quality/repository-hygiene.json
+
+echo "[pre-push] 2/4 Measuring unit-only line coverage (>= 95.00%, exact integer check)..."
+mkdir -p .artifacts/quality
+cargo llvm-cov clean --workspace
+cargo llvm-cov --workspace --lib --locked \
+  --json --output-path .artifacts/quality/coverage-unit.json \
+  --fail-under-lines 95
+cargo llvm-cov report --lcov --output-path .artifacts/quality/coverage-unit.lcov
+
+node -e '
+const fs = require("fs");
+const cov = JSON.parse(fs.readFileSync(".artifacts/quality/coverage-unit.json", "utf8"));
+const totals = cov.data?.[0]?.totals?.lines;
+if (!totals || !Number.isInteger(totals.count) || totals.count === 0) {
+  console.error("[pre-push] FAIL: No executable production lines measured in coverage report.");
+  process.exit(1);
+}
+if (totals.covered * 100 < 95 * totals.count) {
+  console.error(`[pre-push] FAIL: Exact unit line coverage failed (${totals.covered}/${totals.count} < 95%).`);
+  process.exit(1);
+}
+console.log(`[pre-push] PASS: Exact unit line coverage ${totals.covered}/${totals.count} (${totals.percent.toFixed(2)}%).`);
+'
+
+echo "[pre-push] 3/4 Running workspace integration tests..."
+cargo test --workspace --tests --locked
+
+echo "[pre-push] 4/4 Checking Forgejo health at ${FORGEJO_URL}..."
+if ! curl -fsS "${FORGEJO_URL}/api/v1/version" >/dev/null; then
+  echo "[pre-push] FAIL: Local Forgejo service at ${FORGEJO_URL} is unreachable." >&2
+  exit 1
+fi
+
+echo "[pre-push] All pre-push gates passed."

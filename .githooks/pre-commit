@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+echo "[pre-commit] 1/5 Checking formatting (cargo fmt)..."
+cargo fmt --all -- --check
+
+echo "[pre-commit] 2/5 Scanning staged diff for secrets and banned patterns..."
+STAGED_DIFF="$(git diff --cached --unified=0)"
+
+# Block private keys anywhere in staged files
+if echo "$STAGED_DIFF" | grep -E '^\+.*-----BEGIN [A-Z ]*PRIVATE KEY-----' >/dev/null; then
+  echo "[pre-commit] FAIL: Private key detected in staged changes." >&2
+  exit 1
+fi
+
+# Block stubbed/cheating primitives in staged Rust source files (excluding tests/)
+STAGED_RS_DIFF="$(git diff --cached --unified=0 -- 'crates/*/src/*.rs' 'crates/*/src/**/*.rs')"
+if echo "$STAGED_RS_DIFF" | grep -E '^\+.*\b(todo!|unimplemented!|assume\(|admit\()' >/dev/null; then
+  echo "[pre-commit] FAIL: Banned macro/proof escape (todo!, unimplemented!, assume, admit) in staged src." >&2
+  exit 1
+fi
+
+if echo "$STAGED_RS_DIFF" | grep -E '^\+.*#\[(verus::trusted|verifier::external)' >/dev/null; then
+  echo "[pre-commit] FAIL: Unauthorized #[verus::trusted] or #[verifier::external] in staged src." >&2
+  exit 1
+fi
+
+echo "[pre-commit] 3/5 Running Clippy..."
+cargo clippy --workspace --all-targets --locked -- -D warnings
+
+# 4. Conditional dependency audit when Cargo.toml or Cargo.lock is staged
+if git diff --cached --name-only | grep -E '(^|/)Cargo\.(toml|lock)$' >/dev/null; then
+  echo "[pre-commit] 4/5 Auditing dependencies (cargo machete & cargo deny)..."
+  cargo machete
+  cargo deny check
+else
+  echo "[pre-commit] 4/5 Skipping dependency audit (no Cargo.toml/Cargo.lock changes)."
+fi
+
+echo "[pre-commit] 5/5 Running repository hygiene analyzer (Q1.7)..."
+./tools/hygiene.sh . --report .artifacts/quality/repository-hygiene.json
+
+echo "[pre-commit] All pre-commit gates passed."
