@@ -69,16 +69,16 @@ jobs:
 
       - name: Push master to github.com/oakplume/axiumledger
         env:
-          GITHUB_PUSH_TOKEN: ${{ secrets.GITHUB_PUSH_TOKEN }}
+          PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         run: |
           set -eu
-          if [ -z "${GITHUB_PUSH_TOKEN}" ]; then
-            echo "error: Forgejo Actions secret GITHUB_PUSH_TOKEN is not configured." >&2
+          if [ -z "${PUSH_TOKEN}" ]; then
+            echo "error: Forgejo Actions secret PUSH_TOKEN is not configured." >&2
             echo "Add a GitHub PAT with Contents: Read and Write at:" >&2
             echo "  http://127.0.0.1:3000/oakplume/axiumledger/settings/actions/secrets" >&2
             exit 1
           fi
-          AUTH_HEADER="$(printf 'x-access-token:%s' "${GITHUB_PUSH_TOKEN}" | base64 | tr -d '\n')"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "${PUSH_TOKEN}" | base64 | tr -d '\n')"
           git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
             push https://github.com/oakplume/axiumledger.git HEAD:refs/heads/master
           echo "Mirrored $(git rev-parse HEAD) to github.com/oakplume/axiumledger (master)."
