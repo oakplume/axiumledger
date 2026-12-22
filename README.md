@@ -20,6 +20,25 @@ and Windows.
 
 ## 1. Install the `axiomledger` executable
 
+### Option A: Download a prebuilt release (no Rust or CMake required)
+
+Download the latest binary or installer from
+[GitHub Releases (`latest`)](https://github.com/oakplume/axiumledger/releases/tag/latest):
+
+| Platform | Artifacts | Quick install |
+| :--- | :--- | :--- |
+| **Windows (`x86_64`)** | `axiomledger-0.1.0-x86_64.msi`, `axiomledger-windows-x86_64.exe`, `axiomledger-windows-x86_64.zip` | Run the `.msi` installer (adds `axiomledger.exe` to `PATH`) or drop the standalone `.exe` on `PATH` |
+| **Linux (`x86_64` / `arm64`)** | `axiomledger_0.1.0_amd64.deb`, `axiomledger_0.1.0_arm64.deb`, `axiomledger-linux-x86_64.tar.gz`, `axiomledger-linux-aarch64.tar.gz` | `sudo dpkg -i axiomledger_0.1.0_amd64.deb` (or extract the `.tar.gz` to `/usr/local/bin`) |
+| **macOS (Apple Silicon / Intel)** | `axiomledger-macos-aarch64.tar.gz`, `axiomledger-macos-x86_64.tar.gz` | `tar -xzf axiomledger-macos-aarch64.tar.gz && sudo mv axiomledger /usr/local/bin/` |
+
+Verify checksums with `SHA256SUMS-*.txt`, then check your install:
+
+```console
+axiomledger --help
+```
+
+### Option B: Build from source
+
 Prerequisites: Rust matching `rust-toolchain.toml`, `cmake` (for `nng-sys`),
 and `git`. Install `cargo verus` for formal verification (or pass
 `--mock-verus` for dry runs and non-Verus repositories).
@@ -31,12 +50,7 @@ cargo build --workspace --release --locked
 ```
 
 Copy `target/release/axiomledger` (or `target\release\axiomledger.exe` on
-Windows) onto your `PATH`, or download the prebuilt archive from GitHub/Forgejo
-Actions artifacts, then verify:
-
-```console
-axiomledger --help
-```
+Windows) onto your `PATH`.
 
 ---
 

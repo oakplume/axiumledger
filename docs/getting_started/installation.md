@@ -2,9 +2,19 @@
 
 AxiomLedger is distributed as a pure Rust Cargo workspace with a pinned `rust-toolchain.toml` and authoritative `Cargo.lock`, producing a **single release binary** (`axiomledger` / `axiomledger.exe`) that spawns isolated child OS processes for each daemon.
 
-## Option 1: Download a prebuilt release binary
+## Option 1: Download a prebuilt release binary or installer
 
-Download the latest Linux (`axiomledger-linux-x86_64.tar.gz`) or Windows (`axiomledger-windows-x86_64.zip`) archive from [GitHub Releases](https://github.com/oakplume/axiumledger/releases/tag/latest), extract `axiomledger` (or `axiomledger.exe`), and place it on your `PATH`.
+Download prebuilt binaries and native installers from [GitHub Releases (`latest`)](https://github.com/oakplume/axiumledger/releases/tag/latest) — no Rust toolchain or CMake required:
+
+| Platform & Architecture | Available Artifacts | Install |
+| :--- | :--- | :--- |
+| **Windows (`x86_64`)** | `axiomledger-0.1.0-x86_64.msi`, `axiomledger-windows-x86_64.exe`, `axiomledger-windows-x86_64.zip` | Run the `.msi` installer (installs to `Program Files\AxiomLedger\bin` and adds to `PATH`), or place the standalone `.exe` on `PATH` |
+| **Linux (`x86_64` / `amd64`)** | `axiomledger_0.1.0_amd64.deb`, `axiomledger-linux-x86_64.tar.gz` | `sudo dpkg -i axiomledger_0.1.0_amd64.deb` or extract the `.tar.gz` to `/usr/local/bin` |
+| **Linux (`aarch64` / `arm64`)** | `axiomledger_0.1.0_arm64.deb`, `axiomledger-linux-aarch64.tar.gz` | `sudo dpkg -i axiomledger_0.1.0_arm64.deb` or extract the `.tar.gz` to `/usr/local/bin` |
+| **macOS Apple Silicon (`aarch64`)** | `axiomledger-macos-aarch64.tar.gz` | `tar -xzf axiomledger-macos-aarch64.tar.gz && sudo mv axiomledger /usr/local/bin/` |
+| **macOS Intel (`x86_64`)** | `axiomledger-macos-x86_64.tar.gz` | `tar -xzf axiomledger-macos-x86_64.tar.gz && sudo mv axiomledger /usr/local/bin/` |
+
+SHA-256 checksums (`SHA256SUMS-*.txt`) and an offline Sphinx HTML documentation archive (`axiomledger-docs-html.tar.gz`) are published alongside every release.
 
 ## Option 2: Build from source
 
