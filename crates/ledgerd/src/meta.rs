@@ -17,9 +17,26 @@ const META_FRAME_HEADER_LEN: usize = 8;
 /// Immutable anchor appended to `meta.ledger` when a blueprint reaches `BlueprintSealed`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetaAnchor {
-    pub blueprint_hash: Hash32,
+    pub genesis_hash: Hash32,
+    pub blueprint_manifest_hash: Hash32,
     pub final_tip_hash: Hash32,
     pub sealed_at_ns: i64,
+}
+
+/// Encodes a 32-byte BLAKE3 hash as a 64-character lowercase hexadecimal string.
+pub(crate) fn hex_encode_hash(hash: &Hash32) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in hash {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Returns the canonical ledger filename `<genesis_hash_hex>.ledger`.
+pub fn genesis_ledger_filename(genesis_hash: &Hash32) -> String {
+    format!("{}.ledger", hex_encode_hash(genesis_hash))
 }
 
 /// Appends a CRC32-framed [`MetaAnchor`] to `path` and flushes with `sync_data()`.

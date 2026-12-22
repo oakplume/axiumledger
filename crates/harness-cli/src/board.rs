@@ -1,5 +1,6 @@
 //! Formatting and live-tailing helpers for the `swarm-board` command.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::time::Duration;
@@ -11,6 +12,24 @@ use ledgerd::TipSubscriber;
 use crate::crypto::encode_hex;
 use crate::CliError;
 
+const MAX_PREVIEW_CHARS: usize = 120;
+
+/// Converts UTF-8 blob bytes into a concise single-line preview string.
+pub fn format_blob_preview(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        Some(format!("{prefix}..."))
+    } else {
+        Some(prefix)
+    }
+}
+
 /// Renders a human-readable snapshot of workflow phase, tip, DAG task states, and board posts.
 pub fn render_state_snapshot(
     phase: WorkflowPhase,
@@ -18,6 +37,25 @@ pub fn render_state_snapshot(
     tip_hash: &Hash32,
     tasks: &[TaskState],
     swarm_board: &[BoardEntry],
+) -> String {
+    render_state_snapshot_with_blobs(
+        phase,
+        height,
+        tip_hash,
+        tasks,
+        swarm_board,
+        &BTreeMap::new(),
+    )
+}
+
+/// Renders a human-readable snapshot including resolved UTF-8 previews for board post payloads.
+pub fn render_state_snapshot_with_blobs(
+    phase: WorkflowPhase,
+    height: u64,
+    tip_hash: &Hash32,
+    tasks: &[TaskState],
+    swarm_board: &[BoardEntry],
+    blob_previews: &BTreeMap<Hash32, String>,
 ) -> String {
     let mut out = String::new();
     writeln_buf(&mut out, &format!("Phase: {phase:?}"));
@@ -54,18 +92,33 @@ pub fn render_state_snapshot(
         writeln_buf(&mut out, "  (no posts)");
     } else {
         for entry in swarm_board {
-            writeln_buf(
-                &mut out,
-                &format!(
-                    "  - h={} ts={} signer={} task={} kind={:?} payload={}",
-                    entry.height,
-                    entry.timestamp_ns,
-                    encode_hex(&entry.signer_uuid),
-                    entry.task_id,
-                    entry.kind,
-                    encode_hex(&entry.payload_hash),
-                ),
-            );
+            if let Some(preview) = blob_previews.get(&entry.payload_hash) {
+                writeln_buf(
+                    &mut out,
+                    &format!(
+                        "  - h={} ts={} signer={} task={} kind={:?} payload={} preview={preview:?}",
+                        entry.height,
+                        entry.timestamp_ns,
+                        encode_hex(&entry.signer_uuid),
+                        entry.task_id,
+                        entry.kind,
+                        encode_hex(&entry.payload_hash),
+                    ),
+                );
+            } else {
+                writeln_buf(
+                    &mut out,
+                    &format!(
+                        "  - h={} ts={} signer={} task={} kind={:?} payload={}",
+                        entry.height,
+                        entry.timestamp_ns,
+                        encode_hex(&entry.signer_uuid),
+                        entry.task_id,
+                        entry.kind,
+                        encode_hex(&entry.payload_hash),
+                    ),
+                );
+            }
         }
     }
 
@@ -108,6 +161,7 @@ fn summarize_tx(tx: &Tx) -> String {
     match tx {
         Tx::IntentSubmitted { .. } => "IntentSubmitted".to_string(),
         Tx::BlueprintValidated { .. } => "BlueprintValidated".to_string(),
+        Tx::BlueprintRejected { .. } => "BlueprintRejected".to_string(),
         Tx::BlueprintConfirmed {
             frozen_spec_manifest,
         } => format!("BlueprintConfirmed(files={})", frozen_spec_manifest.len()),
@@ -115,6 +169,9 @@ fn summarize_tx(tx: &Tx) -> String {
         Tx::WorkVerified {
             final_commit_hash, ..
         } => format!("WorkVerified(commit={final_commit_hash})"),
+        Tx::WorkRejected { reopen_tasks, .. } => {
+            format!("WorkRejected(reopen={})", reopen_tasks.join(","))
+        }
         Tx::BlueprintSealed { final_tip_hash } => {
             format!("BlueprintSealed(tip={})", encode_hex(final_tip_hash))
         }
@@ -142,8 +199,11 @@ fn summarize_tx(tx: &Tx) -> String {
         ),
         Tx::ProofCandidate {
             task_id,
+            base_commit_hash,
             git_commit_hash,
-        } => format!("ProofCandidate(task={task_id}, commit={git_commit_hash})"),
+        } => format!(
+            "ProofCandidate(task={task_id}, base={base_commit_hash}, commit={git_commit_hash})"
+        ),
         Tx::ProofVerified {
             task_id,
             git_commit_hash,

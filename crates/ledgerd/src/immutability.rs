@@ -7,6 +7,11 @@ pub(crate) fn apply_append_only(path: &Path) {
     apply_chattr_flag(path, "+a", "append-only");
 }
 
+/// Removes append-only protection (`chattr -a`) on Linux; logs a structured warning when unavailable.
+pub(crate) fn remove_append_only(path: &Path) {
+    apply_chattr_flag(path, "-a", "remove-append-only");
+}
+
 /// Applies immutability protection (`chattr +i`) on Linux; logs a structured warning when unavailable.
 pub(crate) fn apply_immutable(path: &Path) {
     apply_chattr_flag(path, "+i", "immutable");

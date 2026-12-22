@@ -1,10 +1,11 @@
 use ledger_proto::{
-    agent_uuid_from_pubkey, sign_block, AgentRole, Block, BoardPostKind, FileHash, Hash32,
-    PubKey32, SigningKey, TaskNode, Tx,
+    agent_uuid_from_pubkey, block_hash, sign_block, AgentRole, Block, BoardPostKind, FileHash,
+    Hash32, PubKey32, SigningKey, TaskNode, Tx,
 };
 
 use crate::{
-    apply_block, supported_protocol_version, LedgerState, RejectReason, TaskStatus, WorkflowPhase,
+    apply_block, compute_blueprint_manifest_hash, supported_protocol_version, LedgerState,
+    RejectReason, TaskStatus, WorkflowPhase, MAX_LEASE_DURATION_NS,
 };
 
 struct TestKeys {
@@ -190,8 +191,17 @@ fn full_five_gate_diamond_lifecycle_and_seal() {
         520,
         Tx::ProofCandidate {
             task_id: "task_a".to_string(),
+            base_commit_hash: "base_a".to_string(),
             git_commit_hash: "commit_a".to_string(),
         },
+    );
+    assert_eq!(
+        state.tasks["task_a"].pending_base_commit.as_deref(),
+        Some("base_a")
+    );
+    assert_eq!(
+        state.tasks["task_a"].pending_commit.as_deref(),
+        Some("commit_a")
     );
     apply_ok(
         &mut state,
@@ -203,6 +213,8 @@ fn full_five_gate_diamond_lifecycle_and_seal() {
             artifact_hash: hash(0xA1),
         },
     );
+    assert_eq!(state.tasks["task_a"].pending_base_commit, None);
+    assert_eq!(state.tasks["task_a"].pending_commit, None);
 
     // task_b and task_c are now Ready; task_d is still Blocked.
     let ready_ids: Vec<&str> = state.ready_tasks().iter().map(|t| t.id.as_str()).collect();
@@ -229,6 +241,7 @@ fn full_five_gate_diamond_lifecycle_and_seal() {
             ts + 10,
             Tx::ProofCandidate {
                 task_id: task_id.to_string(),
+                base_commit_hash: format!("base_{task_id}"),
                 git_commit_hash: commit.to_string(),
             },
         );
@@ -264,6 +277,7 @@ fn full_five_gate_diamond_lifecycle_and_seal() {
         810,
         Tx::ProofCandidate {
             task_id: "task_d".to_string(),
+            base_commit_hash: "base_d".to_string(),
             git_commit_hash: "commit_d".to_string(),
         },
     );
@@ -731,6 +745,7 @@ fn acid_double_lock_lease_expire_and_proof_rejected() {
         510,
         Tx::ProofCandidate {
             task_id: "task_a".to_string(),
+            base_commit_hash: "base_c1".to_string(),
             git_commit_hash: "c1".to_string(),
         },
     );
@@ -745,6 +760,7 @@ fn acid_double_lock_lease_expire_and_proof_rejected() {
         510,
         Tx::ProofCandidate {
             task_id: "task_b".to_string(),
+            base_commit_hash: "base_c1".to_string(),
             git_commit_hash: "c1".to_string(),
         },
     );
@@ -856,6 +872,7 @@ fn acid_double_lock_lease_expire_and_proof_rejected() {
         1_120,
         Tx::ProofCandidate {
             task_id: "task_a".to_string(),
+            base_commit_hash: "base_v1".to_string(),
             git_commit_hash: "commit_v1".to_string(),
         },
     );
@@ -928,9 +945,10 @@ fn acid_double_lock_lease_expire_and_proof_rejected() {
     );
     assert_eq!(state.tasks["task_a"].status, TaskStatus::Ready);
     assert_eq!(state.tasks["task_a"].retry_count, 1);
+    assert_eq!(state.tasks["task_a"].pending_base_commit, None);
     assert_eq!(state.tasks["task_a"].pending_commit, None);
 
-    // LeaseExpire also works from PendingVerification.
+    // LeaseExpire also works from PendingVerification (and human_root_pubkey is authorized).
     apply_ok(
         &mut state,
         &keys.worker_a,
@@ -946,18 +964,24 @@ fn acid_double_lock_lease_expire_and_proof_rejected() {
         1_210,
         Tx::ProofCandidate {
             task_id: "task_a".to_string(),
+            base_commit_hash: "base_v2".to_string(),
             git_commit_hash: "commit_v2".to_string(),
         },
     );
+    assert_eq!(
+        state.tasks["task_a"].pending_base_commit.as_deref(),
+        Some("base_v2")
+    );
     apply_ok(
         &mut state,
-        &keys.coordinator,
+        &keys.human,
         1_501,
         Tx::LeaseExpire {
             task_id: "task_a".to_string(),
         },
     );
     assert_eq!(state.tasks["task_a"].status, TaskStatus::Ready);
+    assert_eq!(state.tasks["task_a"].pending_base_commit, None);
     assert_eq!(state.tasks["task_a"].pending_commit, None);
 }
 
@@ -1116,6 +1140,7 @@ fn task_split_rewires_dependents_preserves_specs_and_validates_invariants() {
         520,
         Tx::ProofCandidate {
             task_id: "task_a".to_string(),
+            base_commit_hash: "base_ca".to_string(),
             git_commit_hash: "c_a".to_string(),
         },
     );
@@ -1249,6 +1274,7 @@ fn task_split_rewires_dependents_preserves_specs_and_validates_invariants() {
             ts + 10,
             Tx::ProofCandidate {
                 task_id: (*task_id).to_string(),
+                base_commit_hash: format!("base_{task_id}"),
                 git_commit_hash: commit.clone(),
             },
         );
@@ -1278,6 +1304,7 @@ fn covers_remaining_unknown_task_and_gate5_authorization_paths() {
             &keys.worker_a,
             Tx::ProofCandidate {
                 task_id: "missing".to_string(),
+                base_commit_hash: "b".to_string(),
                 git_commit_hash: "c".to_string(),
             },
         ),
@@ -1360,4 +1387,441 @@ fn covers_remaining_unknown_task_and_gate5_authorization_paths() {
             actual: WorkflowPhase::AutonomousExecution,
         }
     );
+}
+
+#[test]
+fn blueprint_rejection_revision_loop_and_identity_hashes() {
+    let keys = TestKeys::new();
+    let revised_auditor = SigningKey::from_bytes(&[22u8; 32]);
+    let mut state = LedgerState::new(TestKeys::pubkey(&keys.human));
+
+    assert_eq!(state.genesis_block_hash, None);
+    assert_eq!(state.blueprint_manifest_hash, None);
+    assert_eq!(state.last_audit_report_hash, None);
+    assert_eq!(state.last_test_report_hash, None);
+
+    // Block 0 sets genesis_block_hash.
+    let block0 = make_block(
+        &state,
+        &keys.human,
+        100,
+        Tx::IntentSubmitted {
+            instructions_hash: hash(0x10),
+            external_auditor_pubkey: TestKeys::pubkey(&keys.auditor),
+            oracle_pubkey: TestKeys::pubkey(&keys.oracle),
+            coordinator_pubkey: TestKeys::pubkey(&keys.coordinator),
+        },
+    );
+    let expected_genesis = block_hash(&block0).expect("block_hash succeeds");
+    apply_block(&mut state, &block0).expect("block 0 applies");
+    assert_eq!(state.genesis_block_hash, Some(expected_genesis));
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintAudit);
+
+    // IntentSubmitted is rejected in AwaitingBlueprintAudit.
+    let dup_intent = make_block(
+        &state,
+        &keys.human,
+        150,
+        Tx::IntentSubmitted {
+            instructions_hash: hash(0x11),
+            external_auditor_pubkey: TestKeys::pubkey(&keys.auditor),
+            oracle_pubkey: TestKeys::pubkey(&keys.oracle),
+            coordinator_pubkey: TestKeys::pubkey(&keys.coordinator),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &dup_intent),
+        RejectReason::InvalidPhase {
+            expected: WorkflowPhase::Uninitialized,
+            actual: WorkflowPhase::AwaitingBlueprintAudit,
+        }
+    );
+
+    // Non-auditor cannot reject blueprint.
+    let bad_reject = make_block(
+        &state,
+        &keys.human,
+        160,
+        Tx::BlueprintRejected {
+            audit_report_hash: hash(0x21),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &bad_reject),
+        RejectReason::UnauthorizedSigner
+    );
+
+    // Auditor rejects blueprint -> AwaitingBlueprintRevision.
+    apply_ok(
+        &mut state,
+        &keys.auditor,
+        200,
+        Tx::BlueprintRejected {
+            audit_report_hash: hash(0x22),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintRevision);
+    assert_eq!(state.last_audit_report_hash, Some(hash(0x22)));
+
+    // Non-human cannot re-submit intent in AwaitingBlueprintRevision.
+    let bad_resubmit = make_block(
+        &state,
+        &keys.coordinator,
+        210,
+        Tx::IntentSubmitted {
+            instructions_hash: hash(0x12),
+            external_auditor_pubkey: TestKeys::pubkey(&revised_auditor),
+            oracle_pubkey: TestKeys::pubkey(&keys.oracle),
+            coordinator_pubkey: TestKeys::pubkey(&keys.coordinator),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &bad_resubmit),
+        RejectReason::UnauthorizedSigner
+    );
+
+    // Human re-submits revised intent -> back to AwaitingBlueprintAudit, genesis_block_hash preserved.
+    apply_ok(
+        &mut state,
+        &keys.human,
+        220,
+        Tx::IntentSubmitted {
+            instructions_hash: hash(0x12),
+            external_auditor_pubkey: TestKeys::pubkey(&revised_auditor),
+            oracle_pubkey: TestKeys::pubkey(&keys.oracle),
+            coordinator_pubkey: TestKeys::pubkey(&keys.coordinator),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintAudit);
+    assert_eq!(state.instructions_hash, Some(hash(0x12)));
+    assert_eq!(
+        state.external_auditor_pubkey,
+        Some(TestKeys::pubkey(&revised_auditor))
+    );
+    assert_eq!(state.genesis_block_hash, Some(expected_genesis));
+
+    // Old auditor is no longer authorized; revised auditor validates.
+    let old_auditor_validate = make_block(
+        &state,
+        &keys.auditor,
+        230,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: hash(0x30),
+            audit_report_hash: hash(0x31),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &old_auditor_validate),
+        RejectReason::UnauthorizedSigner
+    );
+
+    apply_ok(
+        &mut state,
+        &revised_auditor,
+        240,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: hash(0x30),
+            audit_report_hash: hash(0x31),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintConfirm);
+    assert_eq!(state.last_audit_report_hash, Some(hash(0x31)));
+
+    // BlueprintConfirmed computes deterministic order-independent blueprint_manifest_hash.
+    let manifest_ab = vec![
+        FileHash {
+            path: "specs/b.rs".to_string(),
+            blake3: hash(0xB0),
+        },
+        FileHash {
+            path: "specs/a.rs".to_string(),
+            blake3: hash(0xA0),
+        },
+    ];
+    let manifest_ba = vec![manifest_ab[1].clone(), manifest_ab[0].clone()];
+    assert_eq!(
+        compute_blueprint_manifest_hash(&manifest_ab),
+        compute_blueprint_manifest_hash(&manifest_ba)
+    );
+
+    apply_ok(
+        &mut state,
+        &keys.human,
+        250,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: manifest_ab.clone(),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingDagConfirm);
+    assert_eq!(
+        state.blueprint_manifest_hash,
+        Some(compute_blueprint_manifest_hash(&manifest_ba))
+    );
+}
+
+#[test]
+fn bounded_lease_duration_and_lease_expire_authorization() {
+    let keys = TestKeys::new();
+    let mut state = setup_autonomous_state(&keys, diamond_dag());
+
+    // Exceeding MAX_LEASE_DURATION_NS by 1ns is rejected atomically.
+    let over_max = make_block(
+        &state,
+        &keys.worker_a,
+        1_000,
+        Tx::LockClaim {
+            task_id: "task_a".to_string(),
+            lease_until_ns: 1_000 + MAX_LEASE_DURATION_NS + 1,
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &over_max),
+        RejectReason::LeaseDurationExceedsMax {
+            duration_ns: MAX_LEASE_DURATION_NS + 1,
+            max_duration_ns: MAX_LEASE_DURATION_NS,
+        }
+    );
+
+    // Exact MAX_LEASE_DURATION_NS boundary is accepted.
+    apply_ok(
+        &mut state,
+        &keys.worker_a,
+        1_000,
+        Tx::LockClaim {
+            task_id: "task_a".to_string(),
+            lease_until_ns: 1_000 + MAX_LEASE_DURATION_NS,
+        },
+    );
+    assert_eq!(state.tasks["task_a"].status, TaskStatus::Locked);
+
+    // Worker, auditor, and oracle cannot call LeaseExpire.
+    for unauthorized in [&keys.worker_a, &keys.worker_b, &keys.auditor, &keys.oracle] {
+        let bad_expire = make_block(
+            &state,
+            unauthorized,
+            1_000 + MAX_LEASE_DURATION_NS + 1,
+            Tx::LeaseExpire {
+                task_id: "task_a".to_string(),
+            },
+        );
+        assert_eq!(
+            assert_rejected_atomically(&mut state, &bad_expire),
+            RejectReason::UnauthorizedSigner
+        );
+    }
+
+    // Coordinator can expire once timestamp_ns > lease_until_ns.
+    apply_ok(
+        &mut state,
+        &keys.coordinator,
+        1_000 + MAX_LEASE_DURATION_NS + 1,
+        Tx::LeaseExpire {
+            task_id: "task_a".to_string(),
+        },
+    );
+    assert_eq!(state.tasks["task_a"].status, TaskStatus::Ready);
+}
+
+#[test]
+fn work_rejected_reopens_tasks_reblocks_transitive_dependents_and_recomplets() {
+    let keys = TestKeys::new();
+    let mut state = setup_autonomous_state(&keys, diamond_dag());
+
+    // WorkRejected is rejected in AutonomousExecution.
+    let early_work_reject = make_block(
+        &state,
+        &keys.auditor,
+        450,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE0),
+            reopen_tasks: vec!["task_a".to_string()],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &early_work_reject),
+        RejectReason::InvalidPhase {
+            expected: WorkflowPhase::AwaitingExternalVerification,
+            actual: WorkflowPhase::AutonomousExecution,
+        }
+    );
+
+    // Complete task_a, split task_b into task_b_1 -> task_b_2, then complete all remaining tasks.
+    let complete_task = |state: &mut LedgerState, task_id: &str, ts: i64| {
+        let commit = format!("commit_{task_id}_{ts}");
+        apply_ok(
+            state,
+            &keys.worker_a,
+            ts,
+            Tx::LockClaim {
+                task_id: task_id.to_string(),
+                lease_until_ns: ts + 500,
+            },
+        );
+        apply_ok(
+            state,
+            &keys.worker_a,
+            ts + 10,
+            Tx::ProofCandidate {
+                task_id: task_id.to_string(),
+                base_commit_hash: format!("base_{task_id}_{ts}"),
+                git_commit_hash: commit.clone(),
+            },
+        );
+        apply_ok(
+            state,
+            &keys.oracle,
+            ts + 20,
+            Tx::ProofVerified {
+                task_id: task_id.to_string(),
+                git_commit_hash: commit,
+                artifact_hash: hash(0xAA),
+            },
+        );
+    };
+
+    complete_task(&mut state, "task_a", 500);
+    apply_ok(
+        &mut state,
+        &keys.coordinator,
+        600,
+        Tx::TaskSplit {
+            parent_task_id: "task_b".to_string(),
+            subtasks: vec![
+                TaskNode {
+                    id: "task_b_1".to_string(),
+                    target_module: "mod_b".to_string(),
+                    depends_on: vec![],
+                },
+                TaskNode {
+                    id: "task_b_2".to_string(),
+                    target_module: "mod_b".to_string(),
+                    depends_on: vec!["task_b_1".to_string()],
+                },
+            ],
+        },
+    );
+    complete_task(&mut state, "task_b_1", 700);
+    complete_task(&mut state, "task_b_2", 800);
+    complete_task(&mut state, "task_c", 900);
+    complete_task(&mut state, "task_d", 1_000);
+    assert_eq!(state.phase, WorkflowPhase::AwaitingExternalVerification);
+
+    // Non-auditor cannot submit WorkRejected.
+    let bad_signer = make_block(
+        &state,
+        &keys.coordinator,
+        1_100,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE1),
+            reopen_tasks: vec!["task_b_1".to_string()],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &bad_signer),
+        RejectReason::UnauthorizedSigner
+    );
+
+    // Empty reopen_tasks is rejected.
+    let empty_reopen = make_block(
+        &state,
+        &keys.auditor,
+        1_100,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE1),
+            reopen_tasks: vec![],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &empty_reopen),
+        RejectReason::EmptyReopenTasks
+    );
+
+    // Unknown task in reopen_tasks is rejected.
+    let unknown_reopen = make_block(
+        &state,
+        &keys.auditor,
+        1_100,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE1),
+            reopen_tasks: vec!["no_such_task".to_string()],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &unknown_reopen),
+        RejectReason::UnknownTask("no_such_task".to_string())
+    );
+
+    // Split task in reopen_tasks is rejected.
+    let split_reopen = make_block(
+        &state,
+        &keys.auditor,
+        1_100,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE1),
+            reopen_tasks: vec!["task_b".to_string()],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &split_reopen),
+        RejectReason::CannotReopenSplitTask("task_b".to_string())
+    );
+
+    // Valid WorkRejected reopening task_b_1 and task_b_2 (task_b_2 depends on task_b_1):
+    // task_b_1 -> Ready (retry 1), task_b_2 -> Blocked (retry 1), task_d -> Blocked (retry 0),
+    // task_a & task_c remain Completed, task_b remains Split.
+    apply_ok(
+        &mut state,
+        &keys.auditor,
+        1_200,
+        Tx::WorkRejected {
+            test_report_hash: hash(0xE2),
+            reopen_tasks: vec![
+                "task_b_1".to_string(),
+                "task_b_2".to_string(),
+                "task_b_1".to_string(),
+            ],
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AutonomousExecution);
+    assert_eq!(state.last_test_report_hash, Some(hash(0xE2)));
+    assert_eq!(state.tasks["task_a"].status, TaskStatus::Completed);
+    assert_eq!(state.tasks["task_c"].status, TaskStatus::Completed);
+    assert_eq!(state.tasks["task_b"].status, TaskStatus::Split);
+    assert_eq!(state.tasks["task_b_1"].status, TaskStatus::Ready);
+    assert_eq!(state.tasks["task_b_1"].retry_count, 1);
+    assert_eq!(state.tasks["task_b_2"].status, TaskStatus::Blocked);
+    assert_eq!(state.tasks["task_b_2"].retry_count, 1);
+    assert_eq!(state.tasks["task_d"].status, TaskStatus::Blocked);
+    assert_eq!(state.tasks["task_d"].retry_count, 0);
+
+    // Re-complete task_b_1 -> task_b_2 -> task_d, then verify and seal.
+    complete_task(&mut state, "task_b_1", 1_300);
+    assert_eq!(state.tasks["task_b_2"].status, TaskStatus::Ready);
+    complete_task(&mut state, "task_b_2", 1_400);
+    assert_eq!(state.tasks["task_d"].status, TaskStatus::Ready);
+    complete_task(&mut state, "task_d", 1_500);
+    assert_eq!(state.phase, WorkflowPhase::AwaitingExternalVerification);
+
+    apply_ok(
+        &mut state,
+        &keys.auditor,
+        1_600,
+        Tx::WorkVerified {
+            final_commit_hash: "final_v2".to_string(),
+            test_report_hash: hash(0xE3),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingSeal);
+    assert_eq!(state.last_test_report_hash, Some(hash(0xE3)));
+
+    let tip = state.tip_hash;
+    apply_ok(
+        &mut state,
+        &keys.human,
+        1_700,
+        Tx::BlueprintSealed {
+            final_tip_hash: tip,
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::Sealed);
 }

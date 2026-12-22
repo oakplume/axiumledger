@@ -54,6 +54,30 @@ impl LedgerClient {
         }
     }
 
+    /// Stores raw `data` in `ledgerd`'s content-addressed BLAKE3 blob store and returns its hash.
+    pub fn put_blob(&self, data: &[u8]) -> Result<Hash32, LedgerdError> {
+        match self.round_trip(&ProposeRequest::PutBlob {
+            data: data.to_vec(),
+        })? {
+            ProposeResponse::BlobStored { hash } => Ok(hash),
+            ProposeResponse::Rejected { reason } => Err(LedgerdError::UnexpectedResponse(reason)),
+            other => Err(LedgerdError::UnexpectedResponse(format!(
+                "expected BlobStored response, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Retrieves and BLAKE3-verifies raw blob bytes from `ledgerd`'s blob store.
+    pub fn get_blob(&self, hash: Hash32) -> Result<Vec<u8>, LedgerdError> {
+        match self.round_trip(&ProposeRequest::GetBlob { hash })? {
+            ProposeResponse::BlobData { data } => Ok(data),
+            ProposeResponse::Rejected { reason } => Err(LedgerdError::UnexpectedResponse(reason)),
+            other => Err(LedgerdError::UnexpectedResponse(format!(
+                "expected BlobData response, got {other:?}"
+            ))),
+        }
+    }
+
     fn round_trip(&self, request: &ProposeRequest) -> Result<ProposeResponse, LedgerdError> {
         let bytes = encode_request(request)?;
         self.socket

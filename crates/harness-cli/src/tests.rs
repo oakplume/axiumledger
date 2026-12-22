@@ -1,5 +1,6 @@
 //! Unit and in-process integration tests for `harness-cli`.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,9 +14,14 @@ use ledger_proto::{
 };
 use ledgerd::{LedgerClient, ProposeResponse, SequencerConfig, SequencerServer};
 
-use crate::board::{format_tip_block, render_state_snapshot};
+use crate::board::{
+    format_blob_preview, format_tip_block, render_state_snapshot, render_state_snapshot_with_blobs,
+};
 use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
-use crate::manifest::{build_spec_manifest, hash_file, hash_spec_manifest, load_dag_file};
+use crate::manifest::{
+    build_spec_manifest, collect_hardened_spec_manifest, hash_file, hash_spec_manifest,
+    load_dag_file,
+};
 use crate::{
     extract_ack, extract_state_snapshot, init_tracing, run_with_args, Cli, CliError, KeyRole,
 };
@@ -144,6 +150,71 @@ fn spec_manifest_is_deterministic_sorted_and_validates_errors() {
 }
 
 #[test]
+fn hardened_spec_manifest_includes_root_files_without_duplicates() {
+    let tmp = TempDir::new("hardened-manifest");
+    let repo_root = tmp.path.join("repo");
+    let specs_dir = repo_root.join("specs");
+    let src_dir = repo_root.join("src");
+    fs::create_dir_all(&specs_dir).expect("create specs");
+    fs::create_dir_all(&src_dir).expect("create src");
+
+    fs::write(specs_dir.join("invariants.rs"), b"pub fn inv() {}").expect("write spec");
+    fs::write(repo_root.join("Cargo.toml"), b"[package]\nname = \"demo\"").expect("write toml");
+    fs::write(repo_root.join("Cargo.lock"), b"# lock").expect("write lock");
+    fs::write(repo_root.join("build.rs"), b"fn main() {}").expect("write build.rs");
+    fs::write(src_dir.join("lib.rs"), b"pub mod specs;").expect("write lib.rs");
+
+    let manifest =
+        collect_hardened_spec_manifest(&specs_dir, Some(&repo_root)).expect("hardened manifest");
+    let paths: Vec<&str> = manifest.iter().map(|entry| entry.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "Cargo.lock",
+            "Cargo.toml",
+            "build.rs",
+            "specs/invariants.rs",
+            "src/lib.rs",
+        ]
+    );
+
+    // Overlap case: specs_dir == repo_root must not duplicate hardened root files
+    let overlap_manifest =
+        collect_hardened_spec_manifest(&repo_root, Some(&repo_root)).expect("overlap manifest");
+    let overlap_paths: Vec<&str> = overlap_manifest
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(overlap_paths, paths);
+
+    // External specs_dir outside repo_root falls back to specs-relative path while including root files
+    let external_specs = tmp.path.join("external-specs");
+    fs::create_dir_all(&external_specs).expect("create external specs");
+    fs::write(external_specs.join("ext.rs"), b"pub fn ext() {}").expect("write ext");
+    let external_manifest = collect_hardened_spec_manifest(&external_specs, Some(&repo_root))
+        .expect("external manifest");
+    let external_paths: Vec<&str> = external_manifest
+        .iter()
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(
+        external_paths,
+        vec![
+            "Cargo.lock",
+            "Cargo.toml",
+            "build.rs",
+            "ext.rs",
+            "src/lib.rs",
+        ]
+    );
+
+    // Non-directory repo_root must fail cleanly
+    let bad_root = collect_hardened_spec_manifest(&specs_dir, Some(&repo_root.join("Cargo.toml")))
+        .expect_err("file repo_root must fail");
+    assert!(matches!(bad_root, CliError::InvalidSpecsDir { .. }));
+}
+
+#[test]
 fn dag_json_loading_supports_list_and_wrapped_formats_and_rejects_invalid() {
     let tmp = TempDir::new("dag");
 
@@ -203,6 +274,7 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
             status: TaskStatus::Completed,
             locked_by: None,
             lease_until_ns: None,
+            pending_base_commit: None,
             pending_commit: None,
             retry_count: 0,
         },
@@ -213,6 +285,7 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
             status: TaskStatus::Locked,
             locked_by: Some([0x11; 16]),
             lease_until_ns: Some(9_999),
+            pending_base_commit: None,
             pending_commit: None,
             retry_count: 2,
         },
@@ -236,6 +309,30 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
     assert!(populated.contains("deps=task_a"));
     assert!(populated.contains("retries=2"));
     assert!(populated.contains("kind=Handoff"));
+    assert!(!populated.contains("preview="));
+
+    let mut previews = BTreeMap::new();
+    previews.insert([0x33; 32], "ready for review".to_string());
+    let with_preview = render_state_snapshot_with_blobs(
+        WorkflowPhase::AutonomousExecution,
+        6,
+        &[0xaa; 32],
+        &tasks,
+        &board,
+        &previews,
+    );
+    assert!(with_preview.contains("preview=\"ready for review\""));
+
+    assert_eq!(
+        format_blob_preview(b"line 1\n  line 2\tline 3"),
+        Some("line 1 line 2 line 3".to_string())
+    );
+    assert_eq!(format_blob_preview(b"   \n\t  "), None);
+    assert_eq!(format_blob_preview(&[0xff, 0xfe]), None);
+    let long_blob = "a".repeat(150);
+    let truncated = format_blob_preview(long_blob.as_bytes()).expect("truncated preview");
+    assert!(truncated.ends_with("..."));
+    assert_eq!(truncated.len(), 123);
 
     let key = SigningKey::from_bytes(&[7u8; 32]);
     let txs = vec![
@@ -248,6 +345,9 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
         Tx::BlueprintValidated {
             draft_spec_manifest_hash: [5; 32],
             audit_report_hash: [6; 32],
+        },
+        Tx::BlueprintRejected {
+            audit_report_hash: [14; 32],
         },
         Tx::BlueprintConfirmed {
             frozen_spec_manifest: vec![FileHash {
@@ -265,6 +365,10 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
         Tx::WorkVerified {
             final_commit_hash: "abc123".to_string(),
             test_report_hash: [8; 32],
+        },
+        Tx::WorkRejected {
+            test_report_hash: [15; 32],
+            reopen_tasks: vec!["t1".to_string()],
         },
         Tx::BlueprintSealed {
             final_tip_hash: [9; 32],
@@ -293,6 +397,7 @@ fn board_rendering_and_tip_block_formatting_cover_all_variants() {
         },
         Tx::ProofCandidate {
             task_id: "t1".to_string(),
+            base_commit_hash: "0000aaaa".to_string(),
             git_commit_hash: "deadbeef".to_string(),
         },
         Tx::ProofVerified {
@@ -338,6 +443,21 @@ fn cli_argument_error_paths_and_response_validation() {
     ])
     .expect_err("empty commit must fail");
     assert!(matches!(empty_commit_err, CliError::InvalidArgument(_)));
+
+    let empty_reopen_err = run_cli(&[
+        "harness-cli",
+        "reject-work",
+        "--report",
+        "reject.md",
+        "--reopen",
+        "   ",
+        "--key",
+        "auditor.key",
+        "--propose-addr",
+        "inproc://unused",
+    ])
+    .expect_err("empty reopen task id must fail");
+    assert!(matches!(empty_reopen_err, CliError::InvalidArgument(_)));
 
     // Invalid endpoint scheme propagates CliError::Ledgerd
     let bad_addr_err = run_cli(&[
@@ -476,30 +596,44 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("project.ledger"),
         meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: Some(tmp.path.join("blobs")),
         human_root_pubkey: human_pub,
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: Some(300_000_000_000),
     })
     .expect("start sequencer");
 
     // Prepare input artifacts
+    let instructions_bytes = b"# Project Intent\nBuild verified kernel.";
     let instructions_path = tmp.path.join("instructions.md");
-    fs::write(
-        &instructions_path,
-        b"# Project Intent\nBuild verified kernel.",
-    )
-    .expect("write");
+    fs::write(&instructions_path, instructions_bytes).expect("write");
 
+    let blueprint_reject_bytes = b"# Rejection\nMissing invariant proof spec.";
+    let blueprint_reject_path = tmp.path.join("blueprint-reject.md");
+    fs::write(&blueprint_reject_path, blueprint_reject_bytes).expect("write");
+
+    let audit_bytes = b"# Audit Report\nSpecs reviewed.";
     let audit_path = tmp.path.join("audit.md");
-    fs::write(&audit_path, b"# Audit Report\nSpecs reviewed.").expect("write");
+    fs::write(&audit_path, audit_bytes).expect("write");
 
-    let specs_dir = tmp.path.join("specs");
+    let repo_root = tmp.path.join("repo");
+    let specs_dir = repo_root.join("specs");
+    let src_dir = repo_root.join("src");
     fs::create_dir_all(&specs_dir).expect("create specs");
+    fs::create_dir_all(&src_dir).expect("create src");
     fs::write(
         specs_dir.join("spec.rs"),
         b"pub fn invariant() -> bool { true }",
     )
     .expect("write");
+    fs::write(
+        repo_root.join("Cargo.toml"),
+        b"[package]\nname = \"kernel\"",
+    )
+    .expect("write toml");
+    fs::write(repo_root.join("build.rs"), b"fn main() {}").expect("write build.rs");
+    fs::write(src_dir.join("lib.rs"), b"pub mod specs;").expect("write lib.rs");
 
     let dag_path = tmp.path.join("dag.json");
     fs::write(
@@ -508,14 +642,15 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     )
     .expect("write dag");
 
-    let test_report_path = tmp.path.join("test-report.md");
-    fs::write(
-        &test_report_path,
-        b"# Verification Report\nAll tests passed.",
-    )
-    .expect("write");
+    let work_reject_bytes = b"# Work Rejected\nReopen task_1 for edge case.";
+    let work_reject_path = tmp.path.join("work-reject.md");
+    fs::write(&work_reject_path, work_reject_bytes).expect("write");
 
-    // Gate 1: submit-intent
+    let test_report_bytes = b"# Verification Report\nAll tests passed.";
+    let test_report_path = tmp.path.join("test-report.md");
+    fs::write(&test_report_path, test_report_bytes).expect("write");
+
+    // Gate 1: submit-intent (stores instructions blob)
     let out1 = run_cli(&[
         "harness-cli",
         "submit-intent",
@@ -535,7 +670,55 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     .expect("submit-intent");
     assert!(out1.contains("committed=IntentSubmitted height=0"));
 
-    // Gate 2: audit-blueprint
+    let client = LedgerClient::connect(&propose_addr).expect("connect client");
+    assert_eq!(
+        client
+            .get_blob(*blake3::hash(instructions_bytes).as_bytes())
+            .expect("instructions blob stored"),
+        instructions_bytes
+    );
+
+    // Gate 2 (rejection): reject-blueprint -> AwaitingBlueprintRevision
+    let out_rej_bp = run_cli(&[
+        "harness-cli",
+        "reject-blueprint",
+        "--report",
+        blueprint_reject_path.to_str().expect("path"),
+        "--key",
+        auditor_key_path.to_str().expect("path"),
+        "--propose-addr",
+        &propose_addr,
+    ])
+    .expect("reject-blueprint");
+    assert!(out_rej_bp.contains("committed=BlueprintRejected height=1"));
+    assert_eq!(
+        client
+            .get_blob(*blake3::hash(blueprint_reject_bytes).as_bytes())
+            .expect("blueprint rejection report blob stored"),
+        blueprint_reject_bytes
+    );
+
+    // Revision submit-intent returns to AwaitingBlueprintAudit
+    let out1_rev = run_cli(&[
+        "harness-cli",
+        "submit-intent",
+        "--file",
+        instructions_path.to_str().expect("path"),
+        "--key",
+        human_key_path.to_str().expect("path"),
+        "--auditor-pubkey",
+        &auditor_pub_hex,
+        "--oracle-pubkey",
+        &oracle_pub_hex,
+        "--coordinator-pubkey",
+        &coordinator_pub_hex,
+        "--propose-addr",
+        &propose_addr,
+    ])
+    .expect("revision submit-intent");
+    assert!(out1_rev.contains("committed=IntentSubmitted height=2"));
+
+    // Gate 2: audit-blueprint (stores audit report blob)
     let out2 = run_cli(&[
         "harness-cli",
         "audit-blueprint",
@@ -549,21 +732,30 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         &propose_addr,
     ])
     .expect("audit-blueprint");
-    assert!(out2.contains("committed=BlueprintValidated height=1"));
+    assert!(out2.contains("committed=BlueprintValidated height=3"));
+    assert_eq!(
+        client
+            .get_blob(*blake3::hash(audit_bytes).as_bytes())
+            .expect("audit report blob stored"),
+        audit_bytes
+    );
 
-    // Gate 3: confirm-blueprint
+    // Gate 3: confirm-blueprint with --repo-root (hardened manifest: spec.rs + Cargo.toml + build.rs + src/lib.rs)
     let out3 = run_cli(&[
         "harness-cli",
         "confirm-blueprint",
         "--specs",
         specs_dir.to_str().expect("path"),
+        "--repo-root",
+        repo_root.to_str().expect("path"),
         "--key",
         human_key_path.to_str().expect("path"),
         "--propose-addr",
         &propose_addr,
     ])
     .expect("confirm-blueprint");
-    assert!(out3.contains("committed=BlueprintConfirmed height=2"));
+    assert!(out3.contains("committed=BlueprintConfirmed height=4"));
+    assert!(out3.contains("files=4"));
 
     // Gate 4: confirm-dag
     let out4 = run_cli(&[
@@ -577,7 +769,7 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         &propose_addr,
     ])
     .expect("confirm-dag");
-    assert!(out4.contains("committed=DagConfirmed height=3"));
+    assert!(out4.contains("committed=DagConfirmed height=5"));
 
     // Missing --tip-addr when --follow is set must fail cleanly
     let missing_tip = run_cli(&[
@@ -590,10 +782,9 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     .expect_err("follow without tip-addr must fail");
     assert!(matches!(missing_tip, CliError::MissingTipAddr));
 
-    // AutonomousExecution: worker claims task_1, posts board handoff, submits proofCandidate,
-    // and oracle verifies it so we transition to AwaitingExternalVerification.
+    // AutonomousExecution: worker claims task_1, posts board handoff (with blob + missing blob),
+    // submits proofCandidate, and oracle verifies it so we transition to AwaitingExternalVerification.
     let worker_key = SigningKey::from_bytes(&[0x55; 32]);
-    let client = LedgerClient::connect(&propose_addr).expect("connect client");
 
     let propose = |signer: &SigningKey, tx: Tx| -> u64 {
         let (height, tip_hash) = match client.get_state().expect("get_state") {
@@ -624,16 +815,37 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
             lease_until_ns: now_ns() + 60_000_000_000,
         },
     );
+
+    let handoff_hash = client
+        .put_blob(b"Completed invariant proof\nready for oracle")
+        .expect("store handoff blob");
     propose(
         &worker_key,
         Tx::BoardPost {
             task_id: "task_1".to_string(),
             kind: BoardPostKind::Handoff,
+            payload_hash: handoff_hash,
+        },
+    );
+    // Repeat same payload hash to exercise dedup cache, plus an unstored hash
+    propose(
+        &worker_key,
+        Tx::BoardPost {
+            task_id: "task_1".to_string(),
+            kind: BoardPostKind::Progress,
+            payload_hash: handoff_hash,
+        },
+    );
+    propose(
+        &worker_key,
+        Tx::BoardPost {
+            task_id: "task_1".to_string(),
+            kind: BoardPostKind::Progress,
             payload_hash: [0x99; 32],
         },
     );
 
-    // Inspect swarm-board snapshot (without --follow)
+    // Inspect swarm-board snapshot (without --follow) and verify blob preview resolution
     let board_out = run_cli(&[
         "harness-cli",
         "swarm-board",
@@ -644,6 +856,7 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     assert!(board_out.contains("Phase: AutonomousExecution"));
     assert!(board_out.contains("task_1 [Locked]"));
     assert!(board_out.contains("kind=Handoff"));
+    assert!(board_out.contains("preview=\"Completed invariant proof ready for oracle\""));
 
     // Test swarm-board --follow with max-events=1 while another thread submits ProofCandidate
     let propose_addr_bg = propose_addr.clone();
@@ -667,6 +880,7 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         &worker_key,
         Tx::ProofCandidate {
             task_id: "task_1".to_string(),
+            base_commit_hash: "000011112222".to_string(),
             git_commit_hash: "feedface1234".to_string(),
         },
     );
@@ -675,7 +889,9 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         .join()
         .expect("follower thread panicked")
         .expect("swarm-board --follow");
-    assert!(follow_out.contains("ProofCandidate(task=task_1, commit=feedface1234)"));
+    assert!(
+        follow_out.contains("ProofCandidate(task=task_1, base=000011112222, commit=feedface1234)")
+    );
 
     // Oracle verifies proof -> transitions to AwaitingExternalVerification
     propose(
@@ -687,14 +903,62 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         },
     );
 
-    // Gate 5a: verify-work
+    // Gate 5a (rejection): reject-work reopens task_1 and transitions back to AutonomousExecution
+    let out_rej_work = run_cli(&[
+        "harness-cli",
+        "reject-work",
+        "--report",
+        work_reject_path.to_str().expect("path"),
+        "--reopen",
+        "task_1",
+        "--key",
+        auditor_key_path.to_str().expect("path"),
+        "--propose-addr",
+        &propose_addr,
+    ])
+    .expect("reject-work");
+    assert!(out_rej_work.contains("committed=WorkRejected"));
+    assert!(out_rej_work.contains("reopened=task_1"));
+    assert_eq!(
+        client
+            .get_blob(*blake3::hash(work_reject_bytes).as_bytes())
+            .expect("work rejection report blob stored"),
+        work_reject_bytes
+    );
+
+    // Re-claim, re-submit, and re-verify reopened task_1
+    propose(
+        &worker_key,
+        Tx::LockClaim {
+            task_id: "task_1".to_string(),
+            lease_until_ns: now_ns() + 60_000_000_000,
+        },
+    );
+    propose(
+        &worker_key,
+        Tx::ProofCandidate {
+            task_id: "task_1".to_string(),
+            base_commit_hash: "feedface1234".to_string(),
+            git_commit_hash: "cafebabe5678".to_string(),
+        },
+    );
+    propose(
+        &oracle_key,
+        Tx::ProofVerified {
+            task_id: "task_1".to_string(),
+            git_commit_hash: "cafebabe5678".to_string(),
+            artifact_hash: [0x88; 32],
+        },
+    );
+
+    // Gate 5a: verify-work (stores test report blob)
     let out5a = run_cli(&[
         "harness-cli",
         "verify-work",
         "--report",
         test_report_path.to_str().expect("path"),
         "--commit",
-        "feedface1234",
+        "cafebabe5678",
         "--key",
         auditor_key_path.to_str().expect("path"),
         "--propose-addr",
@@ -702,6 +966,12 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     ])
     .expect("verify-work");
     assert!(out5a.contains("committed=WorkVerified"));
+    assert_eq!(
+        client
+            .get_blob(*blake3::hash(test_report_bytes).as_bytes())
+            .expect("test report blob stored"),
+        test_report_bytes
+    );
 
     // Gate 5b: seal
     let out5b = run_cli(&[

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
-use ledger_core::{TaskStatus, WorkflowPhase};
+use ledger_core::{compute_blueprint_manifest_hash, TaskStatus, WorkflowPhase};
 use ledger_proto::{
     agent_uuid_from_pubkey, sign_block, AgentUuid, FileHash, SigningKey, TaskNode, Tx,
     GENESIS_PREV_HASH,
@@ -106,9 +106,11 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
     let config = SequencerConfig {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     };
 
     let server = SequencerServer::start(config.clone()).expect("start sequencer");
@@ -119,7 +121,7 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
     let instructions_hash = [0xab; 32];
 
     // Advance through Gates 1-4 so 50 independent DAG nodes are READY.
-    submit_and_ack(
+    let genesis_hash = submit_and_ack(
         &setup_client,
         &human,
         &mut height,
@@ -143,6 +145,11 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
             audit_report_hash: [0x12; 32],
         },
     );
+    let frozen_manifest = vec![FileHash {
+        path: "specs/verified.rs".to_string(),
+        blake3: [0x22; 32],
+    }];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_and_ack(
         &setup_client,
         &human,
@@ -150,10 +157,7 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
         &mut tip,
         3_000,
         Tx::BlueprintConfirmed {
-            frozen_spec_manifest: vec![FileHash {
-                path: "specs/verified.rs".to_string(),
-                blake3: [0x22; 32],
-            }],
+            frozen_spec_manifest: frozen_manifest,
         },
     );
 
@@ -339,6 +343,7 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
             100_000 + idx as i64 * 2,
             Tx::ProofCandidate {
                 task_id: task.id.clone(),
+                base_commit_hash: "base-main".to_string(),
                 git_commit_hash: commit.clone(),
             },
         );
@@ -385,7 +390,8 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
     assert_eq!(
         anchors,
         vec![MetaAnchor {
-            blueprint_hash: instructions_hash,
+            genesis_hash,
+            blueprint_manifest_hash: expected_manifest_hash,
             final_tip_hash: final_tip,
             sealed_at_ns: seal_ts,
         }]

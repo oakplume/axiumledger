@@ -13,8 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ledger_core::{TaskStatus, WorkflowPhase};
-use ledger_proto::{sign_block, BoardPostKind, FileHash, Hash32, SigningKey, TaskNode, Tx};
+use ledger_core::{compute_blueprint_manifest_hash, TaskStatus, WorkflowPhase};
+use ledger_proto::{
+    block_hash, sign_block, BoardPostKind, FileHash, Hash32, SigningKey, TaskNode, Tx,
+};
 use ledgerd::{read_meta_anchors, LedgerClient, ProposeResponse, SequencerConfig, SequencerServer};
 use swarm_runtime::{
     current_timestamp_ns, fetch_state_snapshot, Coordinator, CoordinatorConfig, MockWorkerExecutor,
@@ -48,6 +50,10 @@ impl Drop for TempE2eDir {
 struct ExecutionRecord {
     task_id: String,
     parent_handoff_tasks: BTreeSet<String>,
+    parent_handoff_texts: Vec<String>,
+    saw_task_a_artifact: bool,
+    saw_task_b_artifact: bool,
+    saw_task_c_artifact: bool,
     started_at: Instant,
     finished_at: Instant,
 }
@@ -65,6 +71,14 @@ impl WorkerExecutor for ObservingMockExecutor {
             .iter()
             .map(|entry| entry.task_id.clone())
             .collect();
+        let parent_handoff_texts: Vec<String> = ctx
+            .parent_handoff_blobs
+            .iter()
+            .map(|bytes| String::from_utf8(bytes.clone()).expect("parent handoff utf8"))
+            .collect();
+        let saw_task_a_artifact = ctx.worktree_path.join("swarm_artifacts/task_a.rs").exists();
+        let saw_task_b_artifact = ctx.worktree_path.join("swarm_artifacts/task_b.rs").exists();
+        let saw_task_c_artifact = ctx.worktree_path.join("swarm_artifacts/task_c.rs").exists();
 
         // Small deterministic delay so parallel workers genuinely overlap on [task_b, task_c].
         std::thread::sleep(Duration::from_millis(40));
@@ -77,6 +91,10 @@ impl WorkerExecutor for ObservingMockExecutor {
             .push(ExecutionRecord {
                 task_id: ctx.task_id.clone(),
                 parent_handoff_tasks,
+                parent_handoff_texts,
+                saw_task_a_artifact,
+                saw_task_b_artifact,
+                saw_task_c_artifact,
                 started_at,
                 finished_at,
             });
@@ -158,9 +176,11 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
     let sequencer = SequencerServer::start(SequencerConfig {
         ledger_path,
         meta_ledger_path: meta_ledger_path.clone(),
+        blobs_dir: Some(tmp.path.join("blobs")),
         human_root_pubkey: human_pubkey,
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: None,
     })
     .expect("start ledgerd");
 
@@ -215,11 +235,13 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
     );
 
     // Gate 3: BlueprintConfirmed (Human)
+    let frozen_manifest = vec![frozen_spec];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_signed(
         &client,
         &human_key,
         Tx::BlueprintConfirmed {
-            frozen_spec_manifest: vec![frozen_spec],
+            frozen_spec_manifest: frozen_manifest,
         },
     );
     assert_eq!(
@@ -342,6 +364,8 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
     // 2. Zero double-locks and strict diamond DAG ordering in committed block heights.
     let mut lock_heights = BTreeMap::<String, u64>::new();
     let mut verified_heights = BTreeMap::<String, u64>::new();
+    let mut verified_artifact_hashes = BTreeMap::<String, Hash32>::new();
+    let mut candidate_base_commits = BTreeMap::<String, String>::new();
     let mut handoff_tasks = BTreeSet::<String>::new();
 
     for block in &blocks {
@@ -353,8 +377,25 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
                     "task {task_id} must be locked exactly once (zero double-locks)"
                 );
             }
-            Tx::ProofVerified { task_id, .. } => {
+            Tx::ProofCandidate {
+                task_id,
+                base_commit_hash,
+                ..
+            } => {
+                assert_eq!(
+                    base_commit_hash.len(),
+                    40,
+                    "ProofCandidate for {task_id} must record a 40-char base_commit_hash"
+                );
+                candidate_base_commits.insert(task_id.clone(), base_commit_hash.clone());
+            }
+            Tx::ProofVerified {
+                task_id,
+                artifact_hash,
+                ..
+            } => {
                 verified_heights.insert(task_id.clone(), block.header.height);
+                verified_artifact_hashes.insert(task_id.clone(), *artifact_hash);
             }
             Tx::BoardPost {
                 task_id,
@@ -368,6 +409,7 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
     }
 
     assert_eq!(lock_heights.len(), 4);
+    assert_eq!(candidate_base_commits.len(), 4);
     assert_eq!(verified_heights.len(), 4);
     assert_eq!(
         handoff_tasks,
@@ -376,6 +418,17 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
             .map(String::from)
             .collect()
     );
+
+    // Every verus-oracle artifact log blob is persisted and retrievable from BlobStore.
+    for (task_id, artifact_hash) in &verified_artifact_hashes {
+        let log_bytes = client
+            .get_blob(*artifact_hash)
+            .expect("oracle verification artifact blob must be retrievable");
+        assert!(
+            !log_bytes.is_empty(),
+            "oracle artifact log for {task_id} must be non-empty"
+        );
+    }
 
     // task_b and task_c claimed after task_a verified; task_d claimed after both task_b & task_c verified.
     assert!(lock_heights["task_b"] > verified_heights["task_a"]);
@@ -404,6 +457,35 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         by_id["task_d"].parent_handoff_tasks,
         BTreeSet::from(["task_b".to_string(), "task_c".to_string()])
     );
+    // Diamond-DAG branch merge: task_d's worktree saw BOTH task_b's and task_c's committed files on disk.
+    assert!(
+        by_id["task_d"].saw_task_a_artifact,
+        "task_d worktree must contain task_a artifact"
+    );
+    assert!(
+        by_id["task_d"].saw_task_b_artifact,
+        "task_d worktree must contain task_b artifact from merged integration branch"
+    );
+    assert!(
+        by_id["task_d"].saw_task_c_artifact,
+        "task_d worktree must contain task_c artifact from merged integration branch"
+    );
+    // Blob-backed handoffs: task_d received actual UTF-8 payloads from task_b and task_c.
+    assert_eq!(by_id["task_d"].parent_handoff_texts.len(), 2);
+    assert!(
+        by_id["task_d"]
+            .parent_handoff_texts
+            .iter()
+            .any(|text| text.starts_with("handoff:task=task_b;")),
+        "task_d must receive task_b handoff blob"
+    );
+    assert!(
+        by_id["task_d"]
+            .parent_handoff_texts
+            .iter()
+            .any(|text| text.starts_with("handoff:task=task_c;")),
+        "task_d must receive task_c handoff blob"
+    );
     assert!(by_id["task_b"].started_at >= by_id["task_a"].finished_at);
     assert!(by_id["task_c"].started_at >= by_id["task_a"].finished_at);
     assert!(by_id["task_d"].started_at >= by_id["task_b"].finished_at);
@@ -420,10 +502,12 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         );
     }
 
-    // 5. Verify meta.ledger contains the sealed MetaAnchor matching final_tip_hash.
+    // 5. Verify meta.ledger contains the sealed MetaAnchor matching genesis, manifest, and final tip.
+    let expected_genesis_hash = block_hash(&blocks[0]).expect("hash genesis block");
     let anchors = read_meta_anchors(&meta_ledger_path).expect("read meta.ledger");
     assert_eq!(anchors.len(), 1);
-    assert_eq!(anchors[0].blueprint_hash, instructions_hash);
+    assert_eq!(anchors[0].genesis_hash, expected_genesis_hash);
+    assert_eq!(anchors[0].blueprint_manifest_hash, expected_manifest_hash);
     assert_eq!(anchors[0].final_tip_hash, final_sealed_tip_hash);
 
     coordinator.shutdown().expect("shutdown coordinator");

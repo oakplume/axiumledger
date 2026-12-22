@@ -1,12 +1,15 @@
 //! Parallel `@worker-*` pool executing DAG tasks in isolated `git worktree`s.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ledger_core::{BoardEntry, TaskState, TaskStatus, WorkflowPhase};
-use ledger_proto::{agent_uuid_from_pubkey, AgentRole, AgentUuid, BoardPostKind, SigningKey, Tx};
+use ledger_proto::{
+    agent_uuid_from_pubkey, AgentRole, AgentUuid, Block, BoardPostKind, Hash32, SigningKey, Tx,
+};
 use ledgerd::{LedgerClient, TipSubscriber};
 use tokio::task::JoinHandle;
 
@@ -16,7 +19,7 @@ use crate::rpc::{
     fetch_state_snapshot, generate_ephemeral_keypair, propose_tx_with_cas, CasOutcome,
     DEFAULT_CAS_RETRIES,
 };
-use crate::worktree::WorktreeManager;
+use crate::worktree::{WorktreeHandle, WorktreeManager};
 
 const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
 const DEFAULT_WORKER_POLL: Duration = Duration::from_millis(40);
@@ -153,6 +156,73 @@ pub(crate) fn is_post_execution_phase(phase: WorkflowPhase) -> bool {
             | WorkflowPhase::AwaitingSeal
             | WorkflowPhase::Sealed
     )
+}
+
+/// Derives the deterministic swarm integration branch name `swarm/<genesis_short>` from the
+/// ledger's genesis block hash.
+pub(crate) fn integration_branch_name(genesis_block_hash: Option<Hash32>) -> Option<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let hash = genesis_block_hash?;
+    let mut short_hex = String::with_capacity(12);
+    for &byte in &hash[..6] {
+        short_hex.push(HEX[(byte >> 4) as usize] as char);
+        short_hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    Some(format!("swarm/{short_hex}"))
+}
+
+/// Collects the latest verified commit hash for each direct parent in `depends_on` from `blocks`.
+pub(crate) fn collect_verified_parent_commits(
+    depends_on: &[String],
+    blocks: &[Block],
+) -> Vec<String> {
+    let mut latest_by_task = BTreeMap::<&str, &str>::new();
+    for block in blocks {
+        if let Tx::ProofVerified {
+            task_id,
+            git_commit_hash,
+            ..
+        } = &block.tx
+        {
+            latest_by_task.insert(task_id.as_str(), git_commit_hash.as_str());
+        }
+    }
+
+    depends_on
+        .iter()
+        .filter_map(|dep| {
+            latest_by_task
+                .get(dep.as_str())
+                .map(|hash| (*hash).to_string())
+        })
+        .collect()
+}
+
+/// Prepares an isolated worktree for `task_id` on `integration_branch` (merging verified parent
+/// commits first) or falls back to `HEAD` when no integration branch is configured.
+pub(crate) fn prepare_task_worktree<FBlocks>(
+    worktrees: &WorktreeManager,
+    task_id: &str,
+    depends_on: &[String],
+    integration_branch: Option<&str>,
+    fetch_blocks: FBlocks,
+) -> Result<WorktreeHandle, SwarmError>
+where
+    FBlocks: FnOnce() -> Result<Vec<Block>, SwarmError>,
+{
+    match integration_branch {
+        Some(branch) => {
+            worktrees.ensure_integration_branch(branch)?;
+            if !depends_on.is_empty() {
+                let blocks = fetch_blocks()?;
+                for parent_commit in collect_verified_parent_commits(depends_on, &blocks) {
+                    worktrees.merge_commit_into_branch(branch, &parent_commit)?;
+                }
+            }
+            worktrees.create_worktree_from(task_id, branch)
+        }
+        None => worktrees.create_worktree(task_id),
+    }
 }
 
 /// Collects all `BoardPostKind::Handoff` entries emitted by `task`'s direct `depends_on` parents.
@@ -305,19 +375,38 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
     let task_id = task.id.as_str();
     let snapshot = fetch_state_snapshot(session.client)?;
     let parent_handoffs = collect_parent_handoffs(task, &snapshot.swarm_board);
-    let worktree = session.worktrees.create_worktree(task_id)?;
+    let mut parent_handoff_blobs = Vec::with_capacity(parent_handoffs.len());
+    for entry in &parent_handoffs {
+        parent_handoff_blobs.push(session.client.get_blob(entry.payload_hash)?);
+    }
+
+    let integration_branch = integration_branch_name(snapshot.genesis_block_hash);
+    let worktree = prepare_task_worktree(
+        session.worktrees,
+        task_id,
+        &task.depends_on,
+        integration_branch.as_deref(),
+        || Ok(session.client.get_blocks(0)?),
+    )?;
+
+    let base_commit_hash = worktree.base_commit_hash().to_string();
 
     let ctx = TaskExecutionContext {
         task_id: task.id.clone(),
         target_module: task.target_module.clone(),
         worktree_path: worktree.path().to_path_buf(),
         parent_handoffs,
+        parent_handoff_blobs,
     };
 
     // WorktreeHandle::drop cleans up the worktree automatically if execute() returns Err.
+    // Once execute() commits to shared .git/objects, remove the worktree before submitting
+    // ProofCandidate so a fast retry by another worker after ProofRejected cannot race on
+    // the same `.worktrees/wt-<task_id>` path.
     let output = session.executor.execute(&ctx)?;
+    worktree.cleanup()?;
 
-    let payload_hash = *blake3::hash(&output.handoff_payload).as_bytes();
+    let payload_hash = session.client.put_blob(&output.handoff_payload)?;
     let handoff_outcome = propose_tx_with_cas(
         session.client,
         session.worker_key,
@@ -353,6 +442,7 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
                 });
             still_locked_by_us.then(|| Tx::ProofCandidate {
                 task_id: task_id.to_string(),
+                base_commit_hash: base_commit_hash.clone(),
                 git_commit_hash: candidate_commit.clone(),
             })
         },
@@ -367,9 +457,21 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
             session.poll_interval,
             session.shutdown,
         )?;
+
+        if let Some(branch) = integration_branch.as_deref() {
+            let resolved_snap = fetch_state_snapshot(session.client)?;
+            let is_completed = resolved_snap
+                .tasks
+                .iter()
+                .any(|t| t.id == task_id && t.status == TaskStatus::Completed);
+            if is_completed {
+                session
+                    .worktrees
+                    .merge_commit_into_branch(branch, &candidate_commit)?;
+            }
+        }
     }
 
-    worktree.cleanup()?;
     Ok(())
 }
 

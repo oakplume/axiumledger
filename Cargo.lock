@@ -389,6 +389,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 name = "ledger-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ledger-proto",
  "thiserror",
 ]
@@ -409,6 +410,7 @@ dependencies = [
 name = "ledgerd"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "clap",
  "crc32fast",
  "ledger-core",

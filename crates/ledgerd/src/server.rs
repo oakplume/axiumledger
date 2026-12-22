@@ -1,10 +1,10 @@
 //! Single-writer sequencer server (`nng` `Rep0` proposal loop + `Pub0` tip broadcast).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ledger_core::{apply_block, LedgerState, WorkflowPhase};
 use ledger_proto::{
@@ -13,8 +13,9 @@ use ledger_proto::{
 use nng::options::{Options, RecvTimeout, SendTimeout};
 use nng::{Message, Protocol, Socket};
 
+use crate::blobs::BlobStore;
 use crate::error::LedgerdError;
-use crate::immutability::{apply_append_only, apply_immutable};
+use crate::immutability::{apply_append_only, apply_immutable, remove_append_only};
 use crate::meta::{append_meta_anchor, MetaAnchor};
 use crate::rpc::{decode_request, encode_response, ProposeRequest, ProposeResponse};
 
@@ -26,9 +27,11 @@ const SOCKET_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct SequencerConfig {
     pub ledger_path: PathBuf,
     pub meta_ledger_path: PathBuf,
+    pub blobs_dir: Option<PathBuf>,
     pub human_root_pubkey: PubKey32,
     pub propose_addr: String,
     pub tip_addr: String,
+    pub max_clock_skew_ns: Option<i64>,
 }
 
 /// Handle to a running [`SequencerServer`] thread.
@@ -81,7 +84,18 @@ impl SequencerServer {
         let mut blocks = Vec::new();
 
         if config.ledger_path.exists() {
-            let recovered = FrameReader::read_all_and_recover(&config.ledger_path)?;
+            let report = FrameReader::read_all_with_report(&config.ledger_path)?;
+            let recovered = if report.truncation_deferred {
+                tracing::warn!(
+                    path = %config.ledger_path.display(),
+                    truncated_tail_bytes = report.truncated_tail_bytes,
+                    "EOF truncation deferred; temporarily removing append-only attribute for recovery"
+                );
+                remove_append_only(&config.ledger_path);
+                FrameReader::read_all_and_recover(&config.ledger_path)?
+            } else {
+                report.blocks
+            };
             for block in recovered {
                 let height = block.header.height;
                 apply_block(&mut state, &block)
@@ -89,6 +103,9 @@ impl SequencerServer {
                 blocks.push(block);
             }
         }
+
+        let blobs_dir = resolve_blobs_dir(&config.ledger_path, config.blobs_dir.clone());
+        let blobs = BlobStore::open(blobs_dir)?;
 
         let writer = FrameWriter::open(&config.ledger_path)?;
         if state.phase != WorkflowPhase::Sealed {
@@ -113,8 +130,10 @@ impl SequencerServer {
             state,
             blocks,
             writer,
+            blobs,
             ledger_path: config.ledger_path,
             meta_ledger_path: config.meta_ledger_path,
+            max_clock_skew_ns: config.max_clock_skew_ns,
         };
 
         let join_handle = thread::Builder::new()
@@ -142,8 +161,10 @@ pub(crate) struct SequencerEngine {
     pub(crate) state: LedgerState,
     pub(crate) blocks: Vec<Block>,
     pub(crate) writer: FrameWriter,
+    pub(crate) blobs: BlobStore,
     pub(crate) ledger_path: PathBuf,
     pub(crate) meta_ledger_path: PathBuf,
+    pub(crate) max_clock_skew_ns: Option<i64>,
 }
 
 impl SequencerEngine {
@@ -157,6 +178,8 @@ impl SequencerEngine {
                 phase: self.state.phase,
                 height: self.state.height,
                 tip_hash: self.state.tip_hash,
+                genesis_block_hash: self.state.genesis_block_hash,
+                blueprint_manifest_hash: self.state.blueprint_manifest_hash,
                 tasks: self.state.tasks.values().cloned().collect(),
                 swarm_board: self.state.swarm_board.clone(),
                 frozen_spec_manifest: self.state.frozen_spec_manifest.clone(),
@@ -169,6 +192,18 @@ impl SequencerEngine {
                     blocks: self.blocks[start..].to_vec(),
                 }
             }
+            ProposeRequest::PutBlob { data } => match self.blobs.put(&data) {
+                Ok(hash) => ProposeResponse::BlobStored { hash },
+                Err(err) => ProposeResponse::Rejected {
+                    reason: format!("blob store write error: {err}"),
+                },
+            },
+            ProposeRequest::GetBlob { hash } => match self.blobs.get(&hash) {
+                Ok(data) => ProposeResponse::BlobData { data },
+                Err(err) => ProposeResponse::Rejected {
+                    reason: format!("blob store read error: {err}"),
+                },
+            },
             ProposeRequest::ProposeBlock {
                 expected_prev_hash,
                 block,
@@ -182,6 +217,18 @@ impl SequencerEngine {
         block: Block,
         pub_socket: Option<&Socket>,
     ) -> ProposeResponse {
+        if let Some(max_skew) = self.max_clock_skew_ns {
+            let now_ns = current_unix_time_ns();
+            let skew_ns = now_ns.abs_diff(block.header.timestamp_ns);
+            if max_skew < 0 || skew_ns > max_skew as u64 {
+                return ProposeResponse::Rejected {
+                    reason: format!(
+                        "block timestamp skew {skew_ns}ns exceeds max_clock_skew_ns {max_skew}ns"
+                    ),
+                };
+            }
+        }
+
         if expected_prev_hash != self.state.tip_hash {
             return ProposeResponse::Rejected {
                 reason: format!(
@@ -218,7 +265,11 @@ impl SequencerEngine {
 
         if matches!(block.tx, Tx::BlueprintSealed { .. }) {
             let anchor = MetaAnchor {
-                blueprint_hash: self.state.instructions_hash.unwrap_or(GENESIS_PREV_HASH),
+                genesis_hash: self.state.genesis_block_hash.unwrap_or(GENESIS_PREV_HASH),
+                blueprint_manifest_hash: self
+                    .state
+                    .blueprint_manifest_hash
+                    .unwrap_or(GENESIS_PREV_HASH),
                 final_tip_hash: committed_hash,
                 sealed_at_ns: block.header.timestamp_ns,
             };
@@ -233,6 +284,20 @@ impl SequencerEngine {
             block_hash: committed_hash,
         }
     }
+}
+
+pub(crate) fn resolve_blobs_dir(ledger_path: &Path, blobs_dir: Option<PathBuf>) -> PathBuf {
+    blobs_dir.unwrap_or_else(|| match ledger_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("blobs"),
+        _ => PathBuf::from("blobs"),
+    })
+}
+
+fn current_unix_time_ns() -> i64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    i64::try_from(dur.as_nanos()).unwrap_or(i64::MAX)
 }
 
 pub(crate) fn broadcast_block(socket: &Socket, block: &Block) -> Result<(), LedgerdError> {

@@ -40,6 +40,12 @@ pub enum LedgerdError {
     #[error("invalid hex key: {0}")]
     InvalidHexKey(String),
 
+    #[error("blob not found: {hash}")]
+    BlobNotFound { hash: String },
+
+    #[error("corrupted blob: expected BLAKE3 {expected}, got {actual}")]
+    CorruptedBlob { expected: String, actual: String },
+
     #[error("sequencer thread failed to join")]
     ThreadJoin,
 }

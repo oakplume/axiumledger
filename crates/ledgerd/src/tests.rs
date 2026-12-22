@@ -5,7 +5,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use ledger_core::{BoardEntry, TaskState, TaskStatus, WorkflowPhase};
+use ledger_core::{
+    compute_blueprint_manifest_hash, BoardEntry, TaskState, TaskStatus, WorkflowPhase,
+    MAX_LEASE_DURATION_NS,
+};
 use ledger_proto::{
     agent_uuid_from_pubkey, block_hash, sign_block, AgentRole, BoardPostKind, FileHash,
     FrameWriter, SigningKey, TaskNode, Tx, GENESIS_PREV_HASH,
@@ -13,9 +16,10 @@ use ledger_proto::{
 
 use crate::meta::append_meta_anchor;
 use crate::{
-    decode_request, decode_response, encode_request, encode_response, parse_config_from,
-    parse_hex_pubkey, read_meta_anchors, run_with_args, LedgerClient, LedgerdError, MetaAnchor,
-    ProposeRequest, ProposeResponse, SequencerConfig, SequencerServer, TipSubscriber,
+    decode_request, decode_response, encode_request, encode_response, genesis_ledger_filename,
+    parse_config_from, parse_hex_pubkey, read_meta_anchors, run_with_args, BlobStore, LedgerClient,
+    LedgerdError, MetaAnchor, ProposeRequest, ProposeResponse, SequencerConfig, SequencerServer,
+    TipSubscriber,
 };
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -94,6 +98,10 @@ fn rpc_roundtrip_all_variants_and_rejects_trailing_bytes() {
     let requests = vec![
         ProposeRequest::GetState,
         ProposeRequest::GetBlocks { from_height: 3 },
+        ProposeRequest::PutBlob {
+            data: b"hello blob".to_vec(),
+        },
+        ProposeRequest::GetBlob { hash: [0x12; 32] },
         ProposeRequest::ProposeBlock {
             expected_prev_hash: [0x11; 32],
             block: block.clone(),
@@ -121,6 +129,8 @@ fn rpc_roundtrip_all_variants_and_rejects_trailing_bytes() {
             phase: WorkflowPhase::AutonomousExecution,
             height: 5,
             tip_hash: [0x33; 32],
+            genesis_block_hash: Some([0x10; 32]),
+            blueprint_manifest_hash: Some([0x20; 32]),
             tasks: vec![TaskState {
                 id: "task-a".to_string(),
                 target_module: "mod_a".to_string(),
@@ -128,6 +138,7 @@ fn rpc_roundtrip_all_variants_and_rejects_trailing_bytes() {
                 status: TaskStatus::Locked,
                 locked_by: Some([0x44; 16]),
                 lease_until_ns: Some(9_999),
+                pending_base_commit: Some("base000".to_string()),
                 pending_commit: Some("abc123".to_string()),
                 retry_count: 1,
             }],
@@ -146,6 +157,10 @@ fn rpc_roundtrip_all_variants_and_rejects_trailing_bytes() {
         },
         ProposeResponse::Blocks {
             blocks: vec![block],
+        },
+        ProposeResponse::BlobStored { hash: [0x88; 32] },
+        ProposeResponse::BlobData {
+            data: b"blob bytes".to_vec(),
         },
     ];
     for resp in responses {
@@ -167,15 +182,22 @@ fn meta_anchor_framing_recovery_and_corruption_detection() {
     assert!(matches!(read_meta_anchors(&path), Err(LedgerdError::Io(_))));
 
     let a0 = MetaAnchor {
-        blueprint_hash: [0xaa; 32],
+        genesis_hash: [0xaa; 32],
+        blueprint_manifest_hash: [0xab; 32],
         final_tip_hash: [0xbb; 32],
         sealed_at_ns: 1_000,
     };
     let a1 = MetaAnchor {
-        blueprint_hash: [0xcc; 32],
+        genesis_hash: [0xcc; 32],
+        blueprint_manifest_hash: [0xcd; 32],
         final_tip_hash: [0xdd; 32],
         sealed_at_ns: 2_000,
     };
+
+    assert_eq!(
+        genesis_ledger_filename(&a0.genesis_hash),
+        format!("{}.ledger", "aa".repeat(32))
+    );
 
     append_meta_anchor(&path, &a0).expect("append a0");
     let after_a0 = fs::metadata(&path).expect("meta").len();
@@ -288,6 +310,29 @@ fn parse_hex_pubkey_and_cli_config_validation() {
     assert_eq!(cfg.human_root_pubkey, pubkey);
     assert_eq!(cfg.propose_addr, "inproc://cli-propose");
     assert_eq!(cfg.tip_addr, "inproc://cli-tip");
+    assert_eq!(cfg.blobs_dir, None);
+    assert_eq!(cfg.max_clock_skew_ns, Some(300_000_000_000));
+
+    let cfg_custom = parse_config_from([
+        "ledgerd",
+        "--ledger",
+        "active.ledger",
+        "--meta-ledger",
+        "meta.ledger",
+        "--blobs-dir",
+        "custom-blobs",
+        "--human-root-pubkey",
+        &hex_lower,
+        "--propose-addr",
+        "inproc://cli-propose",
+        "--tip-addr",
+        "inproc://cli-tip",
+        "--max-clock-skew-secs",
+        "0",
+    ])
+    .expect("parse custom config");
+    assert_eq!(cfg_custom.blobs_dir, Some(PathBuf::from("custom-blobs")));
+    assert_eq!(cfg_custom.max_clock_skew_ns, None);
 
     assert!(matches!(
         parse_config_from(["ledgerd", "--unknown-flag"]),
@@ -323,9 +368,11 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
     let config = SequencerConfig {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     };
 
     let server = SequencerServer::start(config.clone()).expect("start server");
@@ -390,7 +437,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
 
     // Gate 1: IntentSubmitted
     let instructions_hash = [0x11; 32];
-    propose_ok(
+    let genesis_hash = propose_ok(
         &client,
         &subscriber,
         &mut height,
@@ -454,6 +501,11 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
     );
 
     // Gate 3: BlueprintConfirmed
+    let frozen_manifest = vec![FileHash {
+        path: "specs/ledger.rs".to_string(),
+        blake3: [0x31; 32],
+    }];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     propose_ok(
         &client,
         &subscriber,
@@ -462,10 +514,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &human,
         300,
         Tx::BlueprintConfirmed {
-            frozen_spec_manifest: vec![FileHash {
-                path: "specs/ledger.rs".to_string(),
-                blake3: [0x31; 32],
-            }],
+            frozen_spec_manifest: frozen_manifest,
         },
     );
 
@@ -500,6 +549,23 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
             model_tier: "tier-1".to_string(),
         },
     );
+    // Excessively long lease exceeding MAX_LEASE_DURATION_NS is rejected
+    let too_long_lease = sign_block(
+        &worker,
+        height,
+        tip,
+        500,
+        Tx::LockClaim {
+            task_id: "task-1".to_string(),
+            lease_until_ns: 500 + MAX_LEASE_DURATION_NS + 1,
+        },
+    )
+    .expect("sign too-long lease");
+    assert!(matches!(
+        client.propose_block(tip, too_long_lease).expect("propose"),
+        ProposeResponse::Rejected { .. }
+    ));
+
     propose_ok(
         &client,
         &subscriber,
@@ -512,13 +578,55 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
             lease_until_ns: 9_000,
         },
     );
+
+    // Unauthorized worker cannot invoke LeaseExpire even after expiry
+    let unauth_expire = sign_block(
+        &worker,
+        height,
+        tip,
+        9_500,
+        Tx::LeaseExpire {
+            task_id: "task-1".to_string(),
+        },
+    )
+    .expect("sign unauth expire");
+    assert!(matches!(
+        client.propose_block(tip, unauth_expire).expect("propose"),
+        ProposeResponse::Rejected { .. }
+    ));
+
+    // Coordinator can expire the lease after lease_until_ns, and worker can re-claim
+    propose_ok(
+        &client,
+        &subscriber,
+        &mut height,
+        &mut tip,
+        &coordinator,
+        9_500,
+        Tx::LeaseExpire {
+            task_id: "task-1".to_string(),
+        },
+    );
     propose_ok(
         &client,
         &subscriber,
         &mut height,
         &mut tip,
         &worker,
-        550,
+        9_600,
+        Tx::LockClaim {
+            task_id: "task-1".to_string(),
+            lease_until_ns: 19_000,
+        },
+    );
+
+    propose_ok(
+        &client,
+        &subscriber,
+        &mut height,
+        &mut tip,
+        &worker,
+        9_650,
         Tx::BoardPost {
             task_id: "task-1".to_string(),
             kind: BoardPostKind::Progress,
@@ -531,9 +639,10 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &mut height,
         &mut tip,
         &worker,
-        600,
+        9_700,
         Tx::ProofCandidate {
             task_id: "task-1".to_string(),
+            base_commit_hash: "base0000".to_string(),
             git_commit_hash: "abc12345".to_string(),
         },
     );
@@ -543,7 +652,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &mut height,
         &mut tip,
         &oracle,
-        700,
+        9_800,
         Tx::ProofVerified {
             task_id: "task-1".to_string(),
             git_commit_hash: "abc12345".to_string(),
@@ -558,7 +667,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &mut height,
         &mut tip,
         &auditor,
-        800,
+        9_900,
         Tx::WorkVerified {
             final_commit_hash: "abc12345".to_string(),
             test_report_hash: [0x80; 32],
@@ -573,7 +682,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &mut height,
         &mut tip,
         &human,
-        900,
+        10_000,
         Tx::BlueprintSealed {
             final_tip_hash: pre_seal_tip,
         },
@@ -590,9 +699,10 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
     assert_eq!(
         anchors,
         vec![MetaAnchor {
-            blueprint_hash: instructions_hash,
+            genesis_hash,
+            blueprint_manifest_hash: expected_manifest_hash,
             final_tip_hash: sealed_tip,
-            sealed_at_ns: 900,
+            sealed_at_ns: 10_000,
         }]
     );
 
@@ -607,6 +717,8 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
             phase,
             height: h2,
             tip_hash: tip2,
+            genesis_block_hash,
+            blueprint_manifest_hash,
             tasks,
             swarm_board,
             frozen_spec_manifest,
@@ -614,6 +726,8 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
             assert_eq!(phase, WorkflowPhase::Sealed);
             assert_eq!(h2, height);
             assert_eq!(tip2, sealed_tip);
+            assert_eq!(genesis_block_hash, Some(genesis_hash));
+            assert_eq!(blueprint_manifest_hash, Some(expected_manifest_hash));
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0].status, TaskStatus::Completed);
             assert_eq!(swarm_board.len(), 1);
@@ -656,9 +770,11 @@ fn replay_failure_returns_structured_error() {
     let config = SequencerConfig {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     };
 
     assert!(matches!(
@@ -673,10 +789,37 @@ fn run_with_args_handles_valid_and_invalid_invocations() {
     let human = key_from_seed(60);
     let pubkey_hex = hex_encode_32(&human.verifying_key().to_bytes());
 
-    // Invalid args -> FAILURE
+    // --help -> SUCCESS
     let stop = AtomicBool::new(true);
     assert_eq!(
+        run_with_args(["ledgerd", "--help"], &stop),
+        ExitCode::SUCCESS
+    );
+
+    // Invalid args -> FAILURE
+    assert_eq!(
         run_with_args(["ledgerd", "--bad-flag"], &stop),
+        ExitCode::FAILURE
+    );
+
+    // Invalid hex pubkey -> FAILURE
+    assert_eq!(
+        run_with_args(
+            [
+                "ledgerd",
+                "--ledger",
+                tmp.ledger_path().to_str().expect("utf8"),
+                "--meta-ledger",
+                tmp.meta_path().to_str().expect("utf8"),
+                "--human-root-pubkey",
+                "not-a-valid-hex-key",
+                "--propose-addr",
+                &tmp.propose_addr(),
+                "--tip-addr",
+                &tmp.tip_addr(),
+            ],
+            &stop,
+        ),
         ExitCode::FAILURE
     );
 
@@ -754,9 +897,11 @@ fn negative_probes_malformed_rpc_unexpected_response_and_drop_cleanup() {
     let config = SequencerConfig {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: None,
     };
     {
         let _server = SequencerServer::start(config).expect("start server");
@@ -771,25 +916,52 @@ fn negative_probes_malformed_rpc_unexpected_response_and_drop_cleanup() {
         // `_server` is dropped here without calling `.shutdown()`, exercising `Drop for ServerHandle`.
     }
 
-    // Mock Rep0 returning Ack to GetBlocks -> LedgerClient::get_blocks returns UnexpectedResponse
+    // Mock Rep0 returning Ack to GetBlocks/PutBlob/GetBlob and Rejected to PutBlob
     let mock_addr = format!("inproc://ledgerd-mock-rep-{}", std::process::id());
     let mock_rep = nng::Socket::new(nng::Protocol::Rep0).expect("mock rep");
     mock_rep.listen(&mock_addr).expect("listen mock");
     let responder = std::thread::spawn(move || {
-        let _req = mock_rep.recv().expect("mock recv");
-        let bad_resp = encode_response(&ProposeResponse::Ack {
-            height: 0,
-            block_hash: [0u8; 32],
-        })
-        .expect("encode");
-        mock_rep
-            .send(nng::Message::from(bad_resp.as_slice()))
-            .expect("mock send");
+        let replies = [
+            ProposeResponse::Ack {
+                height: 0,
+                block_hash: [0u8; 32],
+            },
+            ProposeResponse::Rejected {
+                reason: "disk full".to_string(),
+            },
+            ProposeResponse::Ack {
+                height: 0,
+                block_hash: [0u8; 32],
+            },
+            ProposeResponse::Ack {
+                height: 0,
+                block_hash: [0u8; 32],
+            },
+        ];
+        for reply in replies {
+            let _req = mock_rep.recv().expect("mock recv");
+            let bad_resp = encode_response(&reply).expect("encode");
+            mock_rep
+                .send(nng::Message::from(bad_resp.as_slice()))
+                .expect("mock send");
+        }
     });
 
     let client = LedgerClient::connect(&mock_addr).expect("connect mock");
     assert!(matches!(
         client.get_blocks(0),
+        Err(LedgerdError::UnexpectedResponse(_))
+    ));
+    assert!(matches!(
+        client.put_blob(b"data"),
+        Err(LedgerdError::UnexpectedResponse(msg)) if msg == "disk full"
+    ));
+    assert!(matches!(
+        client.put_blob(b"data"),
+        Err(LedgerdError::UnexpectedResponse(_))
+    ));
+    assert!(matches!(
+        client.get_blob([0u8; 32]),
         Err(LedgerdError::UnexpectedResponse(_))
     ));
     responder.join().expect("join mock responder");
@@ -857,9 +1029,11 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
     let config = SequencerConfig {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: meta_as_dir,
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     };
 
     let server = SequencerServer::start(config).expect("start");
@@ -928,6 +1102,7 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
         6,
         Tx::ProofCandidate {
             task_id: "t".to_string(),
+            base_commit_hash: "base0".to_string(),
             git_commit_hash: "c1".to_string(),
         },
     );
@@ -1001,12 +1176,15 @@ fn transport_error_paths_on_closed_sockets_are_handled_gracefully() {
     // Closed Rep0 socket causes run_sequencer_loop to exit cleanly
     rep.close();
     let writer = FrameWriter::open(tmp.ledger_path()).expect("open writer");
+    let blobs = BlobStore::open(tmp.dir.join("blobs")).expect("open blobs");
     let mut engine = crate::server::SequencerEngine {
         state: ledger_core::LedgerState::new(human.verifying_key().to_bytes()),
         blocks: Vec::new(),
         writer,
+        blobs,
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
+        max_clock_skew_ns: None,
     };
     let shutdown = AtomicBool::new(false);
     crate::server::run_sequencer_loop(&mut engine, &rep, &closed_pub, &shutdown);
@@ -1020,4 +1198,237 @@ fn transport_error_paths_on_closed_sockets_are_handled_gracefully() {
         Some(&closed_pub),
     );
     assert!(matches!(resp, ProposeResponse::Ack { height: 0, .. }));
+}
+
+#[test]
+fn blob_store_put_get_idempotency_missing_and_tampered_detection() {
+    let tmp = TempDirGuard::new("blobs");
+    let blobs_dir = tmp.dir.join("custom-blobs");
+    let store = BlobStore::open(blobs_dir.clone()).expect("open blob store");
+
+    let payload = b"audit report: all Verus specs verified";
+    let h1 = store.put(payload).expect("put blob");
+    let h2 = store.put(payload).expect("idempotent re-put");
+    assert_eq!(h1, h2);
+    assert_eq!(h1, *blake3::hash(payload).as_bytes());
+    assert_eq!(store.get(&h1).expect("get blob"), payload);
+
+    // Missing blob returns BlobNotFound
+    assert!(matches!(
+        store.get(&[0xff; 32]),
+        Err(LedgerdError::BlobNotFound { .. })
+    ));
+
+    // Directory at blob path returns Io error on get
+    let dir_hash = [0xfe; 32];
+    fs::create_dir_all(blobs_dir.join(hex_encode_32(&dir_hash))).expect("create dir at blob path");
+    assert!(matches!(store.get(&dir_hash), Err(LedgerdError::Io(_))));
+
+    // finalize_temp_blob handles concurrent-race destination collision and missing source error
+    let race_tmp = blobs_dir.join(".tmp-race");
+    let race_dst = blobs_dir.join("race-dst");
+    fs::write(&race_tmp, b"tmp").expect("write race tmp");
+    fs::write(&race_dst, b"dst").expect("write race dst");
+    crate::blobs::finalize_temp_blob(&race_tmp, &race_dst).expect("idempotent race finalize");
+    assert!(!race_tmp.exists());
+    assert!(matches!(
+        crate::blobs::finalize_temp_blob(
+            &blobs_dir.join(".tmp-missing"),
+            &blobs_dir.join("missing-dst")
+        ),
+        Err(LedgerdError::Io(_))
+    ));
+
+    // Tamper blob on disk -> CorruptedBlob
+    let hex = hex_encode_32(&h1);
+    let blob_path = blobs_dir.join(&hex);
+    fs::write(&blob_path, b"tampered contents").expect("tamper blob");
+    assert!(matches!(
+        store.get(&h1),
+        Err(LedgerdError::CorruptedBlob { .. })
+    ));
+
+    // End-to-end RPC PutBlob / GetBlob via LedgerClient
+    let human = key_from_seed(91);
+    let rpc_blobs_dir = tmp.dir.join("rpc-blobs");
+    let config = SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: Some(rpc_blobs_dir.clone()),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+    };
+    let server = SequencerServer::start(config).expect("start server");
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect");
+
+    let rpc_data = b"swarm board payload text";
+    let rpc_hash = client.put_blob(rpc_data).expect("rpc put_blob");
+    assert_eq!(rpc_hash, *blake3::hash(rpc_data).as_bytes());
+    assert_eq!(client.get_blob(rpc_hash).expect("rpc get_blob"), rpc_data);
+
+    // Missing blob via RPC returns UnexpectedResponse (from Rejected)
+    assert!(matches!(
+        client.get_blob([0xee; 32]),
+        Err(LedgerdError::UnexpectedResponse(_))
+    ));
+
+    // Tampered blob on disk is also rejected via RPC
+    let rpc_blob_path = rpc_blobs_dir.join(hex_encode_32(&rpc_hash));
+    fs::write(&rpc_blob_path, b"corrupted over rpc").expect("tamper rpc blob");
+    assert!(matches!(
+        client.get_blob(rpc_hash),
+        Err(LedgerdError::UnexpectedResponse(msg)) if msg.contains("corrupted blob")
+    ));
+
+    // Blob write error on SequencerEngine returns Rejected (when blobs dir is removed/unwritable)
+    fs::remove_dir_all(&rpc_blobs_dir).expect("remove rpc blobs dir");
+    fs::write(&rpc_blobs_dir, b"file-blocking-dir").expect("replace dir with file");
+    assert!(matches!(
+        client.put_blob(b"cannot write here"),
+        Err(LedgerdError::UnexpectedResponse(msg)) if msg.contains("blob store write error")
+    ));
+
+    // resolve_blobs_dir handles relative filename without parent directory
+    assert_eq!(
+        crate::server::resolve_blobs_dir(std::path::Path::new("active.ledger"), None),
+        PathBuf::from("blobs")
+    );
+
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn clock_skew_bounds_reject_out_of_window_blocks_and_accept_current_time() {
+    let tmp = TempDirGuard::new("clock-skew");
+    let human = key_from_seed(92);
+    let auditor = key_from_seed(93);
+    let oracle = key_from_seed(94);
+    let coordinator = key_from_seed(95);
+
+    let max_skew_ns = 60_000_000_000i64; // 60 seconds
+    let config = SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: Some(max_skew_ns),
+    };
+
+    let server = SequencerServer::start(config).expect("start");
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect");
+
+    let now_ns = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("unix epoch")
+            .as_nanos(),
+    )
+    .expect("i64 nanos");
+
+    let make_intent = |ts: i64| {
+        sign_block(
+            &human,
+            0,
+            GENESIS_PREV_HASH,
+            ts,
+            Tx::IntentSubmitted {
+                instructions_hash: [0x42; 32],
+                external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+                oracle_pubkey: oracle.verifying_key().to_bytes(),
+                coordinator_pubkey: coordinator.verifying_key().to_bytes(),
+            },
+        )
+        .expect("sign")
+    };
+
+    // Far in the past -> rejected
+    let past_block = make_intent(now_ns - max_skew_ns - 10_000_000_000);
+    assert!(matches!(
+        client
+            .propose_block(GENESIS_PREV_HASH, past_block)
+            .expect("propose past"),
+        ProposeResponse::Rejected { reason } if reason.contains("skew")
+    ));
+
+    // Far in the future -> rejected
+    let future_block = make_intent(now_ns + max_skew_ns + 10_000_000_000);
+    assert!(matches!(
+        client
+            .propose_block(GENESIS_PREV_HASH, future_block)
+            .expect("propose future"),
+        ProposeResponse::Rejected { reason } if reason.contains("skew")
+    ));
+
+    // Within skew window -> accepted
+    let current_block = make_intent(now_ns);
+    assert!(matches!(
+        client
+            .propose_block(GENESIS_PREV_HASH, current_block)
+            .expect("propose current"),
+        ProposeResponse::Ack { height: 0, .. }
+    ));
+
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn deferred_truncation_recovery_invokes_remove_append_only_path() {
+    let tmp = TempDirGuard::new("deferred-trunc");
+    let human = key_from_seed(96);
+    let ledger_path = tmp.ledger_path();
+
+    let genesis = sign_block(
+        &human,
+        0,
+        GENESIS_PREV_HASH,
+        1_000,
+        Tx::IntentSubmitted {
+            instructions_hash: [0x11; 32],
+            external_auditor_pubkey: [0x22; 32],
+            oracle_pubkey: [0x33; 32],
+            coordinator_pubkey: [0x44; 32],
+        },
+    )
+    .expect("sign");
+
+    let mut writer = FrameWriter::open(&ledger_path).expect("open writer");
+    writer.append_block(&genesis).expect("append genesis");
+    drop(writer);
+
+    // Append an incomplete 4-byte EOF tail and mark read-only to simulate chattr +a PermissionDenied
+    {
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(&ledger_path)
+            .expect("open append");
+        f.write_all(&[0xde, 0xad, 0xbe, 0xef]).expect("write tail");
+    }
+    let mut perms = fs::metadata(&ledger_path).expect("meta").permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&ledger_path, perms).expect("set readonly");
+
+    let config = SequencerConfig {
+        ledger_path: ledger_path.clone(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+    };
+
+    // On non-Linux (no chattr -a), the deferred-truncation path runs remove_append_only + re-read,
+    // and then FrameWriter::open fails cleanly with Proto(Io(PermissionDenied)).
+    let res = SequencerServer::start(config);
+    assert!(matches!(res, Err(LedgerdError::Proto(_))));
+
+    // Restore write permission so TempDirGuard can remove the directory cleanly on Windows.
+    let mut perms = fs::metadata(&ledger_path).expect("meta").permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(&ledger_path, perms).expect("clear readonly");
 }

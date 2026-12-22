@@ -3,9 +3,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::SwarmError;
+
+static MERGE_WT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Manages isolated `.worktrees/wt-<sanitized_task_id>` directories inside a Git repository.
 ///
@@ -21,6 +24,7 @@ pub struct WorktreeManager {
 pub struct WorktreeHandle {
     repo_path: PathBuf,
     worktree_path: PathBuf,
+    base_commit_hash: String,
     git_lock: Arc<Mutex<()>>,
     cleaned: bool,
 }
@@ -45,6 +49,154 @@ pub fn sanitize_task_id(task_id: &str) -> String {
     }
 }
 
+/// Resolves `git_ref` inside `repo_path` to a 40-character commit hash.
+pub fn resolve_ref(repo_path: &Path, git_ref: &str) -> Result<String, SwarmError> {
+    let stdout = run_git_checked(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .arg("rev-parse")
+            .arg("--verify")
+            .arg(format!("{git_ref}^{{commit}}")),
+        "git rev-parse",
+    )?;
+    Ok(stdout.trim().to_string())
+}
+
+/// Ensures local integration branch `branch_name` exists in `repo_path`, creating it at `HEAD` if
+/// absent, and returns its current 40-character commit hash.
+pub fn ensure_integration_branch(
+    repo_path: &Path,
+    branch_name: &str,
+) -> Result<String, SwarmError> {
+    let full_ref = format!("refs/heads/{branch_name}");
+    if let Ok(existing) = resolve_ref(repo_path, &full_ref) {
+        return Ok(existing);
+    }
+
+    run_git_checked(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .arg("branch")
+            .arg(branch_name)
+            .arg("HEAD"),
+        "git branch",
+    )?;
+    resolve_ref(repo_path, &full_ref)
+}
+
+/// Merges `commit_hash` into local branch `branch_name` without mutating the main repo working tree.
+///
+/// Idempotent when `commit_hash` is already an ancestor of `branch_name`, fast-forwards via
+/// `git update-ref` when linear, and otherwise merges via `--no-ff` inside a temporary detached
+/// worktree before advancing `refs/heads/<branch_name>`.
+pub fn merge_commit_into_branch(
+    repo_path: &Path,
+    branch_name: &str,
+    commit_hash: &str,
+) -> Result<String, SwarmError> {
+    let current_head = ensure_integration_branch(repo_path, branch_name)?;
+    let full_ref = format!("refs/heads/{branch_name}");
+
+    if is_ancestor(repo_path, commit_hash, &current_head)? {
+        return Ok(current_head);
+    }
+
+    if is_ancestor(repo_path, &current_head, commit_hash)? {
+        let target = resolve_ref(repo_path, commit_hash)?;
+        run_git_checked(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_path)
+                .arg("update-ref")
+                .arg(&full_ref)
+                .arg(&target)
+                .arg(&current_head),
+            "git update-ref fast-forward",
+        )?;
+        return Ok(target);
+    }
+
+    let worktrees_root = repo_path.join(".worktrees");
+    fs::create_dir_all(&worktrees_root)?;
+    let seq = MERGE_WT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let merge_wt_path = worktrees_root.join(format!("wt-merge-{}-{seq}", std::process::id()));
+
+    run_git_checked(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .arg("-c")
+            .arg("core.autocrlf=false")
+            .arg("worktree")
+            .arg("add")
+            .arg("--detach")
+            .arg(&merge_wt_path)
+            .arg(&current_head),
+        "git worktree add (merge)",
+    )?;
+
+    let merge_result = (|| -> Result<String, SwarmError> {
+        run_git_checked(
+            Command::new("git")
+                .arg("-C")
+                .arg(&merge_wt_path)
+                .arg("-c")
+                .arg("user.name=verus-swarm")
+                .arg("-c")
+                .arg("user.email=swarm@verus.local")
+                .arg("merge")
+                .arg("--no-ff")
+                .arg("-m")
+                .arg(format!("swarm: merge {commit_hash} into {branch_name}"))
+                .arg(commit_hash),
+            "git merge --no-ff",
+        )?;
+        let merged_head = resolve_ref(&merge_wt_path, "HEAD")?;
+        run_git_checked(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_path)
+                .arg("update-ref")
+                .arg(&full_ref)
+                .arg(&merged_head)
+                .arg(&current_head),
+            "git update-ref merge",
+        )?;
+        Ok(merged_head)
+    })();
+
+    let cleanup_result = remove_worktree_unlocked(repo_path, &merge_wt_path);
+    let merged = merge_result?;
+    cleanup_result?;
+    Ok(merged)
+}
+
+fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<bool, SwarmError> {
+    let output = run_git(
+        Command::new("git")
+            .arg("-C")
+            .arg(repo_path)
+            .arg("merge-base")
+            .arg("--is-ancestor")
+            .arg(ancestor)
+            .arg(descendant),
+        "git merge-base --is-ancestor",
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            Err(SwarmError::Git(format!(
+                "git merge-base --is-ancestor failed: {}",
+                stderr.trim()
+            )))
+        }
+    }
+}
+
 impl WorktreeManager {
     /// Creates a new [`WorktreeManager`] targeting `repo_path`.
     pub fn new(repo_path: PathBuf) -> Self {
@@ -66,12 +218,46 @@ impl WorktreeManager {
             .join(format!("wt-{}", sanitize_task_id(task_id)))
     }
 
-    /// Creates a fresh detached `git worktree` at `.worktrees/wt-<sanitized_task_id>`.
-    pub fn create_worktree(&self, task_id: &str) -> Result<WorktreeHandle, SwarmError> {
+    /// Serialized wrapper around [`ensure_integration_branch`] protected by the manager's lock.
+    pub fn ensure_integration_branch(&self, branch_name: &str) -> Result<String, SwarmError> {
         let _guard = self
             .git_lock
             .lock()
             .map_err(|_| SwarmError::Git("worktree mutex poisoned".to_string()))?;
+        ensure_integration_branch(&self.repo_path, branch_name)
+    }
+
+    /// Serialized wrapper around [`merge_commit_into_branch`] protected by the manager's lock.
+    pub fn merge_commit_into_branch(
+        &self,
+        branch_name: &str,
+        commit_hash: &str,
+    ) -> Result<String, SwarmError> {
+        let _guard = self
+            .git_lock
+            .lock()
+            .map_err(|_| SwarmError::Git("worktree mutex poisoned".to_string()))?;
+        merge_commit_into_branch(&self.repo_path, branch_name, commit_hash)
+    }
+
+    /// Creates a fresh detached `git worktree` at `.worktrees/wt-<sanitized_task_id>` from `HEAD`.
+    pub fn create_worktree(&self, task_id: &str) -> Result<WorktreeHandle, SwarmError> {
+        self.create_worktree_from(task_id, "HEAD")
+    }
+
+    /// Creates a fresh detached `git worktree` at `.worktrees/wt-<sanitized_task_id>` starting at
+    /// `start_ref` and records the resolved `base_commit_hash`.
+    pub fn create_worktree_from(
+        &self,
+        task_id: &str,
+        start_ref: &str,
+    ) -> Result<WorktreeHandle, SwarmError> {
+        let _guard = self
+            .git_lock
+            .lock()
+            .map_err(|_| SwarmError::Git("worktree mutex poisoned".to_string()))?;
+
+        let base_commit_hash = resolve_ref(&self.repo_path, start_ref)?;
 
         let worktrees_root = self.repo_path.join(".worktrees");
         fs::create_dir_all(&worktrees_root)?;
@@ -91,13 +277,14 @@ impl WorktreeManager {
                 .arg("add")
                 .arg("--detach")
                 .arg(&worktree_path)
-                .arg("HEAD"),
+                .arg(&base_commit_hash),
             "git worktree add",
         )?;
 
         Ok(WorktreeHandle {
             repo_path: self.repo_path.clone(),
             worktree_path,
+            base_commit_hash,
             git_lock: Arc::clone(&self.git_lock),
             cleaned: false,
         })
@@ -146,6 +333,11 @@ impl WorktreeHandle {
     /// Returns the filesystem path of this isolated worktree.
     pub fn path(&self) -> &Path {
         &self.worktree_path
+    }
+
+    /// Returns the 40-character base commit hash from which this worktree was created.
+    pub fn base_commit_hash(&self) -> &str {
+        &self.base_commit_hash
     }
 
     /// Stages and commits all changes in this worktree, returning the new commit hash.

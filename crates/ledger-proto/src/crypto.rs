@@ -3,7 +3,7 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::error::ProtoError;
-use crate::types::{AgentUuid, Block, BlockHeader, Hash32, PubKey32, Tx};
+use crate::types::{AgentUuid, Block, BlockHeader, Hash32, PubKey32, Tx, VersionedBlock};
 
 /// Derives the 16-byte agent identifier as `BLAKE3(pubkey)[0..16]`.
 pub fn agent_uuid_from_pubkey(pubkey: &PubKey32) -> AgentUuid {
@@ -71,6 +71,23 @@ pub fn encode_block(block: &Block) -> Result<Vec<u8>, ProtoError> {
 pub fn decode_block(bytes: &[u8]) -> Result<Block, ProtoError> {
     let (block, remaining) =
         postcard::take_from_bytes::<Block>(bytes).map_err(ProtoError::Decode)?;
+    if !remaining.is_empty() {
+        return Err(ProtoError::TrailingBytes {
+            remaining: remaining.len(),
+        });
+    }
+    Ok(block)
+}
+
+/// Encodes a [`VersionedBlock`] into its canonical postcard binary representation.
+pub fn encode_versioned_block(block: &VersionedBlock) -> Result<Vec<u8>, ProtoError> {
+    postcard::to_allocvec(block).map_err(ProtoError::Encode)
+}
+
+/// Decodes a [`VersionedBlock`] from canonical postcard bytes, rejecting trailing unconsumed data.
+pub fn decode_versioned_block(bytes: &[u8]) -> Result<VersionedBlock, ProtoError> {
+    let (block, remaining) =
+        postcard::take_from_bytes::<VersionedBlock>(bytes).map_err(ProtoError::Decode)?;
     if !remaining.is_empty() {
         return Err(ProtoError::TrailingBytes {
             remaining: remaining.len(),

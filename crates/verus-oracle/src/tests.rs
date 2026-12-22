@@ -337,6 +337,19 @@ fn mock_verus_scan_accepts_clean_and_rejects_proof_escapes() {
     )
     .expect("write clean rs");
 
+    let empty_tmp = TempDir::new("mock-scan-empty");
+    let empty_outcome = run_mock_verus_scan(&empty_tmp.path).expect("scan empty dir");
+    match &empty_outcome {
+        VerificationOutcome::Verified {
+            artifact_hash,
+            log_bytes,
+        } => {
+            assert_eq!(*artifact_hash, *blake3::hash(log_bytes).as_bytes());
+            assert!(String::from_utf8_lossy(log_bytes).contains("0 files"));
+        }
+        other => panic!("expected Verified for empty dir, got {other:?}"),
+    }
+
     let first = run_mock_verus_scan(&tmp.path).expect("scan clean");
     let second = run_mock_verus_scan(&tmp.path).expect("rescan clean");
     assert_eq!(first, second, "artifact_hash must be deterministic");
@@ -364,8 +377,8 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     let repo = TempDir::new("repo");
     let (base_commit, manifest) = init_test_repo(&repo.path);
 
-    // 1. Valid commit under mock_verus
-    let outcome = verify_commit(&repo.path, &base_commit, &manifest, true, None)
+    // 1. Valid commit under mock_verus (empty base_commit_hash falls back to git show)
+    let outcome = verify_commit(&repo.path, "", &base_commit, &manifest, true, None)
         .expect("verify valid commit");
     assert!(matches!(outcome, VerificationOutcome::Verified { .. }));
 
@@ -375,22 +388,29 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
         "--option-injection",
         "deadbeef00000000000000000000000000000000",
     ] {
-        let outcome = verify_commit(&repo.path, bad_ref, &manifest, true, None)
+        let outcome = verify_commit(&repo.path, &base_commit, bad_ref, &manifest, true, None)
             .expect("invalid commit should return Rejected");
         assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
     }
 
     // 3. Non-existent repo -> OracleError::Git
     let missing_repo = repo.path.join("no-such-repo");
-    let err = verify_commit(&missing_repo, &base_commit, &manifest, true, None)
+    let err = verify_commit(&missing_repo, "", &base_commit, &manifest, true, None)
         .expect_err("missing repo must error");
     assert!(matches!(err, OracleError::Git(_)));
 
     // 4. Real verus execution via custom script (success, failure with stderr, failure silent, missing bin)
     let scripts = TempDir::new("scripts");
     let ok_bin = write_mock_script(&scripts.path, "verus_ok", "verification passed", "", 0);
-    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, Some(&ok_bin))
-        .expect("verify with ok script");
+    let outcome = verify_commit(
+        &repo.path,
+        "",
+        &base_commit,
+        &manifest,
+        false,
+        Some(&ok_bin),
+    )
+    .expect("verify with ok script");
     assert!(matches!(outcome, VerificationOutcome::Verified { .. }));
 
     let fail_bin = write_mock_script(
@@ -400,8 +420,15 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
         "assertion failed",
         1,
     );
-    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, Some(&fail_bin))
-        .expect("verify with fail script");
+    let outcome = verify_commit(
+        &repo.path,
+        "",
+        &base_commit,
+        &manifest,
+        false,
+        Some(&fail_bin),
+    )
+    .expect("verify with fail script");
     match outcome {
         VerificationOutcome::Rejected { reason, .. } => {
             assert!(reason.contains("assertion failed"));
@@ -412,6 +439,7 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     let silent_fail = write_mock_script(&scripts.path, "verus_silent_fail", "", "", 2);
     let outcome = verify_commit(
         &repo.path,
+        "",
         &base_commit,
         &manifest,
         false,
@@ -423,6 +451,7 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     let missing_bin = scripts.path.join("does_not_exist_verus_bin");
     let err = verify_commit(
         &repo.path,
+        "",
         &base_commit,
         &manifest,
         false,
@@ -435,6 +464,7 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     let fake_cargo = scripts.path.join("cargo");
     let err = verify_commit(
         &repo.path,
+        "",
         &base_commit,
         &manifest,
         false,
@@ -452,8 +482,15 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     run_git(&repo.path, &["add", "."]);
     run_git(&repo.path, &["commit", "-m", "mutate spec"]);
     let mutated_commit = run_git(&repo.path, &["rev-parse", "HEAD"]);
-    let outcome = verify_commit(&repo.path, &mutated_commit, &manifest, true, None)
-        .expect("verify mutated spec commit");
+    let outcome = verify_commit(
+        &repo.path,
+        &base_commit,
+        &mutated_commit,
+        &manifest,
+        true,
+        None,
+    )
+    .expect("verify mutated spec commit");
     assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
 
     // 6. Commit with trusted attribute -> Rejected by diff audit
@@ -469,13 +506,51 @@ fn verify_commit_end_to_end_with_mock_and_real_verus_scripts() {
     run_git(&repo.path, &["add", "."]);
     run_git(&repo.path, &["commit", "-m", "add trusted"]);
     let trusted_commit = run_git(&repo.path, &["rev-parse", "HEAD"]);
-    let outcome = verify_commit(&repo.path, &trusted_commit, &manifest, true, None)
-        .expect("verify trusted commit");
+    let outcome = verify_commit(
+        &repo.path,
+        &base_commit,
+        &trusted_commit,
+        &manifest,
+        true,
+        None,
+    )
+    .expect("verify trusted commit");
     match outcome {
         VerificationOutcome::Rejected { reason, .. } => {
             assert!(reason.contains("trusted-boundary audit failed"));
         }
         other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    // 7. Multi-commit smuggling: commit 1 adds a trusted attribute, commit 2 adds benign comment.
+    // Explicit base_commit_hash..head diff catches the earlier commit!
+    fs::write(
+        repo.path.join("src").join("notes.rs"),
+        "// benign follow-up commit\npub fn helper() -> u64 { 1 }\n",
+    )
+    .expect("write benign followup");
+    run_git(&repo.path, &["add", "."]);
+    run_git(&repo.path, &["commit", "-m", "benign followup"]);
+    let smuggled_head = run_git(&repo.path, &["rev-parse", "HEAD"]);
+    let outcome = verify_commit(
+        &repo.path,
+        &base_commit,
+        &smuggled_head,
+        &manifest,
+        true,
+        None,
+    )
+    .expect("verify multi-commit smuggled branch");
+    match outcome {
+        VerificationOutcome::Rejected {
+            reason,
+            error_log_hash,
+            log_bytes,
+        } => {
+            assert!(reason.contains("trusted-boundary audit failed"));
+            assert_eq!(error_log_hash, *blake3::hash(&log_bytes).as_bytes());
+        }
+        other => panic!("expected Rejected for multi-commit smuggling, got {other:?}"),
     }
 }
 
@@ -524,10 +599,36 @@ fn cli_key_loading_parsing_and_run_with_args() {
         Err(OracleError::CliArgs(_))
     ));
 
-    // run_with_args failure on invalid args
+    // run_with_args --help exits cleanly with SUCCESS
     let stop = AtomicBool::new(true);
     assert_eq!(
+        run_with_args(["verus-oracle", "--help"], &stop),
+        ExitCode::SUCCESS
+    );
+
+    // run_with_args failure on invalid args
+    assert_eq!(
         run_with_args(["verus-oracle", "--bad"], &stop),
+        ExitCode::FAILURE
+    );
+
+    // run_with_args failure on missing key file (into_config error)
+    assert_eq!(
+        run_with_args(
+            [
+                "verus-oracle",
+                "--repo",
+                tmp.path.to_str().expect("utf8"),
+                "--propose-addr",
+                &tmp.propose_addr(),
+                "--tip-addr",
+                &tmp.tip_addr(),
+                "--key",
+                tmp.path.join("no-such.key").to_str().expect("utf8"),
+                "--mock-verus",
+            ],
+            &stop
+        ),
         ExitCode::FAILURE
     );
 
@@ -556,9 +657,11 @@ fn cli_key_loading_parsing_and_run_with_args() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("bp.ledger"),
         meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     })
     .expect("start server");
 
@@ -598,9 +701,11 @@ fn verify_and_submit_and_daemon_catchup() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("bp.ledger"),
         meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     })
     .expect("start server");
 
@@ -647,6 +752,7 @@ fn verify_and_submit_and_daemon_catchup() {
         600,
         Tx::ProofCandidate {
             task_id: "task-1".to_string(),
+            base_commit_hash: valid_commit.clone(),
             git_commit_hash: valid_commit.clone(),
         },
     );
@@ -677,8 +783,22 @@ fn verify_and_submit_and_daemon_catchup() {
         thread::sleep(Duration::from_millis(25));
     }
 
+    // Verify the ProofVerified artifact log blob was stored in ledgerd's BlobStore
+    let blocks = client.get_blocks(0).expect("get blocks");
+    let artifact_hash = blocks
+        .iter()
+        .find_map(|b| match b.tx {
+            Tx::ProofVerified { artifact_hash, .. } => Some(artifact_hash),
+            _ => None,
+        })
+        .expect("ProofVerified block must exist");
+    let stored_log = client
+        .get_blob(artifact_hash)
+        .expect("artifact log blob must be retrievable");
+    assert!(String::from_utf8_lossy(&stored_log).contains("mock-verus verified"));
+
     // Calling verify_and_submit on an already-completed task skips submission cleanly
-    let skipped = verify_and_submit(&config, "task-1", &valid_commit)
+    let skipped = verify_and_submit(&config, "task-1", &valid_commit, &valid_commit)
         .expect("skipping already-verified task must succeed");
     assert!(matches!(skipped, VerificationOutcome::Verified { .. }));
 
@@ -713,6 +833,7 @@ fn verify_and_submit_and_daemon_catchup() {
         800,
         Tx::ProofCandidate {
             task_id: "task-2".to_string(),
+            base_commit_hash: valid_commit.clone(),
             git_commit_hash: valid_commit.clone(),
         },
     );
@@ -721,7 +842,7 @@ fn verify_and_submit_and_daemon_catchup() {
         oracle_signing_key: key_from_seed(99),
         ..config
     };
-    let err = verify_and_submit(&wrong_key_cfg, "task-2", &valid_commit)
+    let err = verify_and_submit(&wrong_key_cfg, "task-2", &valid_commit, &valid_commit)
         .expect_err("wrong oracle key must be rejected by ledgerd");
     assert!(matches!(err, OracleError::ProposalRejected(_)));
 
@@ -738,13 +859,21 @@ fn git_helpers_diff_error_and_default_cargo_verus_path() {
         CheckoutOutcome::InvalidCommit(msg) => panic!("unexpected invalid commit: {msg}"),
     };
     let err = checkout
-        .diff_commit("nonexistent-rev-0000")
+        .diff_commit("", "nonexistent-rev-0000")
         .expect_err("diff_commit on unknown rev must fail");
+    assert!(matches!(err, OracleError::Git(_)));
+    let err = checkout
+        .diff_commit("--option-injection", &base_commit)
+        .expect_err("diff_commit on flag-like base must fail");
+    assert!(matches!(err, OracleError::Git(_)));
+    let err = checkout
+        .diff_commit("nonexistent-base-0000", &base_commit)
+        .expect_err("diff_commit on unknown base rev must fail");
     assert!(matches!(err, OracleError::Git(_)));
     drop(checkout);
 
     // Default verus_bin: None runs `cargo verus verify -- --no-cheating` (rejects because no Cargo.toml)
-    let outcome = verify_commit(&repo.path, &base_commit, &manifest, false, None)
+    let outcome = verify_commit(&repo.path, "", &base_commit, &manifest, false, None)
         .expect("cargo invocation should return Rejected on non-cargo dir");
     assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
 
@@ -790,9 +919,11 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("bp.ledger"),
         meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     })
     .expect("start server");
 
@@ -843,6 +974,7 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         600,
         Tx::ProofCandidate {
             task_id: "task-live".to_string(),
+            base_commit_hash: valid_commit.clone(),
             git_commit_hash: bad_commit,
         },
     );
@@ -890,6 +1022,7 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         800,
         Tx::ProofCandidate {
             task_id: "task-live".to_string(),
+            base_commit_hash: valid_commit.clone(),
             git_commit_hash: valid_commit,
         },
     );
@@ -969,9 +1102,11 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("bp.ledger"),
         meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
     })
     .expect("start server");
 
@@ -1018,6 +1153,7 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         510,
         Tx::ProofCandidate {
             task_id: "err-1".to_string(),
+            base_commit_hash: "0000000000000000".to_string(),
             git_commit_hash: "0123456789abcdef".to_string(),
         },
     );
@@ -1031,7 +1167,7 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         verus_bin: None,
     })
     .expect("start daemon with missing repo");
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(500));
 
     // Also trigger live Pub0 ProofCandidate error on err-2
     submit_and_ack(
@@ -1053,10 +1189,11 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         610,
         Tx::ProofCandidate {
             task_id: "err-2".to_string(),
+            base_commit_hash: "0000000000000000".to_string(),
             git_commit_hash: "fedcba9876543210".to_string(),
         },
     );
-    thread::sleep(Duration::from_millis(120));
+    thread::sleep(Duration::from_millis(500));
 
     daemon.shutdown().expect("shutdown error daemon");
     server.shutdown().expect("shutdown server");
@@ -1067,12 +1204,15 @@ fn cas_retry_and_unexpected_response_handling() {
     let key = key_from_seed(40);
     let outcome = VerificationOutcome::Verified {
         artifact_hash: [0x55; 32],
+        log_bytes: b"verified".to_vec(),
     };
 
     let make_snapshot = |height: u64, tip: [u8; 32]| ProposeResponse::StateSnapshot {
         phase: ledger_core::WorkflowPhase::AutonomousExecution,
         height,
         tip_hash: tip,
+        genesis_block_hash: None,
+        blueprint_manifest_hash: None,
         tasks: vec![ledger_core::TaskState {
             id: "t-cas".to_string(),
             target_module: "src/lib.rs".to_string(),
@@ -1080,6 +1220,7 @@ fn cas_retry_and_unexpected_response_handling() {
             status: TaskStatus::PendingVerification,
             locked_by: Some([1u8; 16]),
             lease_until_ns: Some(9_999_999),
+            pending_base_commit: Some("000base".to_string()),
             pending_commit: Some("abc123".to_string()),
             retry_count: 0,
         }],
@@ -1152,4 +1293,130 @@ fn cas_retry_and_unexpected_response_handling() {
     )
     .expect_err("unexpected propose_block response must fail");
     assert!(matches!(err, OracleError::UnexpectedResponse(_)));
+}
+
+#[test]
+fn hardened_manifest_wiring_mutation_rejected_and_stored_in_blob_store() {
+    let tmp = TempDir::new("wiring-freeze");
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let (base_commit, mut manifest) = init_test_repo(&repo_dir);
+
+    // Freeze wiring files Cargo.toml and src/lib.rs alongside specs/core.rs
+    let cargo_bytes = b"[package]\nname = \"target\"\nversion = \"0.1.0\"\n";
+    let lib_bytes = b"pub fn add(a: u64, b: u64) -> u64 { a.wrapping_add(b) }\n";
+    fs::write(repo_dir.join("Cargo.toml"), cargo_bytes).expect("write Cargo.toml");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "add Cargo.toml"]);
+    let wired_base = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+    manifest.push(FileHash {
+        path: "Cargo.toml".to_string(),
+        blake3: *blake3::hash(cargo_bytes).as_bytes(),
+    });
+    manifest.push(FileHash {
+        path: "src/lib.rs".to_string(),
+        blake3: *blake3::hash(lib_bytes).as_bytes(),
+    });
+
+    // Worker mutates frozen Cargo.toml
+    fs::write(
+        repo_dir.join("Cargo.toml"),
+        b"[package]\nname = \"tampered\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("mutate Cargo.toml");
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "mutate Cargo.toml"]);
+    let bad_cargo_commit = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+
+    let human = key_from_seed(50);
+    let auditor = key_from_seed(51);
+    let oracle = key_from_seed(52);
+    let coordinator = key_from_seed(53);
+    let worker = key_from_seed(54);
+
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("bp.ledger"),
+        meta_ledger_path: tmp.path.join("meta.ledger"),
+        blobs_dir: Some(tmp.path.join("blobs")),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+    })
+    .expect("start server");
+
+    let client = LedgerClient::connect(server.propose_addr()).expect("connect client");
+    let tasks = vec![TaskNode {
+        id: "task-wiring".to_string(),
+        target_module: "src/impl.rs".to_string(),
+        depends_on: vec![],
+    }];
+    let (mut height, mut tip) = bootstrap_ledger_to_execution(
+        &client,
+        &human,
+        &auditor,
+        &oracle,
+        &coordinator,
+        manifest,
+        tasks,
+    );
+
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        500,
+        Tx::LockClaim {
+            task_id: "task-wiring".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_and_ack(
+        &client,
+        &worker,
+        &mut height,
+        &mut tip,
+        600,
+        Tx::ProofCandidate {
+            task_id: "task-wiring".to_string(),
+            base_commit_hash: wired_base.clone(),
+            git_commit_hash: bad_cargo_commit.clone(),
+        },
+    );
+
+    let config = OracleConfig {
+        repo_path: repo_dir,
+        propose_addr: server.propose_addr().to_string(),
+        tip_addr: server.tip_addr().to_string(),
+        oracle_signing_key: oracle,
+        mock_verus: true,
+        verus_bin: None,
+    };
+
+    let outcome = verify_and_submit(&config, "task-wiring", &wired_base, &bad_cargo_commit)
+        .expect("verify_and_submit must succeed");
+    let error_log_hash = match outcome {
+        VerificationOutcome::Rejected {
+            reason,
+            error_log_hash,
+            ..
+        } => {
+            assert!(reason.contains("Cargo.toml"));
+            error_log_hash
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    };
+
+    let stored = String::from_utf8(
+        client
+            .get_blob(error_log_hash)
+            .expect("rejection blob must be stored in BlobStore"),
+    )
+    .expect("utf8 rejection log");
+    assert!(stored.contains("frozen spec hash mismatch"));
+    assert!(stored.contains("Cargo.toml"));
+    assert_ne!(base_commit, bad_cargo_commit);
+
+    server.shutdown().expect("shutdown server");
 }

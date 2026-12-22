@@ -25,6 +25,10 @@ pub struct CliArgs {
     #[arg(long)]
     pub meta_ledger: PathBuf,
 
+    /// Optional directory for the content-addressed BLAKE3 blob store (defaults to `<ledger_dir>/blobs`).
+    #[arg(long)]
+    pub blobs_dir: Option<PathBuf>,
+
     /// 64-character hex-encoded Ed25519 public key for HUMAN_ROOT_KEY.
     #[arg(long)]
     pub human_root_pubkey: String,
@@ -36,18 +40,33 @@ pub struct CliArgs {
     /// `nng` address for the `Pub0` tip broadcast socket.
     #[arg(long)]
     pub tip_addr: String,
+
+    /// Maximum allowed wall-clock skew in seconds for proposed blocks (0 disables skew checks).
+    #[arg(long, default_value_t = 300)]
+    pub max_clock_skew_secs: u64,
 }
 
 impl CliArgs {
     /// Converts parsed CLI arguments into a validated [`SequencerConfig`].
     pub fn into_config(self) -> Result<SequencerConfig, LedgerdError> {
         let human_root_pubkey = parse_hex_pubkey(&self.human_root_pubkey)?;
+        let max_clock_skew_ns = if self.max_clock_skew_secs == 0 {
+            None
+        } else {
+            Some(
+                i64::try_from(self.max_clock_skew_secs)
+                    .unwrap_or(i64::MAX)
+                    .saturating_mul(1_000_000_000),
+            )
+        };
         Ok(SequencerConfig {
             ledger_path: self.ledger,
             meta_ledger_path: self.meta_ledger,
+            blobs_dir: self.blobs_dir,
             human_root_pubkey,
             propose_addr: self.propose_addr,
             tip_addr: self.tip_addr,
+            max_clock_skew_ns,
         })
     }
 }

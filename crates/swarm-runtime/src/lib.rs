@@ -24,4 +24,7 @@ pub use rpc::{
     load_signing_key, CasOutcome, StateSnapshot,
 };
 pub use worker::{WorkerPool, WorkerPoolConfig, WorkerPoolHandle};
-pub use worktree::{sanitize_task_id, WorktreeHandle, WorktreeManager};
+pub use worktree::{
+    ensure_integration_branch, merge_commit_into_branch, resolve_ref, sanitize_task_id,
+    WorktreeHandle, WorktreeManager,
+};

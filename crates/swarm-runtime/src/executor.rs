@@ -17,6 +17,7 @@ pub struct TaskExecutionContext {
     pub target_module: String,
     pub worktree_path: PathBuf,
     pub parent_handoffs: Vec<BoardEntry>,
+    pub parent_handoff_blobs: Vec<Vec<u8>>,
 }
 
 /// Artifact produced by a [`WorkerExecutor`] after completing work inside an isolated worktree.

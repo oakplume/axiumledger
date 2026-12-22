@@ -65,7 +65,7 @@ Build a local-first, autonomous software development harness in Rust that combin
 
 ### Crate 1: `ledger-proto`
 - **Canonical Binary Schema (`src/types.rs`, `serde` + `postcard`):**
-  Define `Block` containing `header: BlockHeader`, `tx: Tx`, and `signature: [u8; 64]` (Ed25519 over domain-separated BLAKE3 of canonical `postcard` bytes of `(header, tx)`):
+  Define `VersionedBlock::V1(Block)` (`Block` containing `header: BlockHeader`, `tx: Tx`, and `signature: [u8; 64]`, Ed25519 over domain-separated BLAKE3 of canonical `postcard` bytes of `(header, tx)`):
   - `BlockHeader`:
     - `height: u64` (0 = Genesis)
     - `prev_hash: [u8; 32]` (all zeros for Block 0)
@@ -76,22 +76,24 @@ Build a local-first, autonomous software development harness in Rust that combin
     - **Workflow Gates:**
       - `IntentSubmitted { instructions_hash, external_auditor_pubkey, oracle_pubkey, coordinator_pubkey }`
       - `BlueprintValidated { draft_spec_manifest_hash, audit_report_hash }`
+      - `BlueprintRejected { audit_report_hash }` *(Auditor-only -> `AwaitingBlueprintRevision`)*
       - `BlueprintConfirmed { frozen_spec_manifest: Vec<FileHash> }`
       - `DagConfirmed { tasks: Vec<TaskNode { id, target_module, depends_on: Vec<TaskId> }> }`
       - `WorkVerified { final_commit_hash, test_report_hash }`
+      - `WorkRejected { test_report_hash, reopen_tasks: Vec<TaskId> }` *(Auditor-only -> `AutonomousExecution`)*
       - `BlueprintSealed { final_tip_hash }`
     - **Swarm Coordination & Execution:**
       - `AgentRegister { worker_pubkey, role, model_tier }`
-      - `LockClaim { task_id, lease_until_ns: i64 }`
+      - `LockClaim { task_id, lease_until_ns: i64 }` *(bounded by `MAX_LEASE_DURATION_NS`)*
       - `BoardPost { task_id, kind: BoardPostKind { Progress, Handoff, Blocker, Escalation }, payload_hash }`
       - `TaskSplit { parent_task_id, subtasks: Vec<TaskNode> }` *(Coordinator-only; cannot mutate frozen specs)*
-      - `ProofCandidate { task_id, git_commit_hash }`
+      - `ProofCandidate { task_id, base_commit_hash, git_commit_hash }`
       - `ProofVerified { task_id, git_commit_hash, artifact_hash }`
       - `ProofRejected { task_id, git_commit_hash, error_log_hash }`
-      - `LeaseExpire { task_id }`
+      - `LeaseExpire { task_id }` *(Coordinator/Human-only)*
 - **Binary Log Framing (`src/framing.rs`):**
-  `[u32 LE payload_len][u32 LE crc32][canonical postcard Block bytes]`
-  Implement `FrameReader` (validates CRC32, cleanly truncates incomplete EOF tail frame on crash recovery, errors on mid-file corruption) and `FrameWriter` (writes frame + `File::sync_data()`).
+  `[u32 LE payload_len][u32 LE crc32][canonical postcard VersionedBlock bytes]`
+  Implement `FrameReader` (validates CRC32, decodes `VersionedBlock` with legacy raw `Block` fallback, truncates incomplete EOF tail frame on crash recovery or defers truncation gracefully on `PermissionDenied` / `chattr +a`, errors on mid-file corruption) and `FrameWriter` (writes frame + `File::sync_data()`).
 
 ### Crate 2: `ledger-core`
 - **Pure State Machine (zero I/O):**
@@ -118,9 +120,9 @@ Build a local-first, autonomous software development harness in Rust that combin
 - Single-writer Rust daemon owning `<bp_hash>.ledger` and `meta.ledger`.
 - **Startup:** Replay `<bp_hash>.ledger` through `ledger-core::apply_block()` to reconstruct `LedgerState`, `SwarmBoard`, and `current_tip_hash`.
 - **`nng` Sockets (configurable via CLI `--propose-addr` / `--tip-addr`, supporting `ipc://` and `tcp://` on Linux & Windows):**
-  - `Rep0`: Supports `ProposeBlock` (atomic CAS on `expected_prev_hash == current_tip_hash`, verify Ed25519 signature, run `apply_block()`, append frame + `File::sync_data()`, broadcast on `Pub0`, reply `Ack`), `GetState` (snapshot for catch-up / `swarm-board`), and `GetBlocks(from_height)` (sync RPC for slow-joiners).
+  - `Rep0`: Supports `ProposeBlock` (atomic CAS on `expected_prev_hash == current_tip_hash`, wall-clock skew bound `--max-clock-skew-secs`, verify Ed25519 signature, run `apply_block()`, append frame + `File::sync_data()`, broadcast on `Pub0`, reply `Ack`), `GetState` (snapshot including `genesis_block_hash` and `blueprint_manifest_hash`), `GetBlocks(from_height)`, and content-addressed blob RPCs `PutBlob(bytes) -> Hash32` / `GetBlob(hash) -> bytes` backed by `<blobs_dir>/<blake3_hex>` with BLAKE3 read verification.
   - `Pub0`: Broadcasts every committed block immediately after `sync_data()` to power the live swarm board.
-- **Immutability:** Apply `chattr +a` on active ledgers on Linux (graceful structured warning on Windows or without `CAP_LINUX_IMMUTABLE`). On `blueprintSealed`, anchor `(blueprint_hash, final_tip_hash, sealed_at_ns)` in `meta.ledger` and apply `chattr +i` (best-effort on Linux).
+- **Immutability & Genesis Naming:** Run `FrameReader::read_all_with_report` before applying `chattr +a` on Linux (clearing `-a` if deferred truncation is needed, then re-applying `+a`; graceful structured warning on Windows or without `CAP_LINUX_IMMUTABLE`). Active ledgers use deterministic `<genesis_block_hash>.ledger` naming; on `BlueprintSealed`, anchor `(genesis_hash, blueprint_manifest_hash, final_tip_hash, sealed_at_ns)` in `meta.ledger` and apply `chattr +i` (best-effort on Linux).
 
 ### Crate 4: `verus-oracle` (`@verifier`)
 - Fresh-context daemon holding `ORACLE_KEY`. Subscribes to `Pub0`.

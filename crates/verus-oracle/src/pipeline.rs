@@ -32,20 +32,32 @@ pub struct OracleConfig {
 pub enum VerificationOutcome {
     Verified {
         artifact_hash: Hash32,
+        log_bytes: Vec<u8>,
     },
     Rejected {
         reason: String,
         error_log_hash: Hash32,
+        log_bytes: Vec<u8>,
     },
+}
+
+impl VerificationOutcome {
+    /// Returns the raw verification log bytes whose BLAKE3 digest matches `artifact_hash` or `error_log_hash`.
+    pub fn log_bytes(&self) -> &[u8] {
+        match self {
+            Self::Verified { log_bytes, .. } | Self::Rejected { log_bytes, .. } => log_bytes,
+        }
+    }
 }
 
 /// Executes the full fresh-context verification pipeline against `commit_hash` in `repo_path`:
 /// 1. Clean temporary checkout (dropped automatically on return)
 /// 2. Frozen specification manifest BLAKE3 verification
-/// 3. Trusted-boundary git diff audit
+/// 3. Trusted-boundary git diff audit across `base_commit_hash..commit_hash`
 /// 4. Verus verification (real `cargo verus verify -- --no-cheating` or `--mock-verus`)
 pub fn verify_commit(
     repo_path: &Path,
+    base_commit_hash: &str,
     commit_hash: &str,
     frozen_spec_manifest: &[FileHash],
     mock_verus: bool,
@@ -55,22 +67,26 @@ pub fn verify_commit(
         CheckoutOutcome::Ready(checkout) => checkout,
         CheckoutOutcome::InvalidCommit(reason) => {
             let error_log_hash = hash_str(&reason);
+            let log_bytes = reason.as_bytes().to_vec();
             return Ok(VerificationOutcome::Rejected {
                 reason,
                 error_log_hash,
+                log_bytes,
             });
         }
     };
 
     if let Err(reason) = check_frozen_spec_manifest(checkout.path(), frozen_spec_manifest) {
         let error_log_hash = hash_str(&reason);
+        let log_bytes = reason.as_bytes().to_vec();
         return Ok(VerificationOutcome::Rejected {
             reason,
             error_log_hash,
+            log_bytes,
         });
     }
 
-    let diff_text = checkout.diff_commit(commit_hash)?;
+    let diff_text = checkout.diff_commit(base_commit_hash, commit_hash)?;
     if let Err(violations) = audit_diff_added_lines(&diff_text) {
         let log = violations.join("\n");
         let error_log_hash = hash_str(&log);
@@ -81,6 +97,7 @@ pub fn verify_commit(
                 violations[0]
             ),
             error_log_hash,
+            log_bytes: log.into_bytes(),
         });
     }
 
@@ -91,11 +108,13 @@ pub fn verify_commit(
     }
 }
 
-/// Fetches the frozen spec manifest from `ledgerd`, verifies `git_commit_hash`, and submits a
+/// Fetches the frozen spec manifest from `ledgerd`, verifies `git_commit_hash` against
+/// `base_commit_hash`, stores the verification log in `ledgerd`'s `BlobStore`, and submits a
 /// signed `Tx::ProofVerified` or `Tx::ProofRejected` block with CAS tip retry.
 pub fn verify_and_submit(
     config: &OracleConfig,
     task_id: &str,
+    base_commit_hash: &str,
     git_commit_hash: &str,
 ) -> Result<VerificationOutcome, OracleError> {
     let client = LedgerClient::connect(&config.propose_addr)?;
@@ -103,11 +122,14 @@ pub fn verify_and_submit(
 
     let outcome = verify_commit(
         &config.repo_path,
+        base_commit_hash,
         git_commit_hash,
         &initial.frozen_spec_manifest,
         config.mock_verus,
         config.verus_bin.as_deref(),
     )?;
+
+    let _stored_hash = client.put_blob(outcome.log_bytes())?;
 
     submit_verdict_with_retry(
         &client,
@@ -244,7 +266,7 @@ where
 
 fn build_verdict_tx(task_id: &str, git_commit_hash: &str, outcome: &VerificationOutcome) -> Tx {
     match outcome {
-        VerificationOutcome::Verified { artifact_hash } => Tx::ProofVerified {
+        VerificationOutcome::Verified { artifact_hash, .. } => Tx::ProofVerified {
             task_id: task_id.to_string(),
             git_commit_hash: git_commit_hash.to_string(),
             artifact_hash: *artifact_hash,

@@ -99,14 +99,17 @@ pub fn run_mock_verus_scan(checkout_dir: &Path) -> Result<VerificationOutcome, O
     collect_rust_files(checkout_dir, checkout_dir, &mut rust_files)?;
     rust_files.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let mut hasher = blake3::Hasher::new();
+    let mut transcript = String::new();
     let mut violations = Vec::new();
 
     for (rel_path, full_path) in &rust_files {
         let content = fs::read_to_string(full_path)?;
-        hasher.update(&(rel_path.len() as u64).to_le_bytes());
-        hasher.update(rel_path.as_bytes());
-        hasher.update(content.as_bytes());
+        let file_hash = blake3::hash(content.as_bytes());
+        transcript.push_str("mock-verus verified: ");
+        transcript.push_str(rel_path);
+        transcript.push_str(" (");
+        transcript.push_str(&encode_hex(file_hash.as_bytes()));
+        transcript.push_str(")\n");
 
         for (line_idx, line) in content.lines().enumerate() {
             if let Some(matched) = find_mock_verus_violation(line) {
@@ -119,8 +122,15 @@ pub fn run_mock_verus_scan(checkout_dir: &Path) -> Result<VerificationOutcome, O
     }
 
     if violations.is_empty() {
-        let artifact_hash = *hasher.finalize().as_bytes();
-        Ok(VerificationOutcome::Verified { artifact_hash })
+        if transcript.is_empty() {
+            transcript.push_str("mock-verus verified (0 files)\n");
+        }
+        let log_bytes = transcript.into_bytes();
+        let artifact_hash = *blake3::hash(&log_bytes).as_bytes();
+        Ok(VerificationOutcome::Verified {
+            artifact_hash,
+            log_bytes,
+        })
     } else {
         let log = violations.join("\n");
         let error_log_hash = hash_str(&log);
@@ -131,6 +141,7 @@ pub fn run_mock_verus_scan(checkout_dir: &Path) -> Result<VerificationOutcome, O
                 violations[0]
             ),
             error_log_hash,
+            log_bytes: log.into_bytes(),
         })
     }
 }
@@ -178,6 +189,7 @@ pub(crate) fn run_real_verus(
     if output.status.success() {
         Ok(VerificationOutcome::Verified {
             artifact_hash: log_hash,
+            log_bytes: combined,
         })
     } else {
         let stderr_preview = String::from_utf8_lossy(&output.stderr);
@@ -190,6 +202,7 @@ pub(crate) fn run_real_verus(
         Ok(VerificationOutcome::Rejected {
             reason,
             error_log_hash: log_hash,
+            log_bytes: combined,
         })
     }
 }

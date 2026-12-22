@@ -1,5 +1,6 @@
 //! Deterministic file hashing, specification directory manifests, and DAG JSON loading.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +8,8 @@ use ledger_proto::{FileHash, Hash32, TaskNode};
 use serde::Deserialize;
 
 use crate::CliError;
+
+const HARDENED_ROOT_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "src/lib.rs"];
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -25,12 +28,33 @@ pub fn hash_file(path: &Path) -> Result<Hash32, CliError> {
 ///
 /// Relative paths are normalized with `/` separators so manifests are identical across platforms.
 pub fn build_spec_manifest(specs_dir: &Path) -> Result<Vec<FileHash>, CliError> {
+    collect_hardened_spec_manifest(specs_dir, None)
+}
+
+/// Walks `specs_dir` recursively and builds a deterministic sorted `FileHash` manifest.
+///
+/// When `repo_root` is provided, automatically includes `Cargo.toml`, `Cargo.lock`, `build.rs`,
+/// and `src/lib.rs` (when present as files under `repo_root`) with zero duplicate paths.
+pub fn collect_hardened_spec_manifest(
+    specs_dir: &Path,
+    repo_root: Option<&Path>,
+) -> Result<Vec<FileHash>, CliError> {
     let metadata = fs::metadata(specs_dir)?;
     if !metadata.is_dir() {
         return Err(CliError::InvalidSpecsDir {
             path: specs_dir.display().to_string(),
             reason: "path is not a directory".to_string(),
         });
+    }
+
+    if let Some(root) = repo_root {
+        let root_meta = fs::metadata(root)?;
+        if !root_meta.is_dir() {
+            return Err(CliError::InvalidSpecsDir {
+                path: root.display().to_string(),
+                reason: "repo_root is not a directory".to_string(),
+            });
+        }
     }
 
     let mut files = Vec::new();
@@ -43,17 +67,33 @@ pub fn build_spec_manifest(specs_dir: &Path) -> Result<Vec<FileHash>, CliError> 
         });
     }
 
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let mut manifest = Vec::with_capacity(files.len());
-    for (rel_path, full_path) in files {
+    let mut entries: BTreeMap<String, Hash32> = BTreeMap::new();
+    for (rel_to_specs, full_path) in files {
+        let rel_path = match repo_root {
+            Some(root) => match full_path.strip_prefix(root) {
+                Ok(rel) => normalize_relative_path(rel),
+                Err(_) => rel_to_specs,
+            },
+            None => rel_to_specs,
+        };
         let digest = hash_file(&full_path)?;
-        manifest.push(FileHash {
-            path: rel_path,
-            blake3: digest,
-        });
+        entries.insert(rel_path, digest);
     }
-    Ok(manifest)
+
+    if let Some(root) = repo_root {
+        for hardened_rel in HARDENED_ROOT_FILES {
+            let candidate = root.join(hardened_rel);
+            if candidate.is_file() {
+                let digest = hash_file(&candidate)?;
+                entries.insert((*hardened_rel).to_string(), digest);
+            }
+        }
+    }
+
+    Ok(entries
+        .into_iter()
+        .map(|(path, blake3)| FileHash { path, blake3 })
+        .collect())
 }
 
 fn collect_files_recursive(

@@ -78,12 +78,16 @@ fn run_daemon_loop(config: &OracleConfig, subscriber: &TipSubscriber, shutdown: 
             Ok(Some(block)) => {
                 if let Tx::ProofCandidate {
                     task_id,
+                    base_commit_hash,
                     git_commit_hash,
                 } = block.tx
                 {
-                    if let Err(err) = verify_and_submit(config, &task_id, &git_commit_hash) {
+                    if let Err(err) =
+                        verify_and_submit(config, &task_id, &base_commit_hash, &git_commit_hash)
+                    {
                         tracing::error!(
                             task_id,
+                            base_commit = base_commit_hash,
                             commit = git_commit_hash,
                             error = %err,
                             "failed to verify proof candidate"
@@ -106,9 +110,11 @@ fn catch_up_pending_candidates(config: &OracleConfig) -> Result<(), OracleError>
     for task in snapshot.tasks {
         if task.status == TaskStatus::PendingVerification {
             if let Some(commit) = task.pending_commit {
-                if let Err(err) = verify_and_submit(config, &task.id, &commit) {
+                let base_commit = task.pending_base_commit.as_deref().unwrap_or("");
+                if let Err(err) = verify_and_submit(config, &task.id, base_commit, &commit) {
                     tracing::error!(
                         task_id = task.id,
+                        base_commit,
                         commit,
                         error = %err,
                         "failed to verify pending candidate during catch-up"

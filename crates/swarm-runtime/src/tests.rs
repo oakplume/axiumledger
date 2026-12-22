@@ -26,9 +26,13 @@ use crate::rpc::{
     StateSnapshot,
 };
 use crate::worker::{
-    collect_parent_handoffs, is_post_execution_phase, WorkerPool, WorkerPoolConfig,
+    collect_parent_handoffs, collect_verified_parent_commits, integration_branch_name,
+    is_post_execution_phase, prepare_task_worktree, WorkerPool, WorkerPoolConfig,
 };
-use crate::worktree::{sanitize_task_id, WorktreeManager};
+use crate::worktree::{
+    ensure_integration_branch, merge_commit_into_branch, resolve_ref, sanitize_task_id,
+    WorktreeManager,
+};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -143,9 +147,11 @@ fn start_sequencer_at_autonomous(
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: dir.join("test.ledger"),
         meta_ledger_path: dir.join("meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: keys.human.verifying_key().to_bytes(),
         propose_addr: propose_addr.clone(),
         tip_addr,
+        max_clock_skew_ns: None,
     })
     .expect("start sequencer");
 
@@ -242,6 +248,127 @@ fn sanitize_task_id_and_worktree_lifecycle() {
 }
 
 #[test]
+fn integration_branch_and_diamond_merge_work_without_touching_main_tree() {
+    let tmp = TempTestDir::new("diamond-merge");
+    init_test_git_repo(&tmp.path);
+
+    let initial_head = resolve_ref(&tmp.path, "HEAD").expect("resolve HEAD");
+    assert_eq!(initial_head.len(), 40);
+
+    let branch = "swarm/abcdef012345";
+    let created = ensure_integration_branch(&tmp.path, branch).expect("create integration branch");
+    assert_eq!(created, initial_head);
+    // Idempotent when branch already exists.
+    let existing =
+        ensure_integration_branch(&tmp.path, branch).expect("idempotent integration branch");
+    assert_eq!(existing, initial_head);
+
+    let manager = WorktreeManager::new(tmp.path.clone());
+    assert_eq!(
+        manager
+            .ensure_integration_branch(branch)
+            .expect("manager ensure"),
+        initial_head
+    );
+
+    // Parallel workers branch from integration branch and commit disjoint files.
+    let wt_b = manager
+        .create_worktree_from("task_b", branch)
+        .expect("wt_b");
+    assert_eq!(wt_b.base_commit_hash(), initial_head);
+    fs::write(wt_b.path().join("file_b.rs"), "pub fn b() -> u32 { 1 }\n").expect("write b");
+    let commit_b = wt_b.commit_all("task_b commit").expect("commit b");
+
+    let wt_c = manager
+        .create_worktree_from("task_c", branch)
+        .expect("wt_c");
+    assert_eq!(wt_c.base_commit_hash(), initial_head);
+    fs::write(wt_c.path().join("file_c.rs"), "pub fn c() -> u32 { 2 }\n").expect("write c");
+    let commit_c = wt_c.commit_all("task_c commit").expect("commit c");
+
+    // First merge fast-forwards the integration branch.
+    let after_b = manager
+        .merge_commit_into_branch(branch, &commit_b)
+        .expect("ff merge b");
+    assert_eq!(after_b, commit_b);
+    // Merging commit_b again is a no-op (already ancestor).
+    let after_b_again =
+        merge_commit_into_branch(&tmp.path, branch, &commit_b).expect("idempotent merge b");
+    assert_eq!(after_b_again, commit_b);
+
+    // Second merge diverges from commit_b and creates a --no-ff merge commit.
+    let after_c = manager
+        .merge_commit_into_branch(branch, &commit_c)
+        .expect("no-ff merge c");
+    assert_ne!(after_c, commit_b);
+    assert_ne!(after_c, commit_c);
+    assert_eq!(
+        resolve_ref(&tmp.path, branch).expect("resolve merged branch"),
+        after_c
+    );
+
+    // Downstream worktree created from integration branch sees BOTH files on disk.
+    let wt_d = manager
+        .create_worktree_from("task_d", branch)
+        .expect("wt_d");
+    assert_eq!(wt_d.base_commit_hash(), after_c);
+    assert!(wt_d.path().join("file_b.rs").exists());
+    assert!(wt_d.path().join("file_c.rs").exists());
+
+    // Main working tree was never mutated by integration merges.
+    assert!(!tmp.path.join("file_b.rs").exists());
+    assert!(!tmp.path.join("file_c.rs").exists());
+
+    // Invalid ref/commit fails cleanly.
+    assert!(matches!(
+        merge_commit_into_branch(
+            &tmp.path,
+            branch,
+            "0000000000000000000000000000000000000000"
+        ),
+        Err(SwarmError::Git(_))
+    ));
+
+    // Conflicting merge fails cleanly with SwarmError::Git and removes the temporary merge worktree.
+    let wt_conflict = manager
+        .create_worktree_from("task_conflict", &initial_head)
+        .expect("wt_conflict");
+    fs::write(
+        wt_conflict.path().join("file_b.rs"),
+        "pub fn b() -> u32 { 999 }\n",
+    )
+    .expect("write conflicting file_b");
+    let conflict_commit = wt_conflict
+        .commit_all("conflicting file_b")
+        .expect("commit conflict");
+    assert!(matches!(
+        manager.merge_commit_into_branch(branch, &conflict_commit),
+        Err(SwarmError::Git(_))
+    ));
+    let remaining_merge_wts: Vec<_> = fs::read_dir(tmp.path.join(".worktrees"))
+        .expect("read .worktrees")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("wt-merge-"))
+        .collect();
+    assert!(
+        remaining_merge_wts.is_empty(),
+        "failed merge must clean up temporary merge worktree"
+    );
+
+    wt_conflict.cleanup().expect("cleanup conflict");
+    wt_b.cleanup().expect("cleanup b");
+    wt_c.cleanup().expect("cleanup c");
+    wt_d.cleanup().expect("cleanup d");
+
+    // prepare_task_worktree falls back cleanly to HEAD when no integration branch is configured.
+    let wt_fallback =
+        prepare_task_worktree(&manager, "task_fallback", &[], None, || Ok(Vec::new()))
+            .expect("fallback worktree");
+    assert_eq!(wt_fallback.base_commit_hash(), initial_head);
+    wt_fallback.cleanup().expect("cleanup fallback");
+}
+
+#[test]
 fn mock_and_command_executors_work_and_report_failures() {
     let tmp = TempTestDir::new("executor");
     init_test_git_repo(&tmp.path);
@@ -260,6 +387,7 @@ fn mock_and_command_executors_work_and_report_failures() {
             kind: BoardPostKind::Handoff,
             payload_hash: [2u8; 32],
         }],
+        parent_handoff_blobs: vec![b"handoff:task=task_prev".to_vec()],
     };
 
     let mock_exec = MockWorkerExecutor::new();
@@ -357,6 +485,8 @@ fn rpc_helpers_cover_cas_retry_skip_reject_exhaust_and_keys() {
             phase: WorkflowPhase::AutonomousExecution,
             height: 4,
             tip_hash: [0xaa; 32],
+            genesis_block_hash: Some([0x12; 32]),
+            blueprint_manifest_hash: Some([0x34; 32]),
             tasks: Vec::new(),
             swarm_board: Vec::new(),
             frozen_spec_manifest: Vec::new(),
@@ -481,6 +611,8 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
         phase: WorkflowPhase::AutonomousExecution,
         height: 10,
         tip_hash: [1u8; 32],
+        genesis_block_hash: Some([0xab; 32]),
+        blueprint_manifest_hash: Some([0xcd; 32]),
         tasks: vec![
             TaskState {
                 id: "t_expired".to_string(),
@@ -489,6 +621,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
                 status: TaskStatus::Locked,
                 locked_by: Some([9u8; 16]),
                 lease_until_ns: Some(1_000),
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 0,
             },
@@ -499,6 +632,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
                 status: TaskStatus::Ready,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 3,
             },
@@ -509,6 +643,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
                 status: TaskStatus::Ready,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 4,
             },
@@ -519,6 +654,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
                 status: TaskStatus::Ready,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 6,
             },
@@ -529,6 +665,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
                 status: TaskStatus::Completed,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 10,
             },
@@ -580,6 +717,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
         status: TaskStatus::Completed,
         locked_by: None,
         lease_until_ns: None,
+        pending_base_commit: None,
         pending_commit: None,
         retry_count: 0,
     });
@@ -651,6 +789,7 @@ fn plan_coordinator_actions_covers_lease_escalation_and_split() {
         2_000,
         &Tx::ProofCandidate {
             task_id: "t_expired".to_string(),
+            base_commit_hash: "000".to_string(),
             git_commit_hash: "abc".to_string(),
         },
         3,
@@ -748,6 +887,7 @@ fn coordinator_live_lease_expire_escalation_and_split_preserve_frozen_specs() {
             now + 1,
             Tx::ProofCandidate {
                 task_id: "task_retry".to_string(),
+                base_commit_hash: "0000000000000000000000000000000000000000".to_string(),
                 git_commit_hash: commit.clone(),
             },
         );
@@ -795,6 +935,7 @@ fn coordinator_live_lease_expire_escalation_and_split_preserve_frozen_specs() {
             now + 1,
             Tx::ProofCandidate {
                 task_id: "task_retry".to_string(),
+                base_commit_hash: "0000000000000000000000000000000000000000".to_string(),
                 git_commit_hash: commit.clone(),
             },
         );
@@ -868,6 +1009,33 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
     ));
     assert!(is_post_execution_phase(WorkflowPhase::Sealed));
 
+    assert_eq!(integration_branch_name(None), None);
+    assert_eq!(
+        integration_branch_name(Some([0xab; 32])),
+        Some("swarm/abababababab".to_string())
+    );
+
+    let dummy_key = key_from_seed(77);
+    let verified_block = sign_block(
+        &dummy_key,
+        5,
+        [0u8; 32],
+        100,
+        Tx::ProofVerified {
+            task_id: "t_p1".to_string(),
+            git_commit_hash: "1111111111111111111111111111111111111111".to_string(),
+            artifact_hash: [0x22; 32],
+        },
+    )
+    .expect("sign verified block");
+    assert_eq!(
+        collect_verified_parent_commits(
+            &["t_p1".to_string(), "t_p2".to_string()],
+            &[verified_block]
+        ),
+        vec!["1111111111111111111111111111111111111111".to_string()]
+    );
+
     let task = TaskState {
         id: "t_child".to_string(),
         target_module: "m".to_string(),
@@ -875,6 +1043,7 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
         status: TaskStatus::Ready,
         locked_by: None,
         lease_until_ns: None,
+        pending_base_commit: None,
         pending_commit: None,
         retry_count: 0,
     };
@@ -927,7 +1096,7 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
         Err(SwarmError::CliArgs(_))
     ));
 
-    // 4 workers race on 2 independent tasks; oracle approves each PendingVerification.
+    // 4 workers race on 2 independent tasks + 1 dependent child; oracle approves each PendingVerification.
     let tasks = vec![
         TaskNode {
             id: "race_1".to_string(),
@@ -938,6 +1107,11 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
             id: "race_2".to_string(),
             target_module: "m2".to_string(),
             depends_on: Vec::new(),
+        },
+        TaskNode {
+            id: "race_join".to_string(),
+            target_module: "m3".to_string(),
+            depends_on: vec!["race_1".to_string(), "race_2".to_string()],
         },
     ];
     let (server, client) =
@@ -953,8 +1127,10 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
     let pool =
         WorkerPool::spawn(pool_cfg, Arc::new(MockWorkerExecutor::new())).expect("spawn pool");
 
-    // Approve candidates as they arrive until phase transitions to AwaitingExternalVerification.
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    // Approve candidates as they arrive (rejecting race_1's first attempt to verify retry + no premature merge)
+    // until phase transitions to AwaitingExternalVerification.
+    let mut rejected_race_1_once = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(45);
     loop {
         assert!(
             std::time::Instant::now() < deadline,
@@ -968,18 +1144,22 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
             if task.status == TaskStatus::PendingVerification {
                 if let Some(commit) = task.pending_commit {
                     let now = current_timestamp_ns().expect("clock");
-                    let block = sign_block(
-                        oracle,
-                        snap.height,
-                        snap.tip_hash,
-                        now,
+                    let tx = if task.id == "race_1" && !rejected_race_1_once {
+                        rejected_race_1_once = true;
+                        Tx::ProofRejected {
+                            task_id: task.id,
+                            git_commit_hash: commit,
+                            error_log_hash: [0xee; 32],
+                        }
+                    } else {
                         Tx::ProofVerified {
                             task_id: task.id,
                             git_commit_hash: commit,
                             artifact_hash: [0x55; 32],
-                        },
-                    )
-                    .expect("sign verify");
+                        }
+                    };
+                    let block = sign_block(oracle, snap.height, snap.tip_hash, now, tx)
+                        .expect("sign oracle verdict");
                     let _ = client.propose_block(snap.tip_hash, block);
                     break;
                 }
@@ -990,7 +1170,7 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
 
     pool.wait().await.expect("workers exit cleanly");
 
-    // Verify zero double-locks in committed block log.
+    // Verify expected lock counts in committed block log (race_1 retried once after ProofRejected).
     let blocks = client.get_blocks(0).expect("get blocks");
     let mut lock_count = std::collections::BTreeMap::<String, usize>::new();
     for block in &blocks {
@@ -998,12 +1178,14 @@ async fn worker_pool_handles_cas_contention_and_helpers() {
             *lock_count.entry(task_id.clone()).or_default() += 1;
         }
     }
-    assert_eq!(lock_count.get("race_1"), Some(&1));
+    assert_eq!(lock_count.get("race_1"), Some(&2));
     assert_eq!(lock_count.get("race_2"), Some(&1));
+    assert_eq!(lock_count.get("race_join"), Some(&1));
 
     // Verify worktrees were cleaned up.
     assert!(!tmp.path.join(".worktrees/wt-race_1").exists());
     assert!(!tmp.path.join(".worktrees/wt-race_2").exists());
+    assert!(!tmp.path.join(".worktrees/wt-race_join").exists());
 
     server.shutdown().expect("shutdown server");
 }
@@ -1106,8 +1288,12 @@ fn cli_parsing_and_run_with_args_lifecycle() {
     };
     assert!(matches!(err, SwarmError::CliArgs(_)));
 
-    // Missing required flags fails cleanly in run_with_args.
+    // --help exits cleanly with SUCCESS; missing required flags fails cleanly in run_with_args.
     let stop = AtomicBool::new(true);
+    assert_eq!(
+        run_with_args(["swarm-runtime", "--help"], &stop),
+        ExitCode::SUCCESS
+    );
     assert_eq!(run_with_args(["swarm-runtime"], &stop), ExitCode::FAILURE);
 
     // Invalid tip_addr fails cleanly when starting Coordinator.
@@ -1222,9 +1408,11 @@ fn cli_parsing_and_run_with_args_lifecycle() {
     let pre_server = SequencerServer::start(SequencerConfig {
         ledger_path: tmp.path.join("pre.ledger"),
         meta_ledger_path: tmp.path.join("pre-meta.ledger"),
+        blobs_dir: None,
         human_root_pubkey: keys.human.verifying_key().to_bytes(),
         propose_addr: pre_propose.clone(),
         tip_addr: pre_tip.clone(),
+        max_clock_skew_ns: None,
     })
     .expect("start pre-exec server");
 

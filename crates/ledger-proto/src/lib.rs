@@ -11,14 +11,14 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub use ed25519_dalek::SigningKey;
 
 pub use crypto::{
-    agent_uuid_from_pubkey, block_hash, decode_block, encode_block, sign_block, signing_digest,
-    verify_block_signature,
+    agent_uuid_from_pubkey, block_hash, decode_block, decode_versioned_block, encode_block,
+    encode_versioned_block, sign_block, signing_digest, verify_block_signature,
 };
 pub use error::ProtoError;
-pub use framing::{FrameReader, FrameWriter};
+pub use framing::{FrameReader, FrameWriter, RecoveryReport};
 pub use types::{
     AgentRole, AgentUuid, Block, BlockHeader, BoardPostKind, FileHash, Hash32, PubKey32,
-    Signature64, TaskId, TaskNode, Tx, GENESIS_PREV_HASH,
+    Signature64, TaskId, TaskNode, Tx, VersionedBlock, GENESIS_PREV_HASH,
 };
 
 #[cfg(test)]
@@ -48,6 +48,15 @@ mod tests {
 
     impl Drop for TempLedgerPath {
         fn drop(&mut self) {
+            if let Ok(meta) = fs::metadata(&self.path) {
+                let mut perms = meta.permissions();
+                if perms.readonly() {
+                    // Required on Windows so fs::remove_file can delete read-only test fixtures.
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    perms.set_readonly(false);
+                    let _ = fs::set_permissions(&self.path, perms);
+                }
+            }
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -71,6 +80,9 @@ mod tests {
             Tx::BlueprintValidated {
                 draft_spec_manifest_hash: sample_hash(5),
                 audit_report_hash: sample_hash(6),
+            },
+            Tx::BlueprintRejected {
+                audit_report_hash: sample_hash(15),
             },
             Tx::BlueprintConfirmed {
                 frozen_spec_manifest: vec![
@@ -102,6 +114,10 @@ mod tests {
                 final_commit_hash: "deadbeef1234567890".to_string(),
                 test_report_hash: sample_hash(9),
             },
+            Tx::WorkRejected {
+                test_report_hash: sample_hash(16),
+                reopen_tasks: vec!["task-a".to_string(), "task-b".to_string()],
+            },
             Tx::BlueprintSealed {
                 final_tip_hash: sample_hash(10),
             },
@@ -129,6 +145,7 @@ mod tests {
             },
             Tx::ProofCandidate {
                 task_id: "task-a".to_string(),
+                base_commit_hash: "1111222233334444".to_string(),
                 git_commit_hash: "cafebabe01234567".to_string(),
             },
             Tx::ProofVerified {
@@ -473,5 +490,184 @@ mod tests {
             FrameReader::read_all_and_recover(&missing.path),
             Err(ProtoError::Io(_))
         ));
+    }
+
+    #[test]
+    fn versioned_block_roundtrip_accessors_and_error_paths() {
+        let key = key_from_seed(55);
+        let block = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            42_000,
+            Tx::BlueprintRejected {
+                audit_report_hash: sample_hash(77),
+            },
+        )
+        .expect("sign block");
+
+        let wrapped = VersionedBlock::V1(block.clone());
+        assert_eq!(wrapped.as_block(), &block);
+
+        let mut encoded = encode_versioned_block(&wrapped).expect("encode versioned");
+        let decoded = decode_versioned_block(&encoded).expect("decode versioned");
+        assert_eq!(decoded, wrapped);
+        assert_eq!(decoded.into_block(), block);
+
+        // Truncated bytes fail to decode
+        assert!(matches!(
+            decode_versioned_block(&encoded[..encoded.len() - 4]),
+            Err(ProtoError::Decode(_))
+        ));
+
+        // Trailing bytes rejected
+        encoded.push(0xff);
+        assert!(matches!(
+            decode_versioned_block(&encoded),
+            Err(ProtoError::TrailingBytes { remaining: 1 })
+        ));
+    }
+
+    #[test]
+    fn framing_reads_legacy_unversioned_and_versioned_frames_together() {
+        let tmp = TempLedgerPath::new("legacy-fallback");
+        let key = key_from_seed(66);
+
+        let b0 = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            100,
+            Tx::ProofCandidate {
+                task_id: "t0".to_string(),
+                base_commit_hash: "base0000".to_string(),
+                git_commit_hash: "head0000".to_string(),
+            },
+        )
+        .expect("sign b0");
+        let h0 = block_hash(&b0).expect("hash b0");
+        let b1 = sign_block(
+            &key,
+            1,
+            h0,
+            200,
+            Tx::WorkRejected {
+                test_report_hash: sample_hash(88),
+                reopen_tasks: vec!["t0".to_string()],
+            },
+        )
+        .expect("sign b1");
+
+        let h1 = block_hash(&b1).expect("hash b1");
+        let b2 = sign_block(
+            &key,
+            2,
+            h1,
+            300,
+            Tx::BlueprintRejected {
+                audit_report_hash: sample_hash(89),
+            },
+        )
+        .expect("sign b2");
+
+        // Write b0 (height 0, starts with 0x00) and b1 (height 1, starts with 0x01) as legacy raw frames
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp.path)
+                .expect("create legacy file");
+            for legacy in [&b0, &b1] {
+                let raw_payload = encode_block(legacy).expect("encode raw legacy block");
+                let crc = crc32fast::hash(&raw_payload);
+                f.write_all(&(raw_payload.len() as u32).to_le_bytes())
+                    .expect("write len");
+                f.write_all(&crc.to_le_bytes()).expect("write crc");
+                f.write_all(&raw_payload).expect("write raw payload");
+            }
+        }
+
+        // Append b2 via FrameWriter (writes VersionedBlock::V1)
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        writer.append_block(&b2).expect("append b2");
+        drop(writer);
+
+        let report = FrameReader::read_all_with_report(&tmp.path).expect("read mixed frames");
+        assert_eq!(
+            report,
+            RecoveryReport {
+                blocks: vec![b0, b1, b2],
+                truncated_tail_bytes: 0,
+                truncation_deferred: false,
+            }
+        );
+    }
+
+    #[test]
+    fn read_all_with_report_handles_clean_truncation_and_permission_denied_fallback() {
+        let tmp = TempLedgerPath::new("recovery-report");
+        let key = key_from_seed(77);
+
+        let b0 = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            500,
+            Tx::LeaseExpire {
+                task_id: "task-r".to_string(),
+            },
+        )
+        .expect("sign b0");
+
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        writer.append_block(&b0).expect("append b0");
+        drop(writer);
+
+        let valid_len = fs::metadata(&tmp.path).expect("metadata").len();
+
+        // Clean EOF truncation reports exact truncated byte count and truncation_deferred = false
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&tmp.path)
+                .expect("open append");
+            f.write_all(&[0xaa, 0xbb, 0xcc, 0xdd]).expect("write tail");
+        }
+        let report = FrameReader::read_all_with_report(&tmp.path).expect("clean truncate report");
+        assert_eq!(report.blocks, vec![b0.clone()]);
+        assert_eq!(report.truncated_tail_bytes, 4);
+        assert!(!report.truncation_deferred);
+        assert_eq!(fs::metadata(&tmp.path).expect("metadata").len(), valid_len);
+
+        // Append another partial frame, then mark file read-only to simulate PermissionDenied (chattr +a)
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&tmp.path)
+                .expect("open append");
+            f.write_all(&64u32.to_le_bytes()).expect("write len");
+            f.write_all(&0xdead_beefu32.to_le_bytes())
+                .expect("write crc");
+            f.write_all(&[0x11; 6]).expect("write partial payload");
+        }
+        let tail_len = 8 + 6;
+        let pre_readonly_len = fs::metadata(&tmp.path).expect("metadata").len();
+        assert_eq!(pre_readonly_len, valid_len + tail_len);
+
+        let mut perms = fs::metadata(&tmp.path).expect("metadata").permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&tmp.path, perms).expect("set readonly");
+
+        let deferred = FrameReader::read_all_with_report(&tmp.path)
+            .expect("permission denied must defer truncation cleanly");
+        assert_eq!(deferred.blocks, vec![b0]);
+        assert_eq!(deferred.truncated_tail_bytes, tail_len);
+        assert!(deferred.truncation_deferred);
+        assert_eq!(
+            fs::metadata(&tmp.path).expect("metadata").len(),
+            pre_readonly_len,
+            "deferred truncation must leave file length untouched"
+        );
     }
 }

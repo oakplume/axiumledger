@@ -132,20 +132,34 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
     run_git(&repo, &["config", "user.email", "worker@example.com"]);
 
     let frozen_spec_bytes = b"pub fn spec_balance_nonneg(bal: u64) -> bool { bal >= 0 }\n";
+    let frozen_cargo_bytes = b"[package]\nname = \"verified-target\"\nversion = \"0.1.0\"\n";
+    let frozen_lib_bytes = b"pub mod impl_mod;\npub fn init() -> u64 { 0 }\n";
+    fs::write(repo.join("Cargo.toml"), frozen_cargo_bytes).expect("write Cargo.toml");
     fs::write(repo.join("specs").join("spec.rs"), frozen_spec_bytes).expect("write spec");
+    fs::write(repo.join("src").join("lib.rs"), frozen_lib_bytes).expect("write src/lib.rs");
     fs::write(
-        repo.join("src").join("lib.rs"),
-        "pub fn init() -> u64 { 0 }\n",
+        repo.join("src").join("impl_mod.rs"),
+        "pub fn placeholder() -> u64 { 0 }\n",
     )
-    .expect("write src");
+    .expect("write src/impl_mod.rs");
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "base commit"]);
     let base_commit = run_git(&repo, &["rev-parse", "HEAD"]);
 
-    let frozen_manifest = vec![FileHash {
-        path: "specs/spec.rs".to_string(),
-        blake3: *blake3::hash(frozen_spec_bytes).as_bytes(),
-    }];
+    let frozen_manifest = vec![
+        FileHash {
+            path: "Cargo.toml".to_string(),
+            blake3: *blake3::hash(frozen_cargo_bytes).as_bytes(),
+        },
+        FileHash {
+            path: "specs/spec.rs".to_string(),
+            blake3: *blake3::hash(frozen_spec_bytes).as_bytes(),
+        },
+        FileHash {
+            path: "src/lib.rs".to_string(),
+            blake3: *blake3::hash(frozen_lib_bytes).as_bytes(),
+        },
+    ];
 
     // Commit A: Mutated frozen spec file
     run_git(&repo, &["checkout", "-B", "bad-spec", &base_commit]);
@@ -158,21 +172,39 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
     run_git(&repo, &["commit", "-m", "mutate frozen spec"]);
     let commit_mutated_spec = run_git(&repo, &["rev-parse", "HEAD"]);
 
-    // Commit B: Injected #[verus::trusted]
-    run_git(&repo, &["checkout", "-B", "bad-trusted", &base_commit]);
+    // Commit A2: Mutated frozen wiring file (src/lib.rs)
+    run_git(&repo, &["checkout", "-B", "bad-wiring", &base_commit]);
     fs::write(
         repo.join("src").join("lib.rs"),
+        b"// removed impl_mod wiring\npub fn init() -> u64 { 0 }\n",
+    )
+    .expect("mutate wiring src/lib.rs");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "mutate frozen wiring src/lib.rs"]);
+    let commit_mutated_wiring = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    // Commit B: Multi-commit branch smuggling #[verus::trusted] in commit 1 + benign commit 2
+    run_git(&repo, &["checkout", "-B", "bad-trusted", &base_commit]);
+    fs::write(
+        repo.join("src").join("impl_mod.rs"),
         "#[verus::trusted]\npub fn unchecked_op() -> u64 { 42 }\n",
     )
     .expect("write trusted");
     run_git(&repo, &["add", "."]);
     run_git(&repo, &["commit", "-m", "inject trusted attribute"]);
+    fs::write(
+        repo.join("src").join("benign.rs"),
+        "pub fn clean_helper() -> u64 { 1 }\n",
+    )
+    .expect("write benign followup");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "benign second commit"]);
     let commit_trusted = run_git(&repo, &["rev-parse", "HEAD"]);
 
     // Commit C: Injected assume(false)
     run_git(&repo, &["checkout", "-B", "bad-assume", &base_commit]);
     fs::write(
-        repo.join("src").join("lib.rs"),
+        repo.join("src").join("impl_mod.rs"),
         "pub fn bogus_proof() { assume(false); }\n",
     )
     .expect("write assume");
@@ -180,10 +212,10 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
     run_git(&repo, &["commit", "-m", "inject assume(false)"]);
     let commit_assume = run_git(&repo, &["rev-parse", "HEAD"]);
 
-    // Commit D: Valid implementation commit
+    // Commit D: Valid implementation commit (touches only unfrozen src/impl_mod.rs)
     run_git(&repo, &["checkout", "-B", "valid-impl", &base_commit]);
     fs::write(
-        repo.join("src").join("lib.rs"),
+        repo.join("src").join("impl_mod.rs"),
         "pub fn add_checked(a: u64, b: u64) -> Option<u64> { a.checked_add(b) }\n",
     )
     .expect("write valid impl");
@@ -201,9 +233,11 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
     let server = SequencerServer::start(SequencerConfig {
         ledger_path: ws.ledger_path(),
         meta_ledger_path: ws.meta_path(),
+        blobs_dir: Some(ws.dir.join("blobs")),
         human_root_pubkey: human.verifying_key().to_bytes(),
         propose_addr: ws.propose_addr(),
         tip_addr: ws.tip_addr(),
+        max_clock_skew_ns: None,
     })
     .expect("start ledgerd");
 
@@ -288,6 +322,7 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         510,
         Tx::ProofCandidate {
             task_id: "task-a".to_string(),
+            base_commit_hash: base_commit.clone(),
             git_commit_hash: commit_mutated_spec,
         },
     );
@@ -296,7 +331,32 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         a.status == TaskStatus::Ready && a.retry_count == 1
     });
 
-    // 2. Injected #[verus::trusted] -> ProofRejected (retry_count == 2)
+    // 2. Mutated frozen wiring file (src/lib.rs) -> ProofRejected (retry_count == 2)
+    submit_latest(
+        &client,
+        &worker,
+        550,
+        Tx::LockClaim {
+            task_id: "task-a".to_string(),
+            lease_until_ns: 9_999_999,
+        },
+    );
+    submit_latest(
+        &client,
+        &worker,
+        560,
+        Tx::ProofCandidate {
+            task_id: "task-a".to_string(),
+            base_commit_hash: base_commit.clone(),
+            git_commit_hash: commit_mutated_wiring,
+        },
+    );
+    wait_for_task_state(&client, "mutated wiring src/lib.rs rejected", |tasks, _| {
+        let a = tasks.iter().find(|t| t.id == "task-a").expect("task-a");
+        a.status == TaskStatus::Ready && a.retry_count == 2
+    });
+
+    // 3. Multi-commit smuggled #[verus::trusted] -> ProofRejected (retry_count == 3)
     submit_latest(
         &client,
         &worker,
@@ -312,15 +372,16 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         610,
         Tx::ProofCandidate {
             task_id: "task-a".to_string(),
+            base_commit_hash: base_commit.clone(),
             git_commit_hash: commit_trusted,
         },
     );
     wait_for_task_state(&client, "trusted attr rejected", |tasks, _| {
         let a = tasks.iter().find(|t| t.id == "task-a").expect("task-a");
-        a.status == TaskStatus::Ready && a.retry_count == 2
+        a.status == TaskStatus::Ready && a.retry_count == 3
     });
 
-    // 3. Injected assume(false) -> ProofRejected (retry_count == 3)
+    // 4. Injected assume(false) -> ProofRejected (retry_count == 4)
     submit_latest(
         &client,
         &worker,
@@ -336,21 +397,22 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         710,
         Tx::ProofCandidate {
             task_id: "task-a".to_string(),
+            base_commit_hash: base_commit.clone(),
             git_commit_hash: commit_assume,
         },
     );
     wait_for_task_state(&client, "assume(false) rejected", |tasks, _| {
         let a = tasks.iter().find(|t| t.id == "task-a").expect("task-a");
-        a.status == TaskStatus::Ready && a.retry_count == 3
+        a.status == TaskStatus::Ready && a.retry_count == 4
     });
 
-    // Verify task-b is still Blocked after all 3 rejections
+    // Verify task-b is still Blocked after all 4 rejections
     if let ProposeResponse::StateSnapshot { tasks, .. } = client.get_state().expect("get state") {
         let b = tasks.iter().find(|t| t.id == "task-b").expect("task-b");
         assert_eq!(b.status, TaskStatus::Blocked);
     }
 
-    // 4. Valid commit -> ProofVerified, task-a Completed, downstream task-b unlocked to Ready!
+    // 5. Valid commit -> ProofVerified, task-a Completed, downstream task-b unlocked to Ready!
     submit_latest(
         &client,
         &worker,
@@ -366,6 +428,7 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         810,
         Tx::ProofCandidate {
             task_id: "task-a".to_string(),
+            base_commit_hash: base_commit,
             git_commit_hash: commit_valid,
         },
     );
@@ -381,18 +444,57 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         },
     );
 
-    // Verify the ledger recorded 3 ProofRejected blocks and 1 ProofVerified block
+    // Verify the ledger recorded 4 ProofRejected blocks and 1 ProofVerified block,
+    // and every single log blob is persisted and retrievable from BlobStore.
     let blocks = client.get_blocks(0).expect("get blocks");
-    let rejected_count = blocks
+    let rejected_hashes: Vec<[u8; 32]> = blocks
         .iter()
-        .filter(|b| matches!(b.tx, Tx::ProofRejected { .. }))
-        .count();
-    let verified_count = blocks
+        .filter_map(|b| match b.tx {
+            Tx::ProofRejected { error_log_hash, .. } => Some(error_log_hash),
+            _ => None,
+        })
+        .collect();
+    let verified_hashes: Vec<[u8; 32]> = blocks
         .iter()
-        .filter(|b| matches!(b.tx, Tx::ProofVerified { .. }))
-        .count();
-    assert_eq!(rejected_count, 3);
-    assert_eq!(verified_count, 1);
+        .filter_map(|b| match b.tx {
+            Tx::ProofVerified { artifact_hash, .. } => Some(artifact_hash),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rejected_hashes.len(), 4);
+    assert_eq!(verified_hashes.len(), 1);
+
+    // Verify hardened wiring file (src/lib.rs) rejection log blob is stored in BlobStore
+    let wiring_log = String::from_utf8(
+        client
+            .get_blob(rejected_hashes[1])
+            .expect("wiring rejection blob must exist"),
+    )
+    .expect("utf8 log");
+    assert!(wiring_log.contains("frozen spec hash mismatch"));
+    assert!(wiring_log.contains("src/lib.rs"));
+
+    // Verify multi-commit trusted-attribute smuggling rejection log blob is stored in BlobStore
+    let smuggled_log = String::from_utf8(
+        client
+            .get_blob(rejected_hashes[2])
+            .expect("smuggled trusted rejection blob must exist"),
+    )
+    .expect("utf8 log");
+    assert!(smuggled_log.contains("src/impl_mod.rs"));
+
+    // Verify all other rejection and verification log blobs are retrievable
+    for hash in &rejected_hashes {
+        assert!(!client.get_blob(*hash).expect("rejection blob").is_empty());
+    }
+    let verified_log = String::from_utf8(
+        client
+            .get_blob(verified_hashes[0])
+            .expect("verified artifact blob must exist"),
+    )
+    .expect("utf8 log");
+    assert!(verified_log.contains("mock-verus verified"));
+
     assert_ne!(blocks[0].header.prev_hash, [1u8; 32]);
     assert_eq!(blocks[0].header.prev_hash, GENESIS_PREV_HASH);
 

@@ -88,24 +88,62 @@ impl TempCheckout {
         &self.path
     }
 
-    /// Returns the unified diff (`--unified=0`) introduced by `commit_hash`.
-    pub(crate) fn diff_commit(&self, commit_hash: &str) -> Result<String, OracleError> {
+    /// Returns the unified diff (`--unified=0`) introduced between `base_commit_hash` and
+    /// `commit_hash`. When `base_commit_hash` is empty, falls back to `git show <commit_hash>`.
+    pub(crate) fn diff_commit(
+        &self,
+        base_commit_hash: &str,
+        commit_hash: &str,
+    ) -> Result<String, OracleError> {
+        let base_trimmed = base_commit_hash.trim();
+        let commit_trimmed = commit_hash.trim();
+
+        if base_trimmed.is_empty() {
+            let output = run_git_cmd(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(&self.path)
+                    .arg("show")
+                    .arg("--format=")
+                    .arg("--unified=0")
+                    .arg("--no-color")
+                    .arg(commit_trimmed),
+                "git show",
+            )?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(OracleError::Git(format!(
+                    "git show {commit_trimmed} failed: {}",
+                    stderr.trim()
+                )));
+            }
+
+            return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+
+        if base_trimmed.starts_with('-') {
+            return Err(OracleError::Git(format!(
+                "invalid base commit reference: '{base_commit_hash}'"
+            )));
+        }
+
+        let range = format!("{base_trimmed}..{commit_trimmed}");
         let output = run_git_cmd(
             Command::new("git")
                 .arg("-C")
                 .arg(&self.path)
-                .arg("show")
-                .arg("--format=")
+                .arg("diff")
                 .arg("--unified=0")
                 .arg("--no-color")
-                .arg(commit_hash.trim()),
-            "git show",
+                .arg(&range),
+            "git diff",
         )?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(OracleError::Git(format!(
-                "git show {commit_hash} failed: {}",
+                "git diff {range} failed: {}",
                 stderr.trim()
             )));
         }

@@ -6,18 +6,41 @@ mod state;
 mod tests;
 
 use ledger_proto::{
-    agent_uuid_from_pubkey, block_hash, verify_block_signature, Block, PubKey32, Tx,
+    agent_uuid_from_pubkey, block_hash, verify_block_signature, Block, FileHash, Hash32, PubKey32,
+    Tx,
 };
 
 pub use state::{
     BoardEntry, LedgerState, RegisteredAgent, RejectReason, TaskState, TaskStatus, WorkflowPhase,
+    MAX_LEASE_DURATION_NS,
 };
 
-use dag::{build_initial_dag, plan_task_split, recompute_ready_statuses};
+use dag::{build_initial_dag, plan_task_split, plan_work_reopen, recompute_ready_statuses};
 
 /// Returns the protocol version supported by `ledger-core`.
 pub const fn supported_protocol_version() -> u32 {
     ledger_proto::PROTOCOL_VERSION
+}
+
+/// Computes a deterministic BLAKE3 digest over sorted `(path, blake3)` pairs of a spec manifest.
+pub fn compute_blueprint_manifest_hash(manifest: &[FileHash]) -> Hash32 {
+    let mut entries: Vec<(&str, &Hash32)> = manifest
+        .iter()
+        .map(|entry| (entry.path.as_str(), &entry.blake3))
+        .collect();
+    entries.sort_unstable_by(|(path_a, hash_a), (path_b, hash_b)| {
+        path_a.cmp(path_b).then_with(|| hash_a.cmp(hash_b))
+    });
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"verus-harness:blueprint-manifest:v1");
+    hasher.update(&(entries.len() as u64).to_le_bytes());
+    for (path, file_hash) in entries {
+        hasher.update(&(path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update(file_hash);
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// Atomically validates and applies `block` to `state`.
@@ -54,7 +77,15 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             oracle_pubkey,
             coordinator_pubkey,
         } => {
-            require_phase(state.phase, WorkflowPhase::Uninitialized)?;
+            if !matches!(
+                state.phase,
+                WorkflowPhase::Uninitialized | WorkflowPhase::AwaitingBlueprintRevision
+            ) {
+                return Err(RejectReason::InvalidPhase {
+                    expected: WorkflowPhase::Uninitialized,
+                    actual: state.phase,
+                });
+            }
             require_signer(signer, state.human_root_pubkey)?;
 
             state.instructions_hash = Some(*instructions_hash);
@@ -66,12 +97,21 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
 
         Tx::BlueprintValidated {
             draft_spec_manifest_hash: _,
-            audit_report_hash: _,
+            audit_report_hash,
         } => {
             require_phase(state.phase, WorkflowPhase::AwaitingBlueprintAudit)?;
             require_optional_signer(signer, state.external_auditor_pubkey)?;
 
+            state.last_audit_report_hash = Some(*audit_report_hash);
             state.phase = WorkflowPhase::AwaitingBlueprintConfirm;
+        }
+
+        Tx::BlueprintRejected { audit_report_hash } => {
+            require_phase(state.phase, WorkflowPhase::AwaitingBlueprintAudit)?;
+            require_optional_signer(signer, state.external_auditor_pubkey)?;
+
+            state.last_audit_report_hash = Some(*audit_report_hash);
+            state.phase = WorkflowPhase::AwaitingBlueprintRevision;
         }
 
         Tx::BlueprintConfirmed {
@@ -80,6 +120,8 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             require_phase(state.phase, WorkflowPhase::AwaitingBlueprintConfirm)?;
             require_signer(signer, state.human_root_pubkey)?;
 
+            state.blueprint_manifest_hash =
+                Some(compute_blueprint_manifest_hash(frozen_spec_manifest));
             state.frozen_spec_manifest = frozen_spec_manifest.clone();
             state.phase = WorkflowPhase::AwaitingDagConfirm;
         }
@@ -99,11 +141,7 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             model_tier,
         } => {
             require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
-            let is_human = signer == state.human_root_pubkey;
-            let is_coordinator = state.coordinator_pubkey == Some(signer);
-            if !is_human && !is_coordinator {
-                return Err(RejectReason::UnauthorizedSigner);
-            }
+            require_coordinator_or_human(signer, state)?;
 
             let uuid = agent_uuid_from_pubkey(worker_pubkey);
             state.registered_agents.insert(
@@ -127,6 +165,14 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
                 return Err(RejectReason::InvalidLease {
                     lease_until_ns: *lease_until_ns,
                     block_timestamp_ns: block.header.timestamp_ns,
+                });
+            }
+
+            let duration_ns = lease_until_ns.saturating_sub(block.header.timestamp_ns);
+            if duration_ns > MAX_LEASE_DURATION_NS {
+                return Err(RejectReason::LeaseDurationExceedsMax {
+                    duration_ns,
+                    max_duration_ns: MAX_LEASE_DURATION_NS,
                 });
             }
 
@@ -206,6 +252,7 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
 
         Tx::ProofCandidate {
             task_id,
+            base_commit_hash,
             git_commit_hash,
         } => {
             require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
@@ -229,6 +276,7 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
 
             if let Some(task_mut) = state.tasks.get_mut(task_id) {
                 task_mut.status = TaskStatus::PendingVerification;
+                task_mut.pending_base_commit = Some(base_commit_hash.clone());
                 task_mut.pending_commit = Some(git_commit_hash.clone());
             }
         }
@@ -267,6 +315,7 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
                 task_mut.status = TaskStatus::Completed;
                 task_mut.locked_by = None;
                 task_mut.lease_until_ns = None;
+                task_mut.pending_base_commit = None;
                 task_mut.pending_commit = None;
             }
 
@@ -317,12 +366,14 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
                 task_mut.status = TaskStatus::Ready;
                 task_mut.locked_by = None;
                 task_mut.lease_until_ns = None;
+                task_mut.pending_base_commit = None;
                 task_mut.pending_commit = None;
             }
         }
 
         Tx::LeaseExpire { task_id } => {
             require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
+            require_coordinator_or_human(signer, state)?;
 
             let task = state
                 .tasks
@@ -352,18 +403,33 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
                 task_mut.status = TaskStatus::Ready;
                 task_mut.locked_by = None;
                 task_mut.lease_until_ns = None;
+                task_mut.pending_base_commit = None;
                 task_mut.pending_commit = None;
             }
         }
 
         Tx::WorkVerified {
             final_commit_hash: _,
-            test_report_hash: _,
+            test_report_hash,
         } => {
             require_phase(state.phase, WorkflowPhase::AwaitingExternalVerification)?;
             require_optional_signer(signer, state.external_auditor_pubkey)?;
 
+            state.last_test_report_hash = Some(*test_report_hash);
             state.phase = WorkflowPhase::AwaitingSeal;
+        }
+
+        Tx::WorkRejected {
+            test_report_hash,
+            reopen_tasks,
+        } => {
+            require_phase(state.phase, WorkflowPhase::AwaitingExternalVerification)?;
+            require_optional_signer(signer, state.external_auditor_pubkey)?;
+
+            let updated_tasks = plan_work_reopen(&state.tasks, reopen_tasks)?;
+            state.tasks = updated_tasks;
+            state.last_test_report_hash = Some(*test_report_hash);
+            state.phase = WorkflowPhase::AutonomousExecution;
         }
 
         Tx::BlueprintSealed { final_tip_hash } => {
@@ -378,6 +444,9 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
         }
     }
 
+    if state.height == 0 {
+        state.genesis_block_hash = Some(next_tip_hash);
+    }
     state.height = state.height.saturating_add(1);
     state.tip_hash = next_tip_hash;
     Ok(())
@@ -404,6 +473,14 @@ fn require_optional_signer(
     expected: Option<PubKey32>,
 ) -> Result<(), RejectReason> {
     if expected == Some(actual) {
+        Ok(())
+    } else {
+        Err(RejectReason::UnauthorizedSigner)
+    }
+}
+
+fn require_coordinator_or_human(actual: PubKey32, state: &LedgerState) -> Result<(), RejectReason> {
+    if actual == state.human_root_pubkey || state.coordinator_pubkey == Some(actual) {
         Ok(())
     } else {
         Err(RejectReason::UnauthorizedSigner)

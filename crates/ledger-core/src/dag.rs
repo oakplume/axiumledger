@@ -43,6 +43,7 @@ pub(crate) fn build_initial_dag(
                 status,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 0,
             },
@@ -167,6 +168,7 @@ pub(crate) fn plan_task_split(
         parent_entry.status = TaskStatus::Split;
         parent_entry.locked_by = None;
         parent_entry.lease_until_ns = None;
+        parent_entry.pending_base_commit = None;
         parent_entry.pending_commit = None;
     }
 
@@ -190,6 +192,7 @@ pub(crate) fn plan_task_split(
                 status: TaskStatus::Blocked,
                 locked_by: None,
                 lease_until_ns: None,
+                pending_base_commit: None,
                 pending_commit: None,
                 retry_count: 0,
             },
@@ -243,6 +246,67 @@ pub(crate) fn recompute_ready_statuses(tasks: &mut BTreeMap<TaskId, TaskState>) 
             task.status = TaskStatus::Ready;
         }
     }
+}
+
+/// Validates `reopen_tasks` and returns a post-rejection task map with reopened tasks
+/// and all of their transitive dependents reset for re-execution.
+pub(crate) fn plan_work_reopen(
+    existing_tasks: &BTreeMap<TaskId, TaskState>,
+    reopen_tasks: &[TaskId],
+) -> Result<BTreeMap<TaskId, TaskState>, RejectReason> {
+    if reopen_tasks.is_empty() {
+        return Err(RejectReason::EmptyReopenTasks);
+    }
+
+    let mut reopened_set = BTreeSet::new();
+    for task_id in reopen_tasks {
+        let task = existing_tasks
+            .get(task_id)
+            .ok_or_else(|| RejectReason::UnknownTask(task_id.clone()))?;
+        if task.status == TaskStatus::Split {
+            return Err(RejectReason::CannotReopenSplitTask(task_id.clone()));
+        }
+        reopened_set.insert(task_id.clone());
+    }
+
+    let mut dependents: BTreeMap<&TaskId, Vec<&TaskId>> = BTreeMap::new();
+    for task in existing_tasks.values() {
+        if task.status == TaskStatus::Split {
+            continue;
+        }
+        for dep in &task.depends_on {
+            dependents.entry(dep).or_default().push(&task.id);
+        }
+    }
+
+    let mut affected = reopened_set.clone();
+    let mut queue: VecDeque<TaskId> = reopened_set.iter().cloned().collect();
+    while let Some(current) = queue.pop_front() {
+        if let Some(children) = dependents.get(&current) {
+            for child in children {
+                if affected.insert((*child).clone()) {
+                    queue.push_back((*child).clone());
+                }
+            }
+        }
+    }
+
+    let mut updated = existing_tasks.clone();
+    for task_id in &affected {
+        if let Some(task) = updated.get_mut(task_id) {
+            task.status = TaskStatus::Blocked;
+            task.locked_by = None;
+            task.lease_until_ns = None;
+            task.pending_base_commit = None;
+            task.pending_commit = None;
+            if reopened_set.contains(task_id) {
+                task.retry_count = task.retry_count.saturating_add(1);
+            }
+        }
+    }
+
+    recompute_ready_statuses(&mut updated);
+    Ok(updated)
 }
 
 /// Verifies that the active (non-Split) task graph is acyclic via Kahn's algorithm.

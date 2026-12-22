@@ -19,6 +19,12 @@ pub enum ProposeRequest {
     GetBlocks {
         from_height: u64,
     },
+    PutBlob {
+        data: Vec<u8>,
+    },
+    GetBlob {
+        hash: Hash32,
+    },
 }
 
 /// Response returned by `ledgerd` over `nng` `Rep0`.
@@ -36,6 +42,8 @@ pub enum ProposeResponse {
         phase: WorkflowPhase,
         height: u64,
         tip_hash: Hash32,
+        genesis_block_hash: Option<Hash32>,
+        blueprint_manifest_hash: Option<Hash32>,
         #[serde(with = "serde_vec_task_state")]
         tasks: Vec<TaskState>,
         #[serde(with = "serde_vec_board_entry")]
@@ -44,6 +52,12 @@ pub enum ProposeResponse {
     },
     Blocks {
         blocks: Vec<Block>,
+    },
+    BlobStored {
+        hash: Hash32,
+    },
+    BlobData {
+        data: Vec<u8>,
     },
 }
 
@@ -86,6 +100,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<ProposeResponse, LedgerdError> {
 enum WorkflowPhaseDef {
     Uninitialized,
     AwaitingBlueprintAudit,
+    AwaitingBlueprintRevision,
     AwaitingBlueprintConfirm,
     AwaitingDagConfirm,
     AutonomousExecution,
@@ -115,6 +130,7 @@ struct TaskStateDef {
     status: TaskStatus,
     locked_by: Option<AgentUuid>,
     lease_until_ns: Option<i64>,
+    pending_base_commit: Option<String>,
     pending_commit: Option<String>,
     retry_count: u32,
 }

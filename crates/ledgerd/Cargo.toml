@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.4"
 ledger-core = { version = "0.1.0", path = "../ledger-core" }

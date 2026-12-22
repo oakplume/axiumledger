@@ -4,14 +4,27 @@
 //! `[u32 LE payload_len][u32 LE crc32][payload bytes]`
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
-use crate::crypto::{decode_block, encode_block};
+use crate::crypto::{
+    decode_block, decode_versioned_block, encode_versioned_block, verify_block_signature,
+};
 use crate::error::ProtoError;
-use crate::types::Block;
+use crate::types::{Block, VersionedBlock};
 
 const FRAME_HEADER_LEN: usize = 8;
+
+/// Outcome of reading and recovering a CRC32-framed ledger file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// All valid blocks recovered from the file in order.
+    pub blocks: Vec<Block>,
+    /// Number of incomplete trailing bytes detected at EOF (0 if the file ended on a clean frame boundary).
+    pub truncated_tail_bytes: u64,
+    /// True when an incomplete EOF tail could not be truncated due to `PermissionDenied` (e.g., `chattr +a`).
+    pub truncation_deferred: bool,
+}
 
 /// Append-only writer for CRC32-framed ledger files.
 pub struct FrameWriter {
@@ -25,9 +38,9 @@ impl FrameWriter {
         Ok(Self { file })
     }
 
-    /// Encodes `block`, writes its CRC32-protected frame, and flushes data with `sync_data()`.
+    /// Encodes `block` as [`VersionedBlock::V1`], writes its CRC32-protected frame, and flushes data with `sync_data()`.
     pub fn append_block(&mut self, block: &Block) -> Result<(), ProtoError> {
-        let payload = encode_block(block)?;
+        let payload = encode_versioned_block(&VersionedBlock::V1(block.clone()))?;
         let payload_len = u32::try_from(payload.len())
             .map_err(|_| ProtoError::FrameTooLarge { len: payload.len() })?;
         let checksum = crc32fast::hash(&payload);
@@ -47,23 +60,27 @@ impl FrameWriter {
 pub struct FrameReader;
 
 impl FrameReader {
-    /// Reads all valid blocks from `path`.
+    /// Reads all valid blocks from `path` and returns a [`RecoveryReport`].
     ///
     /// If the file ends with an incomplete header or truncated payload (e.g., after a crash mid-write),
-    /// the incomplete tail is truncated cleanly and synced to disk, returning all preceding valid blocks.
+    /// truncation is attempted. If truncation fails with `PermissionDenied` (such as on Linux `chattr +a`
+    /// append-only files), `truncation_deferred` is set to `true` and all preceding valid blocks are returned.
     /// Any CRC32 mismatch on a complete frame returns [`ProtoError::CorruptedFrame`].
-    pub fn read_all_and_recover(path: impl AsRef<Path>) -> Result<Vec<Block>, ProtoError> {
+    pub fn read_all_with_report(path: impl AsRef<Path>) -> Result<RecoveryReport, ProtoError> {
         let path = path.as_ref();
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
 
         let mut blocks = Vec::new();
         let mut offset: u64 = 0;
+        let mut truncated_tail_bytes: u64 = 0;
+        let mut truncation_deferred = false;
 
         while offset < file_len {
             let remaining = file_len - offset;
             if remaining < FRAME_HEADER_LEN as u64 {
-                truncate_tail(path, offset)?;
+                truncated_tail_bytes = remaining;
+                truncation_deferred = try_truncate_tail(path, offset)?;
                 break;
             }
 
@@ -75,7 +92,8 @@ impl FrameReader {
 
             let frame_total_len = FRAME_HEADER_LEN as u64 + u64::from(payload_len);
             if remaining < frame_total_len {
-                truncate_tail(path, offset)?;
+                truncated_tail_bytes = remaining;
+                truncation_deferred = try_truncate_tail(path, offset)?;
                 break;
             }
 
@@ -91,18 +109,50 @@ impl FrameReader {
                 });
             }
 
-            let block = decode_block(&payload)?;
+            let block = decode_frame_payload(&payload)?;
             blocks.push(block);
             offset += frame_total_len;
         }
 
-        Ok(blocks)
+        Ok(RecoveryReport {
+            blocks,
+            truncated_tail_bytes,
+            truncation_deferred,
+        })
+    }
+
+    /// Reads all valid blocks from `path`, recovering any incomplete EOF tail.
+    pub fn read_all_and_recover(path: impl AsRef<Path>) -> Result<Vec<Block>, ProtoError> {
+        Ok(Self::read_all_with_report(path)?.blocks)
     }
 }
 
-fn truncate_tail(path: &Path, valid_len: u64) -> Result<(), ProtoError> {
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(valid_len)?;
-    file.sync_data()?;
-    Ok(())
+fn decode_frame_payload(payload: &[u8]) -> Result<Block, ProtoError> {
+    if let Ok(versioned) = decode_versioned_block(payload) {
+        let block = versioned.into_block();
+        if verify_block_signature(&block).is_ok() {
+            return Ok(block);
+        }
+        // A legacy height-0 block starts with 0x00 (matching VersionedBlock::V1's discriminant)
+        // and can occasionally parse as a shifted VersionedBlock; disambiguate via Ed25519 signature.
+        if let Ok(legacy) = decode_block(payload) {
+            if verify_block_signature(&legacy).is_ok() {
+                return Ok(legacy);
+            }
+        }
+        return Ok(block);
+    }
+    decode_block(payload)
+}
+
+fn try_truncate_tail(path: &Path, valid_len: u64) -> Result<bool, ProtoError> {
+    let res = OpenOptions::new().write(true).open(path).and_then(|file| {
+        file.set_len(valid_len)?;
+        file.sync_data()
+    });
+    match res {
+        Ok(()) => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+        Err(err) => Err(ProtoError::Io(err)),
+    }
 }

@@ -67,6 +67,9 @@ pub enum Tx {
         draft_spec_manifest_hash: Hash32,
         audit_report_hash: Hash32,
     },
+    BlueprintRejected {
+        audit_report_hash: Hash32,
+    },
     BlueprintConfirmed {
         frozen_spec_manifest: Vec<FileHash>,
     },
@@ -76,6 +79,10 @@ pub enum Tx {
     WorkVerified {
         final_commit_hash: String,
         test_report_hash: Hash32,
+    },
+    WorkRejected {
+        test_report_hash: Hash32,
+        reopen_tasks: Vec<TaskId>,
     },
     BlueprintSealed {
         final_tip_hash: Hash32,
@@ -100,6 +107,7 @@ pub enum Tx {
     },
     ProofCandidate {
         task_id: TaskId,
+        base_commit_hash: String,
         git_commit_hash: String,
     },
     ProofVerified {
@@ -134,6 +142,28 @@ pub struct Block {
     pub tx: Tx,
     #[serde(with = "serde_sig64")]
     pub signature: Signature64,
+}
+
+/// Schema-versioned wrapper for persisted [`Block`] frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VersionedBlock {
+    V1(Block),
+}
+
+impl VersionedBlock {
+    /// Consumes the wrapper and returns the inner [`Block`].
+    pub fn into_block(self) -> Block {
+        match self {
+            Self::V1(block) => block,
+        }
+    }
+
+    /// Returns a shared reference to the inner [`Block`].
+    pub fn as_block(&self) -> &Block {
+        match self {
+            Self::V1(block) => block,
+        }
+    }
 }
 
 /// Fixed-size 64-byte tuple serialization matching serde's native fixed-array encoding.

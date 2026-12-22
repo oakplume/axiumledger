@@ -6,11 +6,15 @@ use ledger_proto::{
     AgentRole, AgentUuid, BoardPostKind, FileHash, Hash32, PubKey32, TaskId, GENESIS_PREV_HASH,
 };
 
+/// Maximum permitted duration for a single task lock lease (1 hour in nanoseconds).
+pub const MAX_LEASE_DURATION_NS: i64 = 3_600_000_000_000;
+
 /// Enforced 5-gate workflow lifecycle phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkflowPhase {
     Uninitialized,
     AwaitingBlueprintAudit,
+    AwaitingBlueprintRevision,
     AwaitingBlueprintConfirm,
     AwaitingDagConfirm,
     AutonomousExecution,
@@ -39,6 +43,7 @@ pub struct TaskState {
     pub status: TaskStatus,
     pub locked_by: Option<AgentUuid>,
     pub lease_until_ns: Option<i64>,
+    pub pending_base_commit: Option<String>,
     pub pending_commit: Option<String>,
     pub retry_count: u32,
 }
@@ -69,6 +74,10 @@ pub struct LedgerState {
     pub phase: WorkflowPhase,
     pub height: u64,
     pub tip_hash: Hash32,
+    pub genesis_block_hash: Option<Hash32>,
+    pub blueprint_manifest_hash: Option<Hash32>,
+    pub last_audit_report_hash: Option<Hash32>,
+    pub last_test_report_hash: Option<Hash32>,
     pub human_root_pubkey: PubKey32,
     pub external_auditor_pubkey: Option<PubKey32>,
     pub oracle_pubkey: Option<PubKey32>,
@@ -87,6 +96,10 @@ impl LedgerState {
             phase: WorkflowPhase::Uninitialized,
             height: 0,
             tip_hash: GENESIS_PREV_HASH,
+            genesis_block_hash: None,
+            blueprint_manifest_hash: None,
+            last_audit_report_hash: None,
+            last_test_report_hash: None,
             human_root_pubkey,
             external_auditor_pubkey: None,
             oracle_pubkey: None,
@@ -145,6 +158,11 @@ pub enum RejectReason {
         lease_until_ns: i64,
         block_timestamp_ns: i64,
     },
+    #[error("lease duration {duration_ns}ns exceeds maximum {max_duration_ns}ns")]
+    LeaseDurationExceedsMax {
+        duration_ns: i64,
+        max_duration_ns: i64,
+    },
     #[error("lock owner mismatch for task {0}")]
     LockOwnerMismatch(TaskId),
     #[error("commit hash mismatch for task {task_id}: expected {expected}, got {actual}")]
@@ -161,4 +179,8 @@ pub enum RejectReason {
     FinalTipHashMismatch,
     #[error("task {task_id} cannot be split in status {status:?}")]
     CannotSplitTask { task_id: TaskId, status: TaskStatus },
+    #[error("work rejection must specify at least one task to reopen")]
+    EmptyReopenTasks,
+    #[error("cannot reopen split task: {0}")]
+    CannotReopenSplitTask(TaskId),
 }

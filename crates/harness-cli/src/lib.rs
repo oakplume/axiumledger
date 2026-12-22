@@ -7,7 +7,9 @@ pub mod manifest;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,9 +18,11 @@ use clap::{Parser, Subcommand, ValueEnum};
 use ledger_proto::{sign_block, Hash32, Tx};
 use ledgerd::{LedgerClient, LedgerdError, ProposeResponse, TipSubscriber};
 
-use crate::board::{follow_tip_blocks, render_state_snapshot};
+use crate::board::{follow_tip_blocks, format_blob_preview, render_state_snapshot_with_blobs};
 use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
-use crate::manifest::{build_spec_manifest, hash_file, hash_spec_manifest, load_dag_file};
+use crate::manifest::{
+    build_spec_manifest, collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file,
+};
 
 const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
 
@@ -123,10 +127,21 @@ pub enum Command {
         #[arg(long)]
         propose_addr: String,
     },
+    /// Gate 2 (rejection): Record External Auditor blueprint rejection report and return to revision.
+    RejectBlueprint {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
     /// Gate 3: Freeze deterministic sorted BLAKE3 manifest of all files in `<specs>`.
     ConfirmBlueprint {
         #[arg(long)]
         specs: PathBuf,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
         #[arg(long)]
         key: PathBuf,
         #[arg(long)]
@@ -158,6 +173,17 @@ pub enum Command {
         report: PathBuf,
         #[arg(long)]
         commit: String,
+        #[arg(long)]
+        key: PathBuf,
+        #[arg(long)]
+        propose_addr: String,
+    },
+    /// Gate 5a (rejection): Record External Auditor work rejection report and reopen DAG tasks.
+    RejectWork {
+        #[arg(long)]
+        report: PathBuf,
+        #[arg(long = "reopen", required = true)]
+        reopen_tasks: Vec<String>,
         #[arg(long)]
         key: PathBuf,
         #[arg(long)]
@@ -227,20 +253,21 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             coordinator_pubkey,
             propose_addr,
         } => {
-            let instructions_hash = hash_file(&file)?;
+            let instructions_bytes = fs::read(&file)?;
             let external_auditor_pubkey = decode_hex_32("auditor_pubkey", &auditor_pubkey)?;
             let oracle_pubkey = decode_hex_32("oracle_pubkey", &oracle_pubkey)?;
             let coordinator_pubkey = decode_hex_32("coordinator_pubkey", &coordinator_pubkey)?;
             let signing_key = load_signing_key(&key)?;
 
-            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
-                Tx::IntentSubmitted {
+            let client = LedgerClient::connect(&propose_addr)?;
+            let instructions_hash = client.put_blob(&instructions_bytes)?;
+            let (height, block_hash) =
+                propose_tx_with_client(&client, &signing_key, |_tip_hash| Tx::IntentSubmitted {
                     instructions_hash,
                     external_auditor_pubkey,
                     oracle_pubkey,
                     coordinator_pubkey,
-                }
-            })?;
+                })?;
             write_line(
                 out,
                 &format!(
@@ -255,17 +282,20 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
             key,
             propose_addr,
         } => {
-            let audit_report_hash = hash_file(&report)?;
+            let report_bytes = fs::read(&report)?;
             let manifest = build_spec_manifest(&specs)?;
             let draft_spec_manifest_hash = hash_spec_manifest(&manifest);
             let signing_key = load_signing_key(&key)?;
 
-            let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
-                Tx::BlueprintValidated {
-                    draft_spec_manifest_hash,
-                    audit_report_hash,
-                }
-            })?;
+            let client = LedgerClient::connect(&propose_addr)?;
+            let audit_report_hash = client.put_blob(&report_bytes)?;
+            let (height, block_hash) =
+                propose_tx_with_client(&client, &signing_key, |_tip_hash| {
+                    Tx::BlueprintValidated {
+                        draft_spec_manifest_hash,
+                        audit_report_hash,
+                    }
+                })?;
             write_line(
                 out,
                 &format!(
@@ -275,12 +305,36 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
                 ),
             )
         }
-        Command::ConfirmBlueprint {
-            specs,
+        Command::RejectBlueprint {
+            report,
             key,
             propose_addr,
         } => {
-            let frozen_spec_manifest = build_spec_manifest(&specs)?;
+            let report_bytes = fs::read(&report)?;
+            let signing_key = load_signing_key(&key)?;
+
+            let client = LedgerClient::connect(&propose_addr)?;
+            let audit_report_hash = client.put_blob(&report_bytes)?;
+            let (height, block_hash) =
+                propose_tx_with_client(&client, &signing_key, |_tip_hash| Tx::BlueprintRejected {
+                    audit_report_hash,
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=BlueprintRejected height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::ConfirmBlueprint {
+            specs,
+            repo_root,
+            key,
+            propose_addr,
+        } => {
+            let frozen_spec_manifest =
+                collect_hardened_spec_manifest(&specs, repo_root.as_deref())?;
             let file_count = frozen_spec_manifest.len();
             let signing_key = load_signing_key(&key)?;
 
@@ -325,12 +379,14 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
         } => {
             let client = LedgerClient::connect(&propose_addr)?;
             let snapshot = extract_state_snapshot(client.get_state()?)?;
-            let rendered = render_state_snapshot(
+            let blob_previews = resolve_board_blobs(&client, &snapshot.swarm_board);
+            let rendered = render_state_snapshot_with_blobs(
                 snapshot.phase,
                 snapshot.height,
                 &snapshot.tip_hash,
                 &snapshot.tasks,
                 &snapshot.swarm_board,
+                &blob_previews,
             );
             write!(out, "{rendered}")?;
             out.flush()?;
@@ -359,12 +415,14 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
                     "--commit must not be empty".to_string(),
                 ));
             }
-            let test_report_hash = hash_file(&report)?;
+            let report_bytes = fs::read(&report)?;
             let signing_key = load_signing_key(&key)?;
             let final_commit_hash = commit_trimmed.to_string();
 
+            let client = LedgerClient::connect(&propose_addr)?;
+            let test_report_hash = client.put_blob(&report_bytes)?;
             let (height, block_hash) =
-                propose_tx(&propose_addr, &signing_key, |_tip_hash| Tx::WorkVerified {
+                propose_tx_with_client(&client, &signing_key, |_tip_hash| Tx::WorkVerified {
                     final_commit_hash,
                     test_report_hash,
                 })?;
@@ -372,6 +430,41 @@ pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), Cl
                 out,
                 &format!(
                     "committed=WorkVerified height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::RejectWork {
+            report,
+            reopen_tasks,
+            key,
+            propose_addr,
+        } => {
+            let mut normalized_tasks = Vec::with_capacity(reopen_tasks.len());
+            for task_id in reopen_tasks {
+                let trimmed = task_id.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::InvalidArgument(
+                        "--reopen task id must not be empty".to_string(),
+                    ));
+                }
+                normalized_tasks.push(trimmed.to_string());
+            }
+            let report_bytes = fs::read(&report)?;
+            let signing_key = load_signing_key(&key)?;
+            let reopened_summary = normalized_tasks.join(",");
+
+            let client = LedgerClient::connect(&propose_addr)?;
+            let test_report_hash = client.put_blob(&report_bytes)?;
+            let (height, block_hash) =
+                propose_tx_with_client(&client, &signing_key, |_tip_hash| Tx::WorkRejected {
+                    test_report_hash,
+                    reopen_tasks: normalized_tasks,
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=WorkRejected height={height} block_hash={} reopened={reopened_summary}",
                     encode_hex(&block_hash)
                 ),
             )
@@ -433,6 +526,33 @@ fn extract_ack(response: ProposeResponse) -> Result<(u64, Hash32), CliError> {
     }
 }
 
+fn resolve_board_blobs(
+    client: &LedgerClient,
+    swarm_board: &[ledger_core::BoardEntry],
+) -> BTreeMap<Hash32, String> {
+    let mut previews = BTreeMap::new();
+    for entry in swarm_board {
+        if previews.contains_key(&entry.payload_hash) {
+            continue;
+        }
+        match client.get_blob(entry.payload_hash) {
+            Ok(bytes) => {
+                if let Some(preview) = format_blob_preview(&bytes) {
+                    previews.insert(entry.payload_hash, preview);
+                }
+            }
+            Err(err) => {
+                tracing::debug!(
+                    payload_hash = %encode_hex(&entry.payload_hash),
+                    error = %err,
+                    "board payload blob unavailable"
+                );
+            }
+        }
+    }
+    previews
+}
+
 fn propose_tx<F>(
     propose_addr: &str,
     signing_key: &ledger_proto::SigningKey,
@@ -442,6 +562,17 @@ where
     F: FnOnce(Hash32) -> Tx,
 {
     let client = LedgerClient::connect(propose_addr)?;
+    propose_tx_with_client(&client, signing_key, build_tx)
+}
+
+fn propose_tx_with_client<F>(
+    client: &LedgerClient,
+    signing_key: &ledger_proto::SigningKey,
+    build_tx: F,
+) -> Result<(u64, Hash32), CliError>
+where
+    F: FnOnce(Hash32) -> Tx,
+{
     let snapshot = extract_state_snapshot(client.get_state()?)?;
 
     let timestamp_ns = current_timestamp_ns()?;
