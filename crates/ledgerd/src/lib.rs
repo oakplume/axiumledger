@@ -11,7 +11,7 @@ mod server;
 #[cfg(test)]
 mod tests;
 
-pub use blobs::BlobStore;
+pub use blobs::{BlobStore, MAX_BLOB_SIZE_BYTES};
 pub use cli::{parse_config_from, parse_hex_pubkey, run_from_args, run_with_args, CliArgs};
 pub use client::{LedgerClient, TipSubscriber};
 pub use error::LedgerdError;

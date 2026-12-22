@@ -3,6 +3,8 @@ name = "harness-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Human Root Key and External Auditor CLI plus live swarm-board viewer for verus-harness"
 
 [dependencies]
 blake3 = "1.5"

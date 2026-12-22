@@ -3,6 +3,8 @@ name = "ledger-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Pure zero-I/O deterministic 5-gate and ACID DAG state machine for verus-harness"
 
 [dependencies]
 blake3 = "1.5"

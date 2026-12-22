@@ -17,6 +17,14 @@ Local-first autonomous software development harness in Rust combining a determin
 - `crates/verus-oracle` — Fresh-context `@verifier` daemon (Milestone 3).
 - `crates/swarm-runtime` — `@coordinator` + `@worker-*` pool with worktree isolation (Milestone 4).
 
+## Git Hooks Setup (Fresh Clones)
+
+Enable the tracked Policy Q1 hooks immediately after cloning:
+
+```bash
+git config core.hooksPath .githooks
+```
+
 ## Quality Gates (`AGENTS.md` Policy Q1 v1.0)
 
 ```bash

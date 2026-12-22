@@ -3,6 +3,8 @@ name = "ledger-proto"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Protocol types, canonical postcard codec, BLAKE3/Ed25519 helpers, and CRC32 framing for verus-harness"
 
 [dependencies]
 blake3 = "1.5"

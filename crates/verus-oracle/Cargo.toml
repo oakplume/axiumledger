@@ -3,10 +3,13 @@ name = "verus-oracle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+description = "Fresh-context Verus verification oracle daemon for verus-harness"
 
 [dependencies]
 blake3 = "1.5"
 clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.4"
 ledger-core = { version = "0.1.0", path = "../ledger-core" }
 ledger-proto = { version = "0.1.0", path = "../ledger-proto" }
 ledgerd = { version = "0.1.0", path = "../ledgerd" }

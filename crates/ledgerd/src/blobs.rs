@@ -10,6 +10,9 @@ use ledger_proto::Hash32;
 use crate::error::LedgerdError;
 use crate::meta::hex_encode_hash;
 
+/// Maximum permitted payload size for a single blob stored via `PutBlob` (16 MiB).
+pub const MAX_BLOB_SIZE_BYTES: usize = 16 * 1024 * 1024;
+
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Local filesystem content-addressed blob store keyed by lowercase BLAKE3 hex digests.
@@ -27,6 +30,12 @@ impl BlobStore {
 
     /// Atomically and idempotently stores `data` under `<dir>/<blake3_hex>`, returning its BLAKE3 hash.
     pub fn put(&self, data: &[u8]) -> Result<Hash32, LedgerdError> {
+        if data.len() > MAX_BLOB_SIZE_BYTES {
+            return Err(LedgerdError::BlobTooLarge {
+                size: data.len(),
+                max: MAX_BLOB_SIZE_BYTES,
+            });
+        }
         let hash: Hash32 = *blake3::hash(data).as_bytes();
         let hex = hex_encode_hash(&hash);
         let target_path = self.dir.join(&hex);

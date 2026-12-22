@@ -1213,6 +1213,14 @@ fn blob_store_put_get_idempotency_missing_and_tampered_detection() {
     assert_eq!(h1, *blake3::hash(payload).as_bytes());
     assert_eq!(store.get(&h1).expect("get blob"), payload);
 
+    // Oversized blob exceeding MAX_BLOB_SIZE_BYTES is rejected before touching disk
+    let oversized = vec![0u8; crate::MAX_BLOB_SIZE_BYTES + 1];
+    assert!(matches!(
+        store.put(&oversized),
+        Err(LedgerdError::BlobTooLarge { size, max })
+            if size == crate::MAX_BLOB_SIZE_BYTES + 1 && max == crate::MAX_BLOB_SIZE_BYTES
+    ));
+
     // Missing blob returns BlobNotFound
     assert!(matches!(
         store.get(&[0xff; 32]),

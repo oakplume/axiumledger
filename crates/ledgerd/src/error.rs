@@ -46,6 +46,9 @@ pub enum LedgerdError {
     #[error("corrupted blob: expected BLAKE3 {expected}, got {actual}")]
     CorruptedBlob { expected: String, actual: String },
 
+    #[error("blob size {size} bytes exceeds maximum allowed {max} bytes")]
+    BlobTooLarge { size: usize, max: usize },
+
     #[error("sequencer thread failed to join")]
     ThreadJoin,
 }
