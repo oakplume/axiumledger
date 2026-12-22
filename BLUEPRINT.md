@@ -19,7 +19,7 @@ Build a local-first, autonomous software development harness in Rust that combin
 
 ## 2. Tech Stack & Dependencies
 - **Language:** Rust (2021 edition, Cargo workspace)
-- **Serialization:** Cap'n Proto (`capnp`, `capnpc`) for zero-copy binary blocks and IPC messages
+- **Serialization:** Canonical binary encoding via `serde` + `postcard` (pure Rust, deterministic preimage for BLAKE3/Ed25519 signing, zero external schema compiler)
 - **IPC Transport:** `nng` (`Rep0`/`Req0` for atomic proposals; `Pub0`/`Sub0` for live swarm board broadcasts)
 - **Cryptography & Integrity:** `ed25519-dalek` (signatures), `blake3` (block/artifact hashing), `crc32fast` (frame checksums)
 - **Async & CLI:** `tokio`, `clap` (derive), `thiserror`, `tracing`
@@ -30,15 +30,20 @@ Build a local-first, autonomous software development harness in Rust that combin
 
 ## 3. Cargo Workspace Layout
 ```text
-verus-harness/
+.
 ├── Cargo.toml
+├── Cargo.lock
+├── rust-toolchain.toml
+├── deny.toml
+├── .githooks/            # Local pre-commit and pre-push Q1 quality gates
+├── tools/hygiene.sh      # Q1.7 repository hygiene wrapper (is-this-vibecoded@0.2.0)
 ├── crates/
-│   ├── ledger-proto/     # Cap'n Proto schema, framing, BLAKE3 & Ed25519 helpers
+│   ├── ledger-proto/     # Block/Tx types, canonical postcard codec, framing, BLAKE3 & Ed25519
 │   ├── ledger-core/      # Pure deterministic LedgerState, SwarmBoard & apply_block()
-│   ├── ledgerd/          # Single-writer sequencer daemon (nng + fdatasync + meta.ledger)
+│   ├── ledgerd/          # Single-writer sequencer daemon (nng + sync_data + meta.ledger)
 │   ├── verus-oracle/     # @verifier daemon (fresh-context spec freeze + --no-cheating)
 │   ├── swarm-runtime/    # @coordinator + @worker-* pool (worktrees, board sync, escalation)
-│   └── harness-cli/      # Human Root Key & External Auditor CLI + live `swarm board` view
+│   └── harness-cli/      # Human Root Key & External Auditor CLI + live `swarm-board` view
 └── ledgers/
     └── .gitkeep          # Runtime storage for meta.ledger and <bp_hash>.ledger
 ```
@@ -59,34 +64,34 @@ verus-harness/
 ## 5. Crate-by-Crate Technical Specification
 
 ### Crate 1: `ledger-proto`
-- **Cap'n Proto Schema (`schema/ledger.capnp`):**
-  Define `Block` containing:
-  - `height: UInt64` (0 = Genesis)
-  - `prevHash: Data` (32 bytes, all zeros for Block 0)
-  - `timestampNs: Int64`
-  - `signerUuid: Data` (16 bytes)
-  - `signerPubkey: Data` (32 bytes)
-  - `signature: Data` (64 bytes, Ed25519 over BLAKE3 of canonical serialized header + tx)
-  - `tx: union` of:
+- **Canonical Binary Schema (`src/types.rs`, `serde` + `postcard`):**
+  Define `Block` containing `header: BlockHeader`, `tx: Tx`, and `signature: [u8; 64]` (Ed25519 over domain-separated BLAKE3 of canonical `postcard` bytes of `(header, tx)`):
+  - `BlockHeader`:
+    - `height: u64` (0 = Genesis)
+    - `prev_hash: [u8; 32]` (all zeros for Block 0)
+    - `timestamp_ns: i64`
+    - `signer_uuid: [u8; 16]` (`BLAKE3(signer_pubkey)[0..16]`)
+    - `signer_pubkey: [u8; 32]`
+  - `Tx` enum:
     - **Workflow Gates:**
-      - `intentSubmitted` (instructionsHash, externalAuditorPubkey, oraclePubkey, coordinatorPubkey)
-      - `blueprintValidated` (draftSpecManifestHash, auditReportHash)
-      - `blueprintConfirmed` (frozenSpecManifest: List(FileHash))
-      - `dagConfirmed` (tasks: List(TaskNode { id, targetModule, dependsOn: List(TaskId) }))
-      - `workVerified` (finalCommitHash, testReportHash)
-      - `blueprintSealed` (finalTipHash)
+      - `IntentSubmitted { instructions_hash, external_auditor_pubkey, oracle_pubkey, coordinator_pubkey }`
+      - `BlueprintValidated { draft_spec_manifest_hash, audit_report_hash }`
+      - `BlueprintConfirmed { frozen_spec_manifest: Vec<FileHash> }`
+      - `DagConfirmed { tasks: Vec<TaskNode { id, target_module, depends_on: Vec<TaskId> }> }`
+      - `WorkVerified { final_commit_hash, test_report_hash }`
+      - `BlueprintSealed { final_tip_hash }`
     - **Swarm Coordination & Execution:**
-      - `agentRegister` (workerPubkey, role, modelTier)
-      - `lockClaim` (taskId, leaseUntilNs)
-      - `boardPost` (taskId, kind: enum { Progress, Handoff, Blocker, Escalation }, payloadHash)
-      - `taskSplit` (parentTaskId, subtasks: List(TaskNode)) *(Coordinator-only; cannot mutate frozen specs)*
-      - `proofCandidate` (taskId, gitCommitHash)
-      - `proofVerified` (taskId, gitCommitHash, artifactHash)
-      - `proofRejected` (taskId, gitCommitHash, errorLogHash)
-      - `leaseExpire` (taskId)
-- **Binary Log Framing:**
-  `[u32 LE payload_len][u32 LE crc32][Cap'n Proto Block bytes]`
-  Implement `FrameReader` (validates CRC32, cleanly truncates incomplete EOF tail frame on crash recovery) and `FrameWriter` (writes frame + `fdatasync`).
+      - `AgentRegister { worker_pubkey, role, model_tier }`
+      - `LockClaim { task_id, lease_until_ns: i64 }`
+      - `BoardPost { task_id, kind: BoardPostKind { Progress, Handoff, Blocker, Escalation }, payload_hash }`
+      - `TaskSplit { parent_task_id, subtasks: Vec<TaskNode> }` *(Coordinator-only; cannot mutate frozen specs)*
+      - `ProofCandidate { task_id, git_commit_hash }`
+      - `ProofVerified { task_id, git_commit_hash, artifact_hash }`
+      - `ProofRejected { task_id, git_commit_hash, error_log_hash }`
+      - `LeaseExpire { task_id }`
+- **Binary Log Framing (`src/framing.rs`):**
+  `[u32 LE payload_len][u32 LE crc32][canonical postcard Block bytes]`
+  Implement `FrameReader` (validates CRC32, cleanly truncates incomplete EOF tail frame on crash recovery, errors on mid-file corruption) and `FrameWriter` (writes frame + `File::sync_data()`).
 
 ### Crate 2: `ledger-core`
 - **Pure State Machine (zero I/O):**
@@ -112,10 +117,10 @@ verus-harness/
 ### Crate 3: `ledgerd`
 - Single-writer Rust daemon owning `<bp_hash>.ledger` and `meta.ledger`.
 - **Startup:** Replay `<bp_hash>.ledger` through `ledger-core::apply_block()` to reconstruct `LedgerState`, `SwarmBoard`, and `current_tip_hash`.
-- **`nng` Sockets:**
-  - `Rep0` (`ipc:///tmp/verus-harness-propose.ipc`): Atomic CAS on `expected_prev_hash == current_tip_hash`, verify Ed25519 signature, run `apply_block()`, append frame + `fdatasync()`, broadcast on `Pub0`, reply `Ack`.
-  - `Pub0` (`ipc:///tmp/verus-harness-tip.ipc`): Broadcasts every committed block immediately after `fdatasync()` to power the live swarm board.
-- **Immutability:** Apply `chattr +a` on active ledgers (graceful warning if lacking `CAP_LINUX_IMMUTABLE`). On `blueprintSealed`, anchor `(blueprint_hash, final_tip_hash)` in `meta.ledger` and apply `chattr +i`.
+- **`nng` Sockets (configurable via CLI `--propose-addr` / `--tip-addr`, supporting `ipc://` and `tcp://` on Linux & Windows):**
+  - `Rep0`: Supports `ProposeBlock` (atomic CAS on `expected_prev_hash == current_tip_hash`, verify Ed25519 signature, run `apply_block()`, append frame + `File::sync_data()`, broadcast on `Pub0`, reply `Ack`), `GetState` (snapshot for catch-up / `swarm-board`), and `GetBlocks(from_height)` (sync RPC for slow-joiners).
+  - `Pub0`: Broadcasts every committed block immediately after `sync_data()` to power the live swarm board.
+- **Immutability:** Apply `chattr +a` on active ledgers on Linux (graceful structured warning on Windows or without `CAP_LINUX_IMMUTABLE`). On `blueprintSealed`, anchor `(blueprint_hash, final_tip_hash, sealed_at_ns)` in `meta.ledger` and apply `chattr +i` (best-effort on Linux).
 
 ### Crate 4: `verus-oracle` (`@verifier`)
 - Fresh-context daemon holding `ORACLE_KEY`. Subscribes to `Pub0`.
@@ -136,15 +141,15 @@ verus-harness/
   - Cleans up worktree upon `proofVerified`.
 
 ### Crate 6: `harness-cli`
-- `clap` CLI for keys, the 5 human/external gates, and live swarm inspection:
-  - `harness keygen --role <human|auditor|oracle|coordinator>`
-  - `harness submit-intent --file <instructions.md>` (Gate 1)
-  - `harness audit-blueprint --report <audit.md>` (Gate 2)
-  - `harness confirm-blueprint --specs <dir>` (Gate 3)
-  - `harness confirm-dag --dag <dag.json>` (Gate 4 — starts swarm)
-  - `harness swarm-board [--follow]` (tails `Pub0` and renders live DAG locks, worker statuses, and `boardPost` feed)
-  - `harness verify-work --report <test.md>` (Gate 5a)
-  - `harness seal` (Gate 5b)
+- `clap` CLI (`harness-cli`) for keys, the 5 human/external gates, and live swarm inspection:
+  - `harness-cli keygen --role <human|auditor|oracle|coordinator> --out <path>`
+  - `harness-cli submit-intent --file <instructions.md> --key <path> --auditor-pubkey <hex> --oracle-pubkey <hex> --coordinator-pubkey <hex> --propose-addr <addr>` (Gate 1)
+  - `harness-cli audit-blueprint --report <audit.md> --specs <dir> --key <path> --propose-addr <addr>` (Gate 2)
+  - `harness-cli confirm-blueprint --specs <dir> --key <path> --propose-addr <addr>` (Gate 3)
+  - `harness-cli confirm-dag --dag <dag.json> --key <path> --propose-addr <addr>` (Gate 4 — starts swarm)
+  - `harness-cli swarm-board --propose-addr <addr> [--tip-addr <addr>] [--follow]` (queries `GetState`, renders live DAG locks, worker statuses, and `boardPost` feed; tails `Pub0` with `--follow`)
+  - `harness-cli verify-work --report <test.md> --commit <hash> --key <path> --propose-addr <addr>` (Gate 5a)
+  - `harness-cli seal --key <path> --propose-addr <addr>` (Gate 5b)
 
 ---
 

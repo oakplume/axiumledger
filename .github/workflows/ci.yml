@@ -6,7 +6,14 @@ on:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout full history
         uses: actions/checkout@v4
@@ -21,9 +28,16 @@ jobs:
       - name: Repository Hygiene (Q1.7)
         run: ./tools/hygiene.sh . --report .artifacts/quality/repository-hygiene.json
 
+      - name: Install native build prerequisites (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential
+
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.100.1"
           components: rustfmt, clippy, llvm-tools-preview
 
       - name: Install Cargo quality tools
@@ -59,3 +73,13 @@ jobs:
         run: |
           cargo test --workspace --tests --locked
           cargo build --workspace --release --locked
+
+      - name: Clean-room release binary smoke test (Q1.2)
+        run: |
+          CLEAN_DIR="$(mktemp -d)"
+          EXT=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then EXT=".exe"; fi
+          for bin in harness-cli ledgerd verus-oracle swarm-runtime; do
+            cp "target/release/${bin}${EXT}" "${CLEAN_DIR}/"
+          done
+          (cd "${CLEAN_DIR}" && for bin in harness-cli ledgerd verus-oracle swarm-runtime; do "./${bin}${EXT}" --help >/dev/null; done)

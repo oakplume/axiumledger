@@ -27,7 +27,7 @@ The workspace is a pure Rust Cargo workspace (`crates/ledger-proto`, `crates/led
 
 - **Authoritative Lockfile & Toolchain:** `Cargo.lock` and a pinned `rust-toolchain.toml` are authoritative. Do not introduce a second package manager or unpinned `git` dependencies. Keep `target/`, `.worktrees/`, generated `.ledger` test artifacts, and private keys untracked.
 - **Locked Execution:** Run all development, CI, and verification commands with `--locked` (e.g., `cargo test --locked`, `cargo build --release --locked`) so CI and local workstations use identical dependency graphs.
-- **Native / System Prerequisites:** Verify `capnp` (Cap'n Proto compiler) and `cargo verus` availability explicitly in Milestone 1 before claiming build success. Do not silently fall back to mock verifiers in production runs.
+- **Native / System Prerequisites (Linux & Windows):** Verify `cmake` (required to compile `nng-sys`; on Windows with Visual Studio 2026 / VS 18 BuildTools, ensure VS 18's bundled CMake is ahead of older CMake versions on `PATH`) and `cargo verus` availability explicitly before production Verus runs. Pure-Rust canonical `serde` + `postcard` encoding is used (no external `capnp` compiler required). Do not silently fall back to mock verifiers in production runs.
 - **Clean-Room Binary Verification:** Build release binaries (`cargo build --workspace --release --locked`), inspect the produced binaries and workspace package manifests (`cargo package --list`), and execute `harness-cli`, `ledgerd`, and `verus-oracle` from a separate clean directory outside the repository checkout to verify zero reliance on repository-relative paths. Every declared dependency in `Cargo.toml` must have a documented real use.
 
 ---
@@ -36,7 +36,7 @@ The workspace is a pure Rust Cargo workspace (`crates/ledger-proto`, `crates/led
 
 Use `cargo test` for meaningful unit tests and `cargo-llvm-cov` for coverage measurement and threshold enforcement.
 
-- **95.00% Unit-Only Denominator:** Unit tests alone must achieve at least **95.00% line coverage** across all first-party production Rust crates (`ledger-proto`, `ledger-core`, `ledgerd`, `verus-oracle`, `swarm-runtime`, `harness-cli`), including unexercised modules. Test files (`tests/`, `#[cfg(test)]`) and generated Cap'n Proto stubs do not count as production source in that denominator. Integration and e2e tests (`e2e_five_gates`, concurrency stress tests) remain required by their milestones but cannot inflate or substitute for the unit-only measurement.
+- **95.00% Unit-Only Denominator:** Unit tests alone must achieve at least **95.00% line coverage** across all first-party production Rust crates (`ledger-proto`, `ledger-core`, `ledgerd`, `verus-oracle`, `swarm-runtime`, `harness-cli`), including unexercised modules. Test files (`tests/`, `#[cfg(test)]`) do not count as production source in that denominator. Integration and e2e tests (`e2e_five_gates`, concurrency stress tests) remain required by their milestones but cannot inflate or substitute for the unit-only measurement.
 - **Exact Threshold Gate (No Rounding Up):** Configure `cargo-llvm-cov` with `--fail-under-lines 95`. Also emit the JSON summary and verify without display rounding:
   ```text
   covered_lines * 100 >= 95 * total_lines
@@ -74,7 +74,7 @@ If any gate fails, CI must fail and subsequent artifact-publishing commands must
 ## Q1.5 Code, Architecture, and Review Rules
 
 1. **No Redundant Comments:** Do not add repetitive comments that restate obvious operations. Explain non-obvious constraints, cryptographic invariants, concurrency/CAS ordering, or ownership rationale only where useful.
-2. **One Pattern Per Concern:** Do not solve one concern through competing libraries or incompatible patterns. Use Cap'n Proto for binary serialization, `nng` for IPC, `blake3` for hashing, `ed25519-dalek` for signatures, `thiserror` for errors, and `tracing` for structured logs across all crates.
+2. **One Pattern Per Concern:** Do not solve one concern through competing libraries or incompatible patterns. Use canonical `serde` + `postcard` for binary serialization, `nng` for IPC, `blake3` for hashing, `ed25519-dalek` for signatures, `thiserror` for errors, and `tracing` for structured logs across all crates.
 3. **Zero Unused Dependencies or Imports:** Remove unused imports, crates, and feature flags immediately (`cargo machete` and `cargo deny` must pass). Review `Cargo.toml` and `Cargo.lock` on every change.
 4. **Meaningful Naming:** Do not use generic numbered names such as `data2`, `result_final`, `handler2`, or `temp_state`. Names must express domain meaning, units (e.g., `lease_until_ns`), or cryptographic role.
 5. **No Vacuous Tests:** Coverage must be backed by observable behavior assertions, independent oracles, and negative probes (invalid signatures, stale tips, tampered specs, expired leases).
