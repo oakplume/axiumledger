@@ -5,6 +5,7 @@ members = [
     "crates/ledger-core",
     "crates/ledgerd",
     "crates/verus-oracle",
+    "crates/swarm-runtime",
     "crates/harness-cli",
 ]
 

@@ -114,7 +114,24 @@ where
         tracing::debug!(error = %err, "tracing subscriber already initialized");
     }
 
-    let config = match parse_config_from(args) {
+    let cli = match CliArgs::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            print!("{err}");
+            return ExitCode::SUCCESS;
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "invalid verus-oracle arguments");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let config = match cli.into_config() {
         Ok(cfg) => cfg,
         Err(err) => {
             tracing::error!(error = %err, "invalid verus-oracle configuration");

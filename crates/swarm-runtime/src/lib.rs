@@ -1,0 +1,27 @@
+//! Autonomous swarm coordinator (`@coordinator`) and parallel worker pool (`@worker-*`) runtime.
+
+mod cli;
+mod coordinator;
+mod error;
+mod executor;
+mod rpc;
+#[cfg(test)]
+mod tests;
+mod worker;
+mod worktree;
+
+pub use cli::{parse_config_from, run_from_args, run_with_args, CliArgs, RuntimeConfig};
+pub use coordinator::{
+    plan_coordinator_actions, run_coordinator_cycle, Coordinator, CoordinatorConfig,
+    CoordinatorHandle, DEFAULT_ESCALATION_THRESHOLD, DEFAULT_SPLIT_THRESHOLD,
+};
+pub use error::SwarmError;
+pub use executor::{
+    CommandWorkerExecutor, MockWorkerExecutor, TaskExecutionContext, TaskOutput, WorkerExecutor,
+};
+pub use rpc::{
+    current_timestamp_ns, extract_state_snapshot, fetch_state_snapshot, generate_ephemeral_keypair,
+    load_signing_key, CasOutcome, StateSnapshot,
+};
+pub use worker::{WorkerPool, WorkerPoolConfig, WorkerPoolHandle};
+pub use worktree::{sanitize_task_id, WorktreeHandle, WorktreeManager};

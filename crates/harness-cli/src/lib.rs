@@ -186,7 +186,19 @@ where
     T: Into<OsString> + Clone,
     W: Write,
 {
-    let cli = Cli::try_parse_from(args).map_err(|err| CliError::ArgParse(err.to_string()))?;
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(err)
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            write!(out, "{err}")?;
+            return Ok(());
+        }
+        Err(err) => return Err(CliError::ArgParse(err.to_string())),
+    };
     execute_command(cli.command, out)
 }
 
