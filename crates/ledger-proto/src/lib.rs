@@ -1,4 +1,477 @@
 //! Protocol types, canonical binary encoding, framing, and cryptographic primitives for `verus-harness`.
 
+mod crypto;
+mod error;
+mod framing;
+mod types;
+
 /// Protocol format version.
 pub const PROTOCOL_VERSION: u32 = 1;
+
+pub use ed25519_dalek::SigningKey;
+
+pub use crypto::{
+    agent_uuid_from_pubkey, block_hash, decode_block, encode_block, sign_block, signing_digest,
+    verify_block_signature,
+};
+pub use error::ProtoError;
+pub use framing::{FrameReader, FrameWriter};
+pub use types::{
+    AgentRole, AgentUuid, Block, BlockHeader, BoardPostKind, FileHash, Hash32, PubKey32,
+    Signature64, TaskId, TaskNode, Tx, GENESIS_PREV_HASH,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::fs::{self, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempLedgerPath {
+        path: PathBuf,
+    }
+
+    impl TempLedgerPath {
+        fn new(label: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let path =
+                std::env::temp_dir().join(format!("ledger-proto-test-{pid}-{id}-{label}.ledger"));
+            Self { path }
+        }
+    }
+
+    impl Drop for TempLedgerPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    fn key_from_seed(seed: u8) -> SigningKey {
+        SigningKey::from_bytes(&[seed; 32])
+    }
+
+    fn sample_hash(tag: u8) -> Hash32 {
+        [tag; 32]
+    }
+
+    fn all_tx_variants() -> Vec<Tx> {
+        vec![
+            Tx::IntentSubmitted {
+                instructions_hash: sample_hash(1),
+                external_auditor_pubkey: sample_hash(2),
+                oracle_pubkey: sample_hash(3),
+                coordinator_pubkey: sample_hash(4),
+            },
+            Tx::BlueprintValidated {
+                draft_spec_manifest_hash: sample_hash(5),
+                audit_report_hash: sample_hash(6),
+            },
+            Tx::BlueprintConfirmed {
+                frozen_spec_manifest: vec![
+                    FileHash {
+                        path: "specs/core.rs".to_string(),
+                        blake3: sample_hash(7),
+                    },
+                    FileHash {
+                        path: "specs/invariants.rs".to_string(),
+                        blake3: sample_hash(8),
+                    },
+                ],
+            },
+            Tx::DagConfirmed {
+                tasks: vec![
+                    TaskNode {
+                        id: "task-a".to_string(),
+                        target_module: "crates/mod_a".to_string(),
+                        depends_on: vec![],
+                    },
+                    TaskNode {
+                        id: "task-b".to_string(),
+                        target_module: "crates/mod_b".to_string(),
+                        depends_on: vec!["task-a".to_string()],
+                    },
+                ],
+            },
+            Tx::WorkVerified {
+                final_commit_hash: "deadbeef1234567890".to_string(),
+                test_report_hash: sample_hash(9),
+            },
+            Tx::BlueprintSealed {
+                final_tip_hash: sample_hash(10),
+            },
+            Tx::AgentRegister {
+                worker_pubkey: sample_hash(11),
+                role: AgentRole::Worker,
+                model_tier: "tier-2".to_string(),
+            },
+            Tx::LockClaim {
+                task_id: "task-a".to_string(),
+                lease_until_ns: 1_700_000_000_000_000_000,
+            },
+            Tx::BoardPost {
+                task_id: "task-a".to_string(),
+                kind: BoardPostKind::Handoff,
+                payload_hash: sample_hash(12),
+            },
+            Tx::TaskSplit {
+                parent_task_id: "task-b".to_string(),
+                subtasks: vec![TaskNode {
+                    id: "task-b-1".to_string(),
+                    target_module: "crates/mod_b::part1".to_string(),
+                    depends_on: vec!["task-a".to_string()],
+                }],
+            },
+            Tx::ProofCandidate {
+                task_id: "task-a".to_string(),
+                git_commit_hash: "cafebabe01234567".to_string(),
+            },
+            Tx::ProofVerified {
+                task_id: "task-a".to_string(),
+                git_commit_hash: "cafebabe01234567".to_string(),
+                artifact_hash: sample_hash(13),
+            },
+            Tx::ProofRejected {
+                task_id: "task-a".to_string(),
+                git_commit_hash: "cafebabe01234567".to_string(),
+                error_log_hash: sample_hash(14),
+            },
+            Tx::LeaseExpire {
+                task_id: "task-a".to_string(),
+            },
+        ]
+    }
+
+    #[test]
+    fn roundtrip_all_tx_variants_and_canonical_hashes() {
+        let key = key_from_seed(42);
+        let mut prev_hash = GENESIS_PREV_HASH;
+
+        for (idx, tx) in all_tx_variants().into_iter().enumerate() {
+            let block = sign_block(&key, idx as u64, prev_hash, 1_000 + idx as i64, tx)
+                .expect("signing must succeed");
+            verify_block_signature(&block).expect("signature must verify");
+
+            let encoded_first = encode_block(&block).expect("encode must succeed");
+            let encoded_second = encode_block(&block).expect("re-encode must succeed");
+            assert_eq!(
+                encoded_first, encoded_second,
+                "encoding must be deterministic"
+            );
+
+            let decoded = decode_block(&encoded_first).expect("decode must succeed");
+            assert_eq!(decoded, block);
+
+            let hash = block_hash(&block).expect("block_hash must succeed");
+            assert_ne!(hash, prev_hash);
+            prev_hash = hash;
+        }
+    }
+
+    #[test]
+    fn agent_uuid_matches_blake3_prefix() {
+        let key = key_from_seed(7);
+        let pubkey = key.verifying_key().to_bytes();
+        let digest = blake3::hash(&pubkey);
+        let expected = &digest.as_bytes()[..16];
+        assert_eq!(agent_uuid_from_pubkey(&pubkey), expected);
+    }
+
+    #[test]
+    fn signature_verification_rejects_tampering_and_wrong_identity() {
+        let key = key_from_seed(99);
+        let block = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            123_456,
+            Tx::LeaseExpire {
+                task_id: "task-1".to_string(),
+            },
+        )
+        .expect("signing must succeed");
+
+        verify_block_signature(&block).expect("original block must verify");
+
+        // Tampered transaction payload
+        let mut tampered_tx = block.clone();
+        tampered_tx.tx = Tx::LeaseExpire {
+            task_id: "task-2".to_string(),
+        };
+        assert!(matches!(
+            verify_block_signature(&tampered_tx),
+            Err(ProtoError::InvalidSignature)
+        ));
+
+        // Tampered header field
+        let mut tampered_header = block.clone();
+        tampered_header.header.height = 1;
+        assert!(matches!(
+            verify_block_signature(&tampered_header),
+            Err(ProtoError::InvalidSignature)
+        ));
+
+        // Tampered signature byte
+        let mut tampered_sig = block.clone();
+        tampered_sig.signature[0] ^= 0x01;
+        assert!(matches!(
+            verify_block_signature(&tampered_sig),
+            Err(ProtoError::InvalidSignature)
+        ));
+
+        // Wrong signer_uuid
+        let mut wrong_uuid = block.clone();
+        wrong_uuid.header.signer_uuid[0] ^= 0xff;
+        assert!(matches!(
+            verify_block_signature(&wrong_uuid),
+            Err(ProtoError::SignerUuidMismatch)
+        ));
+
+        // Invalid Ed25519 public key (y = 2 is not a valid compressed Edwards point)
+        let mut invalid_pubkey = [0u8; 32];
+        invalid_pubkey[0] = 2;
+        let mut bad_pubkey_block = block;
+        bad_pubkey_block.header.signer_pubkey = invalid_pubkey;
+        bad_pubkey_block.header.signer_uuid = agent_uuid_from_pubkey(&invalid_pubkey);
+        assert!(matches!(
+            verify_block_signature(&bad_pubkey_block),
+            Err(ProtoError::InvalidPublicKey)
+        ));
+    }
+
+    #[test]
+    fn decode_block_rejects_truncated_and_trailing_bytes() {
+        let key = key_from_seed(5);
+        let block = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            10,
+            Tx::BoardPost {
+                task_id: "t".to_string(),
+                kind: BoardPostKind::Progress,
+                payload_hash: sample_hash(3),
+            },
+        )
+        .expect("signing must succeed");
+
+        let mut encoded = encode_block(&block).expect("encode must succeed");
+
+        // Truncated inside the 64-byte signature tail
+        let truncated = &encoded[..encoded.len() - 5];
+        assert!(matches!(
+            decode_block(truncated),
+            Err(ProtoError::Decode(_))
+        ));
+
+        // Trailing extra bytes
+        encoded.extend_from_slice(&[0xaa, 0xbb]);
+        assert!(matches!(
+            decode_block(&encoded),
+            Err(ProtoError::TrailingBytes { remaining: 2 })
+        ));
+    }
+
+    #[test]
+    fn framing_roundtrip_and_empty_file() {
+        let tmp = TempLedgerPath::new("roundtrip");
+        let key = key_from_seed(11);
+
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        assert!(FrameReader::read_all_and_recover(&tmp.path)
+            .expect("read empty")
+            .is_empty());
+
+        let b0 = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            100,
+            Tx::LeaseExpire {
+                task_id: "a".to_string(),
+            },
+        )
+        .expect("sign b0");
+        let h0 = block_hash(&b0).expect("hash b0");
+        let b1 = sign_block(
+            &key,
+            1,
+            h0,
+            200,
+            Tx::LeaseExpire {
+                task_id: "b".to_string(),
+            },
+        )
+        .expect("sign b1");
+
+        writer.append_block(&b0).expect("append b0");
+        writer.append_block(&b1).expect("append b1");
+        drop(writer);
+
+        let recovered = FrameReader::read_all_and_recover(&tmp.path).expect("read blocks");
+        assert_eq!(recovered, vec![b0, b1]);
+    }
+
+    #[test]
+    fn framing_recovers_truncated_eof_header_and_payload() {
+        let tmp = TempLedgerPath::new("eof-recovery");
+        let key = key_from_seed(21);
+
+        let b0 = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            100,
+            Tx::LockClaim {
+                task_id: "task-1".to_string(),
+                lease_until_ns: 999,
+            },
+        )
+        .expect("sign b0");
+
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        writer.append_block(&b0).expect("append b0");
+        drop(writer);
+
+        let valid_len = fs::metadata(&tmp.path).expect("metadata").len();
+
+        // Case 1: Incomplete 3-byte header tail at EOF
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&tmp.path)
+                .expect("open");
+            f.write_all(&[0x01, 0x02, 0x03]).expect("write tail");
+        }
+        let recovered = FrameReader::read_all_and_recover(&tmp.path).expect("recover header tail");
+        assert_eq!(recovered, vec![b0.clone()]);
+        assert_eq!(fs::metadata(&tmp.path).expect("metadata").len(), valid_len);
+
+        // Case 2: Valid 8-byte header claiming 64 payload bytes, but only 10 bytes written before crash
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(&tmp.path)
+                .expect("open");
+            f.write_all(&64u32.to_le_bytes()).expect("write len");
+            f.write_all(&0x1234_5678u32.to_le_bytes())
+                .expect("write crc");
+            f.write_all(&[0xde; 10]).expect("write partial payload");
+        }
+        let recovered = FrameReader::read_all_and_recover(&tmp.path).expect("recover payload tail");
+        assert_eq!(recovered, vec![b0]);
+        assert_eq!(fs::metadata(&tmp.path).expect("metadata").len(), valid_len);
+    }
+
+    #[test]
+    fn framing_rejects_mid_file_crc32_corruption_without_truncating() {
+        let tmp = TempLedgerPath::new("mid-corrupt");
+        let key = key_from_seed(33);
+
+        let b0 = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            10,
+            Tx::LeaseExpire {
+                task_id: "t0".to_string(),
+            },
+        )
+        .expect("sign b0");
+        let h0 = block_hash(&b0).expect("hash b0");
+        let b1 = sign_block(
+            &key,
+            1,
+            h0,
+            20,
+            Tx::LeaseExpire {
+                task_id: "t1".to_string(),
+            },
+        )
+        .expect("sign b1");
+        let h1 = block_hash(&b1).expect("hash b1");
+        let b2 = sign_block(
+            &key,
+            2,
+            h1,
+            30,
+            Tx::LeaseExpire {
+                task_id: "t2".to_string(),
+            },
+        )
+        .expect("sign b2");
+
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        writer.append_block(&b0).expect("append b0");
+        let frame1_offset = fs::metadata(&tmp.path).expect("metadata").len();
+        writer.append_block(&b1).expect("append b1");
+        writer.append_block(&b2).expect("append b2");
+        drop(writer);
+
+        let original_len = fs::metadata(&tmp.path).expect("metadata").len();
+
+        // Flip one bit inside frame 1's payload (after its 8-byte header)
+        {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&tmp.path)
+                .expect("open rw");
+            f.seek(SeekFrom::Start(frame1_offset + 8)).expect("seek");
+            let mut byte = [0u8; 1];
+            f.read_exact(&mut byte).expect("read byte");
+            byte[0] ^= 0x80;
+            f.seek(SeekFrom::Start(frame1_offset + 8))
+                .expect("seek back");
+            f.write_all(&byte).expect("write flipped byte");
+        }
+
+        let err = FrameReader::read_all_and_recover(&tmp.path).expect_err("must detect corruption");
+        assert!(matches!(
+            err,
+            ProtoError::CorruptedFrame { offset, expected, actual }
+                if offset == frame1_offset && expected != actual
+        ));
+        assert_eq!(
+            fs::metadata(&tmp.path).expect("metadata").len(),
+            original_len,
+            "mid-file corruption must not truncate the file"
+        );
+    }
+
+    #[test]
+    fn framing_rejects_corrupt_payload_with_matching_crc_and_missing_file() {
+        let tmp = TempLedgerPath::new("bad-payload");
+        let garbage = b"not-a-valid-postcard-block";
+        let crc = crc32fast::hash(garbage);
+
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp.path)
+                .expect("create");
+            f.write_all(&(garbage.len() as u32).to_le_bytes())
+                .expect("len");
+            f.write_all(&crc.to_le_bytes()).expect("crc");
+            f.write_all(garbage).expect("payload");
+        }
+
+        assert!(matches!(
+            FrameReader::read_all_and_recover(&tmp.path),
+            Err(ProtoError::Decode(_))
+        ));
+
+        let missing = TempLedgerPath::new("does-not-exist");
+        assert!(matches!(
+            FrameReader::read_all_and_recover(&missing.path),
+            Err(ProtoError::Io(_))
+        ));
+    }
+}

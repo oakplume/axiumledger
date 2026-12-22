@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 ledger-proto = { version = "0.1.0", path = "../ledger-proto" }
+thiserror = "2.0"

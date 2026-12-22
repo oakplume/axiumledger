@@ -1,0 +1,61 @@
+name: Quality Gates (Policy Q1 v1.0)
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Repository Hygiene (Q1.7)
+        run: ./tools/hygiene.sh . --report .artifacts/quality/repository-hygiene.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+
+      - name: Install Cargo quality tools
+        run: cargo install cargo-machete cargo-deny cargo-llvm-cov --locked
+
+      - name: Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Unused dependencies and advisories
+        run: |
+          cargo machete
+          cargo deny check
+
+      - name: Unit coverage (>= 95.00% exact)
+        run: |
+          mkdir -p .artifacts/quality
+          cargo llvm-cov clean --workspace
+          cargo llvm-cov --workspace --lib --locked --json --output-path .artifacts/quality/coverage-unit.json --fail-under-lines 95
+          cargo llvm-cov report --lcov --output-path .artifacts/quality/coverage-unit.lcov
+          node -e '
+            const fs = require("fs");
+            const cov = JSON.parse(fs.readFileSync(".artifacts/quality/coverage-unit.json", "utf8"));
+            const t = cov.data?.[0]?.totals?.lines;
+            if (!t || !Number.isInteger(t.count) || !Number.isInteger(t.covered) || t.count === 0 || t.covered * 100 < 95 * t.count) {
+              process.exit(1);
+            }
+          '
+
+      - name: Integration tests and release build
+        run: |
+          cargo test --workspace --tests --locked
+          cargo build --workspace --release --locked
