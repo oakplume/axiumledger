@@ -1,0 +1,105 @@
+# `harness-cli`
+
+Human Root Key & External Auditor CLI for key generation, 5-Gate workflow transitions, and live `swarm-board` inspection.
+
+## `keygen`
+
+Generate a new Ed25519 keypair from OS entropy and save the 32-byte hex seed file.
+
+```console
+harness-cli keygen --role <human|auditor|oracle|coordinator> --out <PATH>
+```
+
+## `submit-intent` (Gate 1)
+
+Submit Block 0 project intent and authorize the External Auditor, Verification Oracle, and Coordinator public keys.
+
+```console
+harness-cli submit-intent \
+  --file <INTENT_PATH> \
+  --key <HUMAN_KEY_PATH> \
+  --auditor-pubkey <HEX64> \
+  --oracle-pubkey <HEX64> \
+  --coordinator-pubkey <HEX64> \
+  --propose-addr <NNG_ADDR>
+```
+
+## `audit-blueprint` / `reject-blueprint` (Gate 2)
+
+Record an External Auditor validation or rejection report.
+
+```console
+harness-cli audit-blueprint \
+  --report <AUDIT_REPORT_PATH> \
+  --specs <SPECS_DIR> \
+  --key <AUDITOR_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+
+harness-cli reject-blueprint \
+  --report <AUDIT_REPORT_PATH> \
+  --key <AUDITOR_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+```
+
+## `confirm-blueprint` (Gate 3)
+
+Freeze the deterministic sorted BLAKE3 hash manifest for every file under `--specs`. Passing `--repo-root` also hashes `Cargo.toml`, `Cargo.lock`, `build.rs`, and `src/lib.rs` when present.
+
+```console
+harness-cli confirm-blueprint \
+  --specs <SPECS_DIR> \
+  [--repo-root <REPO_DIR>] \
+  --key <HUMAN_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+```
+
+## `confirm-dag` (Gate 4)
+
+Commit a JSON DAG file (`[TaskNode, ...]` or `{"tasks": [TaskNode, ...]}`) and unlock `AutonomousExecution`.
+
+```console
+harness-cli confirm-dag \
+  --dag <DAG_JSON_PATH> \
+  --key <HUMAN_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+```
+
+## `swarm-board`
+
+Query `GetState` to render the live workflow phase, DAG task locks, and `BoardPost` feed. Pass `--follow` with `--tip-addr` to stream live blocks from `Pub0`.
+
+```console
+harness-cli swarm-board \
+  --propose-addr <NNG_ADDR> \
+  [--tip-addr <NNG_ADDR>] \
+  [--follow] \
+  [--max-events <N>]
+```
+
+## `verify-work` / `reject-work` (Gate 5a)
+
+Record the External Auditor's final verification verdict or reopen specific tasks to `READY`.
+
+```console
+harness-cli verify-work \
+  --report <TEST_REPORT_PATH> \
+  --commit <GIT_COMMIT_HASH> \
+  --key <AUDITOR_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+
+harness-cli reject-work \
+  --report <TEST_REPORT_PATH> \
+  --reopen <TASK_ID> [--reopen <TASK_ID> ...] \
+  --key <AUDITOR_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+```
+
+## `seal` (Gate 5b)
+
+Seal the ledger at its current tip hash and write a permanent anchor record to `meta.ledger`.
+
+```console
+harness-cli seal \
+  --key <HUMAN_KEY_PATH> \
+  --propose-addr <NNG_ADDR>
+```
