@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,10 @@ use nng::{Message, Protocol, Socket};
 
 use crate::blobs::BlobStore;
 use crate::error::LedgerdError;
+use crate::http::{start_http_server, EventHub, HttpServerConfig};
 use crate::immutability::{apply_append_only, apply_immutable, remove_append_only};
 use crate::meta::{append_meta_anchor, MetaAnchor};
+use crate::query::block_to_json;
 use crate::rpc::{decode_request, encode_response, ProposeRequest, ProposeResponse};
 
 const REP_POLL_TIMEOUT: Duration = Duration::from_millis(50);
@@ -32,14 +34,18 @@ pub struct SequencerConfig {
     pub propose_addr: String,
     pub tip_addr: String,
     pub max_clock_skew_ns: Option<i64>,
+    /// Optional HTTP/HTTPS(+mTLS) Control Plane & remote RPC server configuration.
+    pub http: Option<HttpServerConfig>,
 }
 
-/// Handle to a running [`SequencerServer`] thread.
+/// Handle to a running [`SequencerServer`] thread (and optional HTTP/TLS Control Plane server).
 pub struct ServerHandle {
     shutdown: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
+    http_join_handle: Option<JoinHandle<()>>,
     propose_addr: String,
     tip_addr: String,
+    http_addr: Option<String>,
 }
 
 impl ServerHandle {
@@ -53,10 +59,18 @@ impl ServerHandle {
         &self.tip_addr
     }
 
-    /// Signals the sequencer loop to stop and waits for the background thread to exit cleanly.
+    /// Returns the bound HTTP/HTTPS Control Plane address (`ip:port`), if enabled.
+    pub fn http_addr(&self) -> Option<&str> {
+        self.http_addr.as_deref()
+    }
+
+    /// Signals all server loops to stop and waits for background threads to exit cleanly.
     pub fn shutdown(mut self) -> Result<(), LedgerdError> {
         self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.join_handle.take() {
+            handle.join().map_err(|_| LedgerdError::ThreadJoin)?;
+        }
+        if let Some(handle) = self.http_join_handle.take() {
             handle.join().map_err(|_| LedgerdError::ThreadJoin)?;
         }
         Ok(())
@@ -69,6 +83,11 @@ impl Drop for ServerHandle {
         if let Some(handle) = self.join_handle.take() {
             if handle.join().is_err() {
                 tracing::error!("sequencer background thread panicked during drop");
+            }
+        }
+        if let Some(handle) = self.http_join_handle.take() {
+            if handle.join().is_err() {
+                tracing::error!("HTTP control plane background thread panicked during drop");
             }
         }
     }
@@ -125,8 +144,9 @@ impl SequencerServer {
         let thread_shutdown = Arc::clone(&shutdown);
         let propose_addr = config.propose_addr.clone();
         let tip_addr = config.tip_addr.clone();
+        let events = Arc::new(EventHub::default());
 
-        let mut engine = SequencerEngine {
+        let engine = Arc::new(Mutex::new(SequencerEngine {
             state,
             blocks,
             writer,
@@ -134,12 +154,24 @@ impl SequencerServer {
             ledger_path: config.ledger_path,
             meta_ledger_path: config.meta_ledger_path,
             max_clock_skew_ns: config.max_clock_skew_ns,
+            pub_socket: Some(pub_socket),
+            events: Arc::clone(&events),
+        }));
+
+        let (http_addr, http_join_handle) = if let Some(http_cfg) = config.http {
+            let (bound, handle) =
+                start_http_server(http_cfg, Arc::clone(&engine), events, Arc::clone(&shutdown))?;
+            tracing::info!(http_addr = %bound, "ledgerd HTTP/TLS Control Plane started");
+            (Some(bound), Some(handle))
+        } else {
+            (None, None)
         };
 
+        let loop_engine = Arc::clone(&engine);
         let join_handle = thread::Builder::new()
             .name("ledgerd-sequencer".to_string())
             .spawn(move || {
-                run_sequencer_loop(&mut engine, &rep_socket, &pub_socket, &thread_shutdown);
+                run_sequencer_loop(&loop_engine, &rep_socket, &thread_shutdown);
             })?;
 
         tracing::info!(
@@ -151,8 +183,10 @@ impl SequencerServer {
         Ok(ServerHandle {
             shutdown,
             join_handle: Some(join_handle),
+            http_join_handle,
             propose_addr,
             tip_addr,
+            http_addr,
         })
     }
 }
@@ -165,14 +199,12 @@ pub(crate) struct SequencerEngine {
     pub(crate) ledger_path: PathBuf,
     pub(crate) meta_ledger_path: PathBuf,
     pub(crate) max_clock_skew_ns: Option<i64>,
+    pub(crate) pub_socket: Option<Socket>,
+    pub(crate) events: Arc<EventHub>,
 }
 
 impl SequencerEngine {
-    pub(crate) fn handle_request(
-        &mut self,
-        request: ProposeRequest,
-        pub_socket: Option<&Socket>,
-    ) -> ProposeResponse {
+    pub(crate) fn handle_request(&mut self, request: ProposeRequest) -> ProposeResponse {
         match request {
             ProposeRequest::GetState => ProposeResponse::StateSnapshot {
                 phase: self.state.phase,
@@ -207,7 +239,7 @@ impl SequencerEngine {
             ProposeRequest::ProposeBlock {
                 expected_prev_hash,
                 block,
-            } => self.handle_propose_block(expected_prev_hash, block, pub_socket),
+            } => self.handle_propose_block(expected_prev_hash, block),
         }
     }
 
@@ -215,7 +247,6 @@ impl SequencerEngine {
         &mut self,
         expected_prev_hash: [u8; 32],
         block: Block,
-        pub_socket: Option<&Socket>,
     ) -> ProposeResponse {
         if let Some(max_skew) = self.max_clock_skew_ns {
             let now_ns = current_unix_time_ns();
@@ -257,11 +288,12 @@ impl SequencerEngine {
         self.state = candidate_state;
         self.blocks.push(block.clone());
 
-        if let Some(socket) = pub_socket {
+        if let Some(socket) = self.pub_socket.as_ref() {
             if let Err(err) = broadcast_block(socket, &block) {
                 tracing::warn!(height = committed_height, error = %err, "Pub0 broadcast failed");
             }
         }
+        self.events.broadcast(&block_to_json(&block).to_string());
 
         if matches!(block.tx, Tx::BlueprintSealed { .. }) {
             let anchor = MetaAnchor {
@@ -293,7 +325,7 @@ pub(crate) fn resolve_blobs_dir(ledger_path: &Path, blobs_dir: Option<PathBuf>) 
     })
 }
 
-fn current_unix_time_ns() -> i64 {
+pub(crate) fn current_unix_time_ns() -> i64 {
     let dur = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -320,16 +352,20 @@ pub(crate) fn send_reply(
 }
 
 pub(crate) fn run_sequencer_loop(
-    engine: &mut SequencerEngine,
+    engine: &Arc<Mutex<SequencerEngine>>,
     rep_socket: &Socket,
-    pub_socket: &Socket,
     shutdown: &AtomicBool,
 ) {
     while !shutdown.load(Ordering::Acquire) {
         match rep_socket.recv() {
             Ok(msg) => {
                 let response = match decode_request(msg.as_slice()) {
-                    Ok(request) => engine.handle_request(request, Some(pub_socket)),
+                    Ok(request) => match engine.lock() {
+                        Ok(mut guard) => guard.handle_request(request),
+                        Err(_) => ProposeResponse::Rejected {
+                            reason: "sequencer lock poisoned".to_string(),
+                        },
+                    },
                     Err(err) => ProposeResponse::Rejected {
                         reason: format!("invalid request: {err}"),
                     },

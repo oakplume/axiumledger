@@ -1,0 +1,382 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AxiomLedger Control Plane</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --panel: #131822;
+    --panel-alt: #181f2c;
+    --border: #252f42;
+    --text: #e6edf3;
+    --muted: #8b9bb4;
+    --accent: #38bdf8;
+    --green: #22c55e;
+    --amber: #f59e0b;
+    --red: #ef4444;
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px; line-height: 1.45;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--amber); display: inline-block; }
+  .dot.live { background: var(--green); box-shadow: 0 0 8px var(--green); }
+  .dot.err { background: var(--red); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; font-size: 11px; font-weight: 600;
+    background: var(--panel-alt); border: 1px solid var(--border); color: var(--text);
+  }
+  .pill.green { border-color: #166534; color: #4ade80; background: #052e16; }
+  .pill.amber { border-color: #854d0e; color: #fbbf24; background: #422006; }
+  .pill.red { border-color: #991b1b; color: #f87171; background: #450a0a; }
+  .pill.blue { border-color: #075985; color: #38bdf8; background: #082f49; }
+  .pill.purple { border-color: #5b21b6; color: #c4b5fd; background: #2e1065; }
+  .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  button, .btn {
+    background: var(--panel-alt); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 10px; font-size: 12px; cursor: pointer; font-weight: 600;
+    text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+  }
+  button:hover, .btn:hover { border-color: var(--accent); color: #fff; }
+  button.primary { background: #0284c7; border-color: #0369a1; color: #fff; }
+  input[type="text"], input[type="password"] {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 10px; font-family: var(--mono); font-size: 12px;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  main { padding: 14px 18px 40px; max-width: 1680px; margin: 0 auto; display: grid; gap: 14px; }
+  .stats-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 8px;
+  }
+  .card-title {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+    color: var(--muted); font-weight: 700; display: flex; justify-content: space-between; align-items: center;
+  }
+  .stat-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+  .stat-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .gates { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; }
+  .gate {
+    padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-alt);
+    font-size: 12px;
+  }
+  .gate.done { border-color: #166534; background: #072213; }
+  .gate.active { border-color: #0284c7; background: #0a253a; }
+  .gate-num { font-size: 10px; text-transform: uppercase; color: var(--muted); font-weight: 700; }
+  .query-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .query-bar input { flex: 1; min-width: 260px; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip {
+    font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 4px;
+    background: var(--panel-alt); border: 1px solid var(--border); color: var(--accent); cursor: pointer;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .two-col { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; }
+  @media (max-width: 1080px) { .two-col { grid-template-columns: 1fr; } }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th {
+    text-align: left; color: var(--muted); font-size: 11px; text-transform: uppercase;
+    letter-spacing: 0.04em; border-bottom: 1px solid var(--border); padding: 6px 8px;
+  }
+  td { border-bottom: 1px solid #1b2333; padding: 6px 8px; vertical-align: top; }
+  tr.clickable:hover { background: var(--panel-alt); cursor: pointer; }
+  .mono { font-family: var(--mono); }
+  .scroll { max-height: 360px; overflow-y: auto; }
+  .bar-row { display: grid; grid-template-columns: 165px 1fr 44px; align-items: center; gap: 8px; font-size: 11px; }
+  .bar-track { height: 10px; background: var(--bg); border-radius: 4px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; background: var(--accent); }
+  pre.inspector {
+    margin: 0; background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    padding: 10px; font-family: var(--mono); font-size: 11px; overflow: auto; max-height: 260px;
+    color: #93c5fd;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span id="sse-dot" class="dot"></span>
+    <span>AxiomLedger Control Plane</span>
+    <span id="phase-pill" class="pill blue">Connecting...</span>
+    <span id="tip-pill" class="pill mono">tip: -</span>
+  </div>
+  <div class="header-actions">
+    <input id="token-input" type="password" placeholder="API Bearer Token (optional)" style="width:190px" />
+    <button onclick="saveTokenAndReconnect()">Connect</button>
+    <button onclick="downloadEvidence('slsa')">Export SLSA v1</button>
+    <button onclick="downloadEvidence('json')">Export Evidence</button>
+    <button onclick="openMetrics()">/metrics</button>
+  </div>
+</header>
+
+<main>
+  <section class="stats-grid">
+    <div class="card"><div class="card-title">Block Height</div><div id="st-height" class="stat-val">0</div><div id="st-blocks" class="stat-sub">0 blocks committed</div></div>
+    <div class="card"><div class="card-title">Tasks Completed</div><div id="st-done" class="stat-val">0 / 0</div><div id="st-pct" class="stat-sub">0% complete</div></div>
+    <div class="card"><div class="card-title">Active / Expired Leases</div><div id="st-leases" class="stat-val">0 / 0</div><div class="stat-sub">real-time lock health</div></div>
+    <div class="card"><div class="card-title">Rejections</div><div id="st-rej" class="stat-val">0</div><div class="stat-sub">oracle &amp; auditor gates</div></div>
+    <div class="card"><div class="card-title">Auditor Approvals (M-of-N)</div><div id="st-aud" class="stat-val">0 / 1</div><div id="st-sod" class="stat-sub">SoD enforced</div></div>
+    <div class="card"><div class="card-title">Registered Agents</div><div id="st-agents" class="stat-val">0</div><div class="stat-sub">ephemeral worker keys</div></div>
+  </section>
+
+  <section class="card">
+    <div class="card-title"><span>5-Gate Cryptographic Workflow Spine</span><span id="policy-paths" class="mono"></span></div>
+    <div id="gates" class="gates"></div>
+  </section>
+
+  <section class="card">
+    <div class="card-title">
+      <span>Real-Time Ledger Query Explorer</span>
+      <span id="query-meta" class="mono"></span>
+    </div>
+    <div class="query-bar">
+      <input id="query-input" type="text" placeholder="Filter: tx=ProofRejected task=task_1 signer=a1b2 commit=dead height>=0 status=Locked limit=100" />
+      <button class="primary" onclick="runQuery()">Run Query</button>
+      <button onclick="clearQuery()">Reset</button>
+    </div>
+    <div class="chips">
+      <span class="chip" onclick="setQuery('tx=ProofVerified')">tx=ProofVerified</span>
+      <span class="chip" onclick="setQuery('tx=ProofRejected')">tx=ProofRejected</span>
+      <span class="chip" onclick="setQuery('status=Locked')">status=Locked</span>
+      <span class="chip" onclick="setQuery('status=Completed')">status=Completed</span>
+      <span class="chip" onclick="setQuery('tx=WorkVerified')">tx=WorkVerified</span>
+      <span class="chip" onclick="setQuery('tx=OrgPolicySet')">tx=OrgPolicySet</span>
+      <span class="chip" onclick="setQuery('limit=50')">limit=50</span>
+    </div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <div class="card-title"><span>Live Cryptographic Block Stream</span><span class="mono">Click row to inspect</span></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>H</th><th>Tx</th><th>Task</th><th>Signer</th><th>Summary</th></tr></thead>
+          <tbody id="blocks-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Transaction Distribution &amp; Block Inspector</span></div>
+      <div id="tx-chart" style="display:grid;gap:6px"></div>
+      <pre id="inspector" class="inspector">Click any block row to inspect its cryptographic header, BLAKE3 hash, and payload.</pre>
+    </div>
+  </section>
+
+  <section class="two-col">
+    <div class="card">
+      <div class="card-title"><span>DAG Task Matrix</span><span id="tasks-count" class="mono"></span></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Task</th><th>Module</th><th>Status</th><th>Lease</th><th>Commit</th></tr></thead>
+          <tbody id="tasks-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title"><span>Frozen Spec Manifest</span><span id="specs-count" class="mono"></span></div>
+      <div class="scroll">
+        <table>
+          <thead><tr><th>Path</th><th>BLAKE3 Digest</th></tr></thead>
+          <tbody id="specs-body"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+let apiToken = localStorage.getItem('axiomledger_token') || '';
+let eventSource = null;
+let lastQuery = '';
+document.getElementById('token-input').value = apiToken;
+
+function authHeaders() {
+  return apiToken ? { 'Authorization': 'Bearer ' + apiToken } : {};
+}
+function withTokenParam(url) {
+  if (!apiToken) return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return url + sep + 'token=' + encodeURIComponent(apiToken);
+}
+function saveTokenAndReconnect() {
+  apiToken = document.getElementById('token-input').value.trim();
+  localStorage.setItem('axiomledger_token', apiToken);
+  refreshAll();
+  connectSSE();
+}
+function statusPillClass(status) {
+  if (status === 'Completed' || status === 'Sealed') return 'green';
+  if (status === 'Locked' || status === 'PendingVerification') return 'amber';
+  if (status === 'Blocked') return 'purple';
+  return 'blue';
+}
+function txPillClass(tx) {
+  if (tx.includes('Rejected') || tx.includes('Expire')) return 'red';
+  if (tx.includes('Verified') || tx.includes('Sealed') || tx.includes('Confirmed')) return 'green';
+  if (tx.includes('Lock') || tx.includes('Candidate') || tx.includes('Revision')) return 'amber';
+  return 'blue';
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function fetchJson(path) {
+  const res = await fetch(path, { headers: authHeaders() });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return await res.json();
+}
+
+function renderGates(phaseIndex) {
+  const defs = [
+    { idx: 1, num: 'Gate 1', name: 'Intent Submitted' },
+    { idx: 2, num: 'Gate 2', name: 'Blueprint Audited' },
+    { idx: 3, num: 'Gate 3', name: 'Spec Frozen' },
+    { idx: 4, num: 'Gate 4', name: 'DAG Autonomous' },
+    { idx: 5, num: 'Gate 5a', name: 'External Verify' },
+    { idx: 7, num: 'Gate 5b', name: 'Ledger Sealed' }
+  ];
+  document.getElementById('gates').innerHTML = defs.map(g => {
+    const cls = phaseIndex >= g.idx ? (phaseIndex === g.idx && g.idx < 7 ? 'gate active' : 'gate done') : 'gate';
+    return '<div class="' + cls + '"><div class="gate-num">' + g.num + '</div><div>' + g.name + '</div></div>';
+  }).join('');
+}
+
+function renderState(st) {
+  document.getElementById('phase-pill').textContent = st.phase;
+  document.getElementById('phase-pill').className = 'pill ' + statusPillClass(st.phase);
+  document.getElementById('tip-pill').textContent = 'tip: ' + (st.tip_hash || '').slice(0, 14);
+  document.getElementById('st-height').textContent = st.height;
+  document.getElementById('st-blocks').textContent = st.metrics.total_blocks + ' blocks committed';
+  const done = (st.metrics.task_status_counts && st.metrics.task_status_counts.Completed) || 0;
+  const total = st.metrics.total_tasks || 0;
+  document.getElementById('st-done').textContent = done + ' / ' + total;
+  document.getElementById('st-pct').textContent = (total ? Math.round((done * 100) / total) : 0) + '% complete';
+  document.getElementById('st-leases').textContent = st.metrics.active_leases + ' / ' + st.metrics.expired_leases;
+  document.getElementById('st-rej').textContent = st.metrics.rejections;
+  document.getElementById('st-aud').textContent = st.policy.current_auditor_approvals + ' / ' + st.policy.required_auditor_approvals;
+  document.getElementById('st-agents').textContent = st.metrics.registered_agents;
+  document.getElementById('policy-paths').textContent = st.policy.protected_paths.length
+    ? 'protected: ' + st.policy.protected_paths.join(', ')
+    : 'protected: none';
+
+  renderGates(st.phase_index);
+
+  const txEntries = Object.entries(st.metrics.tx_counts || {}).sort((a, b) => b[1] - a[1]);
+  const maxTx = txEntries.length ? txEntries[0][1] : 1;
+  document.getElementById('tx-chart').innerHTML = txEntries.slice(0, 8).map(([k, v]) => {
+    const pct = Math.max(4, Math.round((v * 100) / maxTx));
+    return '<div class="bar-row"><span class="mono">' + esc(k) + '</span><div class="bar-track"><div class="bar-fill" style="width:' + pct + '%"></div></div><span class="mono">' + v + '</span></div>';
+  }).join('');
+
+  document.getElementById('specs-count').textContent = st.frozen_spec_manifest.length + ' files';
+  document.getElementById('specs-body').innerHTML = st.frozen_spec_manifest.map(f =>
+    '<tr><td class="mono">' + esc(f.path) + '</td><td class="mono">' + esc(f.blake3.slice(0, 24)) + '...</td></tr>'
+  ).join('') || '<tr><td colspan="2" style="color:var(--muted)">No frozen specs yet</td></tr>';
+}
+
+function renderQueryResult(res) {
+  document.getElementById('query-meta').textContent =
+    res.matched_block_count + ' blocks, ' + res.matched_task_count + ' tasks';
+
+  const tbody = document.getElementById('blocks-body');
+  tbody.innerHTML = res.blocks.map((b, i) =>
+    '<tr class="clickable" data-idx="' + i + '">' +
+      '<td class="mono">' + b.height + '</td>' +
+      '<td><span class="pill ' + txPillClass(b.tx_kind) + '">' + esc(b.tx_kind) + '</span></td>' +
+      '<td class="mono">' + esc(b.task_id || '-') + '</td>' +
+      '<td class="mono">' + esc((b.signer_uuid || '').slice(0, 10)) + '</td>' +
+      '<td>' + esc(b.summary) + '</td>' +
+    '</tr>'
+  ).join('') || '<tr><td colspan="5" style="color:var(--muted)">No matching blocks</td></tr>';
+
+  tbody.querySelectorAll('tr.clickable').forEach(row => {
+    row.addEventListener('click', () => {
+      const blk = res.blocks[Number(row.dataset.idx)];
+      document.getElementById('inspector').textContent = JSON.stringify(blk, null, 2);
+    });
+  });
+
+  document.getElementById('tasks-count').textContent = res.matched_task_count + ' tasks';
+  document.getElementById('tasks-body').innerHTML = res.tasks.map(t => {
+    const lease = t.lease_expired ? '<span class="pill red">EXPIRED</span>' : '-';
+    const commit = t.verified_commit || t.pending_commit || '-';
+    return '<tr>' +
+      '<td class="mono">' + esc(t.id) + '</td>' +
+      '<td class="mono">' + esc(t.target_module) + '</td>' +
+      '<td><span class="pill ' + statusPillClass(t.status) + '">' + esc(t.status) + '</span></td>' +
+      '<td>' + lease + '</td>' +
+      '<td class="mono">' + esc(commit.slice(0, 12)) + '</td>' +
+    '</tr>';
+  }).join('') || '<tr><td colspan="5" style="color:var(--muted)">No matching tasks</td></tr>';
+}
+
+async function refreshAll() {
+  try {
+    const [st, qr] = await Promise.all([
+      fetchJson('/api/v1/state'),
+      fetchJson('/api/v1/query?q=' + encodeURIComponent(lastQuery))
+    ]);
+    renderState(st);
+    renderQueryResult(qr);
+  } catch (e) {
+    document.getElementById('sse-dot').className = 'dot err';
+    document.getElementById('phase-pill').textContent = 'Auth / Conn Error (' + e.message + ')';
+    document.getElementById('phase-pill').className = 'pill red';
+  }
+}
+
+function setQuery(q) {
+  document.getElementById('query-input').value = q;
+  runQuery();
+}
+function clearQuery() {
+  document.getElementById('query-input').value = '';
+  runQuery();
+}
+async function runQuery() {
+  lastQuery = document.getElementById('query-input').value.trim();
+  const qr = await fetchJson('/api/v1/query?q=' + encodeURIComponent(lastQuery));
+  renderQueryResult(qr);
+}
+function downloadEvidence(fmt) {
+  window.open(withTokenParam('/api/v1/evidence?format=' + fmt), '_blank');
+}
+function openMetrics() {
+  window.open(withTokenParam('/metrics'), '_blank');
+}
+
+function connectSSE() {
+  if (eventSource) eventSource.close();
+  eventSource = new EventSource(withTokenParam('/api/v1/events'));
+  eventSource.onopen = () => {
+    document.getElementById('sse-dot').className = 'dot live';
+  };
+  eventSource.onmessage = () => { refreshAll(); };
+  eventSource.onerror = () => {
+    document.getElementById('sse-dot').className = 'dot err';
+  };
+}
+
+document.getElementById('query-input').addEventListener('keydown', e => {
+  if (e.key === 'Enter') runQuery();
+});
+
+refreshAll();
+connectSSE();
+</script>
+</body>
+</html>

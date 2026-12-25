@@ -238,6 +238,7 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         propose_addr: ws.propose_addr(),
         tip_addr: ws.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start ledgerd");
 

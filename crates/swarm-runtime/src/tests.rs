@@ -152,6 +152,7 @@ fn start_sequencer_at_autonomous(
         propose_addr: propose_addr.clone(),
         tip_addr,
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start sequencer");
 
@@ -1415,6 +1416,7 @@ fn cli_parsing_and_run_with_args_lifecycle() {
         propose_addr: pre_propose.clone(),
         tip_addr: pre_tip.clone(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start pre-exec server");
 

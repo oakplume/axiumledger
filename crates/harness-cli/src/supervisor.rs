@@ -51,6 +51,16 @@ pub struct UpOptions {
     pub verify_cmd: Option<String>,
     pub verify_args: Vec<String>,
     pub no_swarm: bool,
+    /// Optional HTTP/HTTPS Control Plane UI & remote RPC bind address (e.g. `127.0.0.1:8080`).
+    pub http_addr: Option<String>,
+    /// Optional Bearer API token for Control Plane & remote RPC endpoints.
+    pub api_token: Option<String>,
+    /// Optional PEM-encoded TLS server certificate chain.
+    pub tls_cert: Option<PathBuf>,
+    /// Optional PEM-encoded TLS server private key.
+    pub tls_key: Option<PathBuf>,
+    /// Optional PEM-encoded client CA bundle for strict mTLS.
+    pub tls_client_ca: Option<PathBuf>,
 }
 
 /// Command-line specification for a single isolated child daemon process.
@@ -88,7 +98,7 @@ pub fn run_daemon(kind: DaemonKind, stop: &AtomicBool) -> ExitCode {
 pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<DaemonSpec> {
     let mut specs = Vec::with_capacity(3);
 
-    let ledgerd_args = vec![
+    let mut ledgerd_args = vec![
         "daemon".to_string(),
         "ledgerd".to_string(),
         "--ledger".to_string(),
@@ -102,6 +112,26 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
         "--tip-addr".to_string(),
         loaded.config.tip_addr.clone(),
     ];
+    if let Some(addr) = &opts.http_addr {
+        ledgerd_args.push("--http-addr".to_string());
+        ledgerd_args.push(addr.clone());
+    }
+    if let Some(token) = &opts.api_token {
+        ledgerd_args.push("--api-token".to_string());
+        ledgerd_args.push(token.clone());
+    }
+    if let Some(cert) = &opts.tls_cert {
+        ledgerd_args.push("--tls-cert".to_string());
+        ledgerd_args.push(cert.to_string_lossy().into_owned());
+    }
+    if let Some(key) = &opts.tls_key {
+        ledgerd_args.push("--tls-key".to_string());
+        ledgerd_args.push(key.to_string_lossy().into_owned());
+    }
+    if let Some(ca) = &opts.tls_client_ca {
+        ledgerd_args.push("--tls-client-ca".to_string());
+        ledgerd_args.push(ca.to_string_lossy().into_owned());
+    }
     specs.push(DaemonSpec {
         name: "ledgerd",
         args: ledgerd_args,

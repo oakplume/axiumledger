@@ -12,6 +12,9 @@ spec:
   selector:
     app: axiomledger-ledgerd
   ports:
+    - name: control-plane
+      port: 8443
+      targetPort: 8443
     - name: propose
       port: 7100
       targetPort: 7100
@@ -52,21 +55,53 @@ spec:
                 --blobs-dir /var/lib/axiomledger/blobs \
                 --human-root-pubkey "${HUMAN_ROOT_PUBKEY}" \
                 --propose-addr tcp://0.0.0.0:7100 \
-                --tip-addr tcp://0.0.0.0:7101
+                --tip-addr tcp://0.0.0.0:7101 \
+                --http-addr 0.0.0.0:8443 \
+                --tls-cert /etc/axiomledger/tls/tls.crt \
+                --tls-key /etc/axiomledger/tls/tls.key \
+                --tls-client-ca /etc/axiomledger/tls/ca.crt
           env:
             - name: HUMAN_ROOT_PUBKEY
               valueFrom:
                 secretKeyRef:
                   name: axiomledger-config
                   key: human_root_pubkey
+            - name: AXIOMLEDGER_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: axiomledger-config
+                  key: api_token
           ports:
+            - containerPort: 8443
+              name: control-plane
             - containerPort: 7100
               name: propose
             - containerPort: 7101
               name: tip
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8443
+              scheme: HTTPS
+            initialDelaySeconds: 5
+            periodSeconds: 10
           volumeMounts:
             - name: ledger-data
               mountPath: /var/lib/axiomledger
+            - name: tls-certs
+              mountPath: /etc/axiomledger/tls
+              readOnly: true
+      volumes:
+        - name: tls-certs
+          secret:
+            secretName: axiomledger-tls
   volumeClaimTemplates:
     - metadata:
         name: ledger-data

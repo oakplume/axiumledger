@@ -181,6 +181,7 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start ledgerd");
 

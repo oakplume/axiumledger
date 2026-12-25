@@ -11,6 +11,7 @@ use clap::Parser;
 use ledger_proto::PubKey32;
 
 use crate::error::LedgerdError;
+use crate::http::HttpServerConfig;
 use crate::server::{SequencerConfig, SequencerServer};
 
 /// Single-writer sequencer daemon for `verus-harness`.
@@ -44,6 +45,26 @@ pub struct CliArgs {
     /// Maximum allowed wall-clock skew in seconds for proposed blocks (0 disables skew checks).
     #[arg(long, default_value_t = 300)]
     pub max_clock_skew_secs: u64,
+
+    /// Optional HTTP/HTTPS bind address for the Control Plane UI, query API, SSE stream, and remote RPC (e.g. `0.0.0.0:8443`).
+    #[arg(long)]
+    pub http_addr: Option<String>,
+
+    /// Optional Bearer API token required for `/api/*` and `/metrics` endpoints (also reads `AXIOMLEDGER_API_TOKEN`).
+    #[arg(long)]
+    pub api_token: Option<String>,
+
+    /// PEM-encoded TLS server certificate chain (enables HTTPS on `--http-addr`).
+    #[arg(long)]
+    pub tls_cert: Option<PathBuf>,
+
+    /// PEM-encoded TLS server private key.
+    #[arg(long)]
+    pub tls_key: Option<PathBuf>,
+
+    /// Optional PEM-encoded client CA bundle (enables strict mutual TLS / mTLS).
+    #[arg(long)]
+    pub tls_client_ca: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -59,6 +80,16 @@ impl CliArgs {
                     .saturating_mul(1_000_000_000),
             )
         };
+        let api_token = self
+            .api_token
+            .or_else(|| std::env::var("AXIOMLEDGER_API_TOKEN").ok());
+        let http = self.http_addr.map(|bind_addr| HttpServerConfig {
+            bind_addr,
+            api_token,
+            tls_cert: self.tls_cert,
+            tls_key: self.tls_key,
+            tls_client_ca: self.tls_client_ca,
+        });
         Ok(SequencerConfig {
             ledger_path: self.ledger,
             meta_ledger_path: self.meta_ledger,
@@ -67,6 +98,7 @@ impl CliArgs {
             propose_addr: self.propose_addr,
             tip_addr: self.tip_addr,
             max_clock_skew_ns,
+            http,
         })
     }
 }

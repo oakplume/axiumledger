@@ -111,6 +111,7 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
 
     let server = SequencerServer::start(config.clone()).expect("start sequencer");

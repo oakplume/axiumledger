@@ -601,6 +601,7 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         max_clock_skew_ns: Some(300_000_000_000),
+        http: None,
     })
     .expect("start sequencer");
 
@@ -1157,11 +1158,23 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verify_cmd: Some("pytest".to_string()),
             verify_args: vec!["-q".to_string()],
             no_swarm: false,
+            http_addr: Some("127.0.0.1:8443".to_string()),
+            api_token: Some("secret-token".to_string()),
+            tls_cert: Some(PathBuf::from("tls.crt")),
+            tls_key: Some(PathBuf::from("tls.key")),
+            tls_client_ca: Some(PathBuf::from("ca.crt")),
         },
     );
     assert_eq!(preset_specs.len(), 3);
     assert_eq!(preset_specs[0].name, "ledgerd");
     assert!(preset_specs[0].args.contains(&"ledgerd".to_string()));
+    assert!(preset_specs[0].args.contains(&"--http-addr".to_string()));
+    assert!(preset_specs[0].args.contains(&"--api-token".to_string()));
+    assert!(preset_specs[0].args.contains(&"--tls-cert".to_string()));
+    assert!(preset_specs[0].args.contains(&"--tls-key".to_string()));
+    assert!(preset_specs[0]
+        .args
+        .contains(&"--tls-client-ca".to_string()));
     assert_eq!(preset_specs[1].name, "oracle");
     assert!(preset_specs[1].args.contains(&"--mock-verus".to_string()));
     assert!(preset_specs[1].args.contains(&"--verus-bin".to_string()));
@@ -1186,6 +1199,11 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verify_cmd: None,
             verify_args: Vec::new(),
             no_swarm: false,
+            http_addr: None,
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
         },
     );
     assert!(custom_specs[2].args.contains(&"--worker-cmd".to_string()));
@@ -1206,6 +1224,11 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verify_cmd: None,
             verify_args: Vec::new(),
             no_swarm: true,
+            http_addr: None,
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
         },
     );
     assert_eq!(no_swarm_specs.len(), 2);
@@ -1228,6 +1251,11 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verify_cmd: None,
             verify_args: Vec::new(),
             no_swarm: false,
+            http_addr: None,
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
         },
         &stop,
         &mut out,
@@ -1301,6 +1329,7 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         max_clock_skew_ns: Some(300_000_000_000),
+        http: None,
     })
     .expect("start sequencer");
 
@@ -1870,6 +1899,11 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
             verify_cmd: None,
             verify_args: Vec::new(),
             no_swarm: true,
+            http_addr: None,
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
         },
         &mut Vec::new(),
     )
@@ -1995,6 +2029,11 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         verify_cmd: None,
         verify_args: Vec::new(),
         no_swarm: false,
+        http_addr: None,
+        api_token: None,
+        tls_cert: None,
+        tls_key: None,
+        tls_client_ca: None,
     };
 
     // 1. Missing executable returns an I/O error cleanly.
@@ -2052,6 +2091,7 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         max_clock_skew_ns: Some(300_000_000_000),
+        http: None,
     })
     .expect("start sequencer");
 

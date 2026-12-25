@@ -174,6 +174,21 @@ pub enum Command {
         /// Start only `ledgerd` and `verus-oracle` without spawning `swarm-runtime`.
         #[arg(long, default_value_t = false)]
         no_swarm: bool,
+        /// Optional HTTP/HTTPS Control Plane UI & remote RPC bind address (e.g. `127.0.0.1:8080`).
+        #[arg(long)]
+        http_addr: Option<String>,
+        /// Optional Bearer API token for Control Plane & remote RPC endpoints (also reads `AXIOMLEDGER_API_TOKEN`).
+        #[arg(long)]
+        api_token: Option<String>,
+        /// PEM-encoded TLS server certificate chain (enables HTTPS on `--http-addr`).
+        #[arg(long)]
+        tls_cert: Option<PathBuf>,
+        /// PEM-encoded TLS server private key.
+        #[arg(long)]
+        tls_key: Option<PathBuf>,
+        /// Optional PEM-encoded client CA bundle (enables strict mutual TLS / mTLS).
+        #[arg(long)]
+        tls_client_ca: Option<PathBuf>,
     },
     /// Run a single isolated daemon process (`ledgerd`, `oracle`, or `swarm`).
     Daemon {
@@ -551,6 +566,11 @@ pub fn execute_command_with_config<W: Write>(
             verify_cmd,
             verify_args,
             no_swarm,
+            http_addr,
+            api_token,
+            tls_cert,
+            tls_key,
+            tls_client_ca,
         } => {
             let loaded = cfg.ok_or_else(|| {
                 CliError::InvalidArgument(
@@ -570,6 +590,11 @@ pub fn execute_command_with_config<W: Write>(
                 verify_cmd,
                 verify_args,
                 no_swarm,
+                http_addr,
+                api_token,
+                tls_cert,
+                tls_key,
+                tls_client_ca,
             };
             run_up(&exe, loaded, &opts, stop, out)
         }

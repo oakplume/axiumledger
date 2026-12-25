@@ -14,7 +14,13 @@ ledger-core = { version = "0.1.0", path = "../ledger-core" }
 ledger-proto = { version = "0.1.0", path = "../ledger-proto" }
 nng = "1.0"
 postcard = { version = "1.1", features = ["alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.10"
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[dev-dependencies]
+rcgen = "0.13"

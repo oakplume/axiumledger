@@ -662,6 +662,7 @@ fn cli_key_loading_parsing_and_run_with_args() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start server");
 
@@ -706,6 +707,7 @@ fn verify_and_submit_and_daemon_catchup() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start server");
 
@@ -926,6 +928,7 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start server");
 
@@ -1113,6 +1116,7 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start server");
 
@@ -1350,6 +1354,7 @@ fn hardened_manifest_wiring_mutation_rejected_and_stored_in_blob_store() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     })
     .expect("start server");
 

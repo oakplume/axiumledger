@@ -373,6 +373,7 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
 
     let server = SequencerServer::start(config.clone()).expect("start server");
@@ -773,6 +774,7 @@ fn replay_failure_returns_structured_error() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
 
     assert!(matches!(
@@ -900,6 +902,7 @@ fn negative_probes_malformed_rpc_unexpected_response_and_drop_cleanup() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         max_clock_skew_ns: None,
+        http: None,
     };
     {
         let _server = SequencerServer::start(config).expect("start server");
@@ -996,7 +999,7 @@ fn negative_probes_malformed_rpc_unexpected_response_and_drop_cleanup() {
     // Request against an unserved inproc address returns a Transport error
     let dead_req = nng::Socket::new(nng::Protocol::Req0).expect("req0");
     dead_req.close();
-    let closed_client = LedgerClient { socket: dead_req };
+    let closed_client = LedgerClient::from_nng_socket(dead_req);
     assert!(matches!(
         closed_client.get_state(),
         Err(LedgerdError::Transport(_))
@@ -1032,6 +1035,7 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
 
     let server = SequencerServer::start(config).expect("start");
@@ -1175,7 +1179,7 @@ fn transport_error_paths_on_closed_sockets_are_handled_gracefully() {
     rep.close();
     let writer = FrameWriter::open(tmp.ledger_path()).expect("open writer");
     let blobs = BlobStore::open(tmp.dir.join("blobs")).expect("open blobs");
-    let mut engine = crate::server::SequencerEngine {
+    let engine = std::sync::Arc::new(std::sync::Mutex::new(crate::server::SequencerEngine {
         state: ledger_core::LedgerState::new(human.verifying_key().to_bytes()),
         blocks: Vec::new(),
         writer,
@@ -1183,18 +1187,20 @@ fn transport_error_paths_on_closed_sockets_are_handled_gracefully() {
         ledger_path: tmp.ledger_path(),
         meta_ledger_path: tmp.meta_path(),
         max_clock_skew_ns: None,
-    };
+        pub_socket: Some(closed_pub),
+        events: std::sync::Arc::new(crate::http::EventHub::default()),
+    }));
     let shutdown = AtomicBool::new(false);
-    crate::server::run_sequencer_loop(&mut engine, &rep, &closed_pub, &shutdown);
+    crate::server::run_sequencer_loop(&engine, &rep, &shutdown);
 
     // Handle ProposeBlock with closed Pub0 logs warning and still Acks
-    let resp = engine.handle_request(
-        ProposeRequest::ProposeBlock {
+    let resp = engine
+        .lock()
+        .expect("lock")
+        .handle_request(ProposeRequest::ProposeBlock {
             expected_prev_hash: GENESIS_PREV_HASH,
             block,
-        },
-        Some(&closed_pub),
-    );
+        });
     assert!(matches!(resp, ProposeResponse::Ack { height: 0, .. }));
 }
 
@@ -1265,6 +1271,7 @@ fn blob_store_put_get_idempotency_missing_and_tampered_detection() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
     let server = SequencerServer::start(config).expect("start server");
     let client = LedgerClient::connect(server.propose_addr()).expect("connect");
@@ -1322,6 +1329,7 @@ fn clock_skew_bounds_reject_out_of_window_blocks_and_accept_current_time() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: Some(max_skew_ns),
+        http: None,
     };
 
     let server = SequencerServer::start(config).expect("start");
@@ -1425,6 +1433,7 @@ fn deferred_truncation_recovery_invokes_remove_append_only_path() {
         propose_addr: tmp.propose_addr(),
         tip_addr: tmp.tip_addr(),
         max_clock_skew_ns: None,
+        http: None,
     };
 
     // On non-Linux (no chattr -a), the deferred-truncation path runs remove_append_only + re-read,
@@ -1437,4 +1446,938 @@ fn deferred_truncation_recovery_invokes_remove_append_only_path() {
     #[allow(clippy::permissions_set_readonly_false)]
     perms.set_readonly(false);
     fs::set_permissions(&ledger_path, perms).expect("clear readonly");
+}
+
+fn http_raw_request(addr: &str, request: &str) -> String {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).expect("connect http");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set timeout");
+    stream
+        .write_all(request.as_bytes())
+        .expect("write http request");
+    stream.flush().expect("flush");
+    let mut buf = Vec::new();
+    let _ = stream.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[test]
+fn query_engine_prometheus_metrics_and_evidence_cover_all_filters() {
+    let human = key_from_seed(51);
+    let auditor = key_from_seed(52);
+    let oracle = key_from_seed(53);
+    let coordinator = key_from_seed(54);
+    let worker = key_from_seed(55);
+
+    let mut state = ledger_core::LedgerState::new(human.verifying_key().to_bytes());
+    let mut blocks = Vec::new();
+
+    let mut push = |signer: &SigningKey, ts: i64, tx: Tx| {
+        let blk = sign_block(signer, state.height, state.tip_hash, ts, tx).expect("sign");
+        ledger_core::apply_block(&mut state, &blk).expect("apply");
+        blocks.push(blk);
+    };
+
+    push(
+        &human,
+        100,
+        Tx::IntentSubmitted {
+            instructions_hash: [0x11; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coordinator.verifying_key().to_bytes(),
+        },
+    );
+    let specs = vec![FileHash {
+        path: "specs/core.rs".to_string(),
+        blake3: [0x22; 32],
+    }];
+    let manifest_hash = ledger_core::compute_blueprint_manifest_hash(&specs);
+    push(
+        &auditor,
+        110,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: manifest_hash,
+            audit_report_hash: [0x23; 32],
+        },
+    );
+    push(
+        &human,
+        120,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: specs,
+        },
+    );
+    push(
+        &human,
+        130,
+        Tx::DagConfirmed {
+            tasks: vec![
+                TaskNode {
+                    id: "t1".to_string(),
+                    target_module: "mod_a".to_string(),
+                    depends_on: vec![],
+                },
+                TaskNode {
+                    id: "t2".to_string(),
+                    target_module: "mod_b".to_string(),
+                    depends_on: vec!["t1".to_string()],
+                },
+            ],
+        },
+    );
+    push(
+        &coordinator,
+        140,
+        Tx::AgentRegister {
+            worker_pubkey: worker.verifying_key().to_bytes(),
+            role: AgentRole::Worker,
+            model_tier: "tier-1".to_string(),
+        },
+    );
+    push(
+        &worker,
+        150,
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 200,
+        },
+    );
+    push(
+        &worker,
+        160,
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: "base00".to_string(),
+            git_commit_hash: "deadbeef".to_string(),
+        },
+    );
+    push(
+        &oracle,
+        170,
+        Tx::ProofVerified {
+            task_id: "t1".to_string(),
+            git_commit_hash: "deadbeef".to_string(),
+            artifact_hash: [0x44; 32],
+        },
+    );
+
+    let st_json = crate::state_to_json(&state, &blocks, 300);
+    assert_eq!(st_json["phase"], "AutonomousExecution");
+    assert_eq!(st_json["metrics"]["total_blocks"], 8);
+    assert_eq!(st_json["metrics"]["task_status_counts"]["Completed"], 1);
+
+    let q1 = crate::execute_query(
+        &state,
+        &blocks,
+        "tx=ProofVerified task=t1 commit=deadbeef height>=1 height<=10 limit=5",
+        300,
+    );
+    assert_eq!(q1["matched_block_count"], 1);
+    assert_eq!(q1["matched_task_count"], 1);
+
+    let q2 = crate::execute_query(&state, &blocks, "tx!=ProofVerified status=Ready mod_b", 300);
+    assert_eq!(q2["matched_task_count"], 1);
+
+    let signer_prefix =
+        crate::query::encode_hex(&oracle.verifying_key().to_bytes())[..8].to_string();
+    let q3 = crate::execute_query(&state, &blocks, &format!("signer={signer_prefix}"), 300);
+    assert_eq!(q3["matched_block_count"], 1);
+
+    let metrics = crate::render_prometheus_metrics(&state, &blocks, 300);
+    assert!(metrics.contains("axiomledger_height 8"));
+    assert!(metrics.contains("axiomledger_tasks_total{status=\"Completed\"} 1"));
+    assert!(metrics.contains("axiomledger_blocks_total{tx=\"ProofVerified\"} 1"));
+
+    let slsa = crate::build_evidence_json(&state, &blocks, true);
+    assert_eq!(slsa["_type"], "https://in-toto.io/Statement/v1");
+    assert_eq!(slsa["predicateType"], "https://slsa.dev/provenance/v1");
+    let json_ev = crate::build_evidence_json(&state, &blocks, false);
+    assert_eq!(json_ev["schema"], "axiomledger.compliance-evidence.v1");
+}
+
+#[test]
+fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let tmp = TempDirGuard::new("http-control-plane");
+    let human = key_from_seed(61);
+    let auditor = key_from_seed(62);
+    let oracle = key_from_seed(63);
+    let coordinator = key_from_seed(64);
+
+    let config = SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+        http: Some(crate::HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            api_token: Some("enterprise-secret-42".to_string()),
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+        }),
+    };
+
+    let server = SequencerServer::start(config).expect("start server with http");
+    let http_addr = server.http_addr().expect("http addr").to_string();
+
+    // GET / serves embedded Grafana-style Control Plane SPA without auth.
+    let ui_resp = http_raw_request(&http_addr, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(ui_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(ui_resp.contains("AxiomLedger Control Plane"));
+
+    // GET /healthz succeeds without auth.
+    let health_resp = http_raw_request(
+        &http_addr,
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(health_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(health_resp.contains("\"status\":\"ok\""));
+
+    // GET /api/v1/state without Bearer token returns 401 Unauthorized.
+    let unauth = http_raw_request(
+        &http_addr,
+        "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // GET /api/v1/state with valid Bearer token returns 200 OK.
+    let auth_state = http_raw_request(
+        &http_addr,
+        "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n",
+    );
+    assert!(auth_state.starts_with("HTTP/1.1 200 OK"));
+    assert!(auth_state.contains("\"phase\":\"Uninitialized\""));
+
+    // Connect SSE listener before proposing a block over HTTP RPC.
+    let mut sse_stream = TcpStream::connect(&http_addr).expect("connect sse");
+    sse_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("sse timeout");
+    sse_stream
+        .write_all(
+            b"GET /api/v1/events?token=enterprise-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
+        .expect("write sse req");
+    sse_stream.flush().expect("flush sse");
+    let mut sse_reader = BufReader::new(sse_stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        sse_reader.read_line(&mut line).expect("read sse header");
+        if line.contains(": connected") {
+            break;
+        }
+    }
+
+    // Use LedgerClient::connect_http over HTTP with Bearer token to propose Block 0!
+    let http_client = LedgerClient::connect_http(crate::HttpClientConfig {
+        base_url: format!("http://{http_addr}"),
+        api_token: Some("enterprise-secret-42".to_string()),
+        ca_cert: None,
+        client_cert: None,
+        client_key: None,
+    })
+    .expect("connect http client");
+
+    let blk0 = sign_block(
+        &human,
+        0,
+        GENESIS_PREV_HASH,
+        1000,
+        Tx::IntentSubmitted {
+            instructions_hash: [0xaa; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coordinator.verifying_key().to_bytes(),
+        },
+    )
+    .expect("sign blk0");
+    let ack = http_client
+        .propose_block(GENESIS_PREV_HASH, blk0)
+        .expect("propose over http");
+    assert!(matches!(ack, ProposeResponse::Ack { height: 0, .. }));
+
+    // SSE stream immediately receives the committed block event!
+    let mut received_event = false;
+    for _ in 0..20 {
+        line.clear();
+        sse_reader.read_line(&mut line).expect("read sse line");
+        if line.starts_with("data:") && line.contains("IntentSubmitted") {
+            received_event = true;
+            break;
+        }
+    }
+    assert!(received_event, "SSE stream must push committed block event");
+
+    // Verify /metrics, /api/v1/blocks, /api/v1/query, /api/v1/evidence, and 404.
+    for (path, needle) in [
+        ("/metrics", "axiomledger_height 1"),
+        ("/api/v1/blocks?from=0&limit=10", "IntentSubmitted"),
+        (
+            "/api/v1/query?q=tx%3DIntentSubmitted",
+            "\"matched_block_count\":1",
+        ),
+        (
+            "/api/v1/evidence?format=slsa",
+            "https://slsa.dev/provenance/v1",
+        ),
+        (
+            "/api/v1/evidence?format=json",
+            "axiomledger.compliance-evidence.v1",
+        ),
+    ] {
+        let resp = http_raw_request(
+            &http_addr,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n"),
+        );
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "failed on {path}: {resp}"
+        );
+        assert!(resp.contains(needle), "missing {needle} on {path}: {resp}");
+    }
+
+    let not_found = http_raw_request(
+        &http_addr,
+        "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n",
+    );
+    assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+
+    // Wrong Bearer token (both same-length and different-length) on HTTP RPC client fails cleanly.
+    for tok in ["wrong-token", "short"] {
+        let bad_client = LedgerClient::connect_http(crate::HttpClientConfig {
+            base_url: format!("http://{http_addr}"),
+            api_token: Some(tok.to_string()),
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        })
+        .expect("construct bad token client");
+        assert!(matches!(
+            bad_client.get_state(),
+            Err(LedgerdError::Transport(_))
+        ));
+    }
+
+    // Blob put/get roundtrip over HTTP RPC.
+    let blob_hash = http_client
+        .put_blob(b"distributed-blob-payload")
+        .expect("put_blob over http");
+    assert_eq!(
+        http_client.get_blob(blob_hash).expect("get_blob over http"),
+        b"distributed-blob-payload"
+    );
+
+    server.shutdown().expect("shutdown");
+}
+
+#[test]
+fn native_rustls_mtls_enforces_client_certificates_and_cli_flags() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+
+    let tmp = TempDirGuard::new("mtls-server");
+    let human = key_from_seed(71);
+
+    // 1. Generate ephemeral CA + Server cert (SAN 127.0.0.1 / localhost) + valid Client cert + rogue Client cert.
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "AxiomLedger Test CA");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+    let mut srv_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .expect("srv params");
+    srv_params
+        .distinguished_name
+        .push(DnType::CommonName, "ledgerd");
+    let srv_key = KeyPair::generate().expect("srv key");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .expect("srv cert");
+
+    let cli_params = CertificateParams::new(vec!["oracle-1".to_string()]).expect("cli params");
+    let cli_key = KeyPair::generate().expect("cli key");
+    let cli_cert = cli_params
+        .signed_by(&cli_key, &ca_cert, &ca_key)
+        .expect("cli cert");
+
+    let ca_path = tmp.dir.join("ca.crt");
+    let srv_cert_path = tmp.dir.join("server.crt");
+    let srv_key_path = tmp.dir.join("server.key");
+    let cli_cert_path = tmp.dir.join("client.crt");
+    let cli_key_path = tmp.dir.join("client.key");
+    fs::write(&ca_path, ca_cert.pem()).expect("write ca");
+    fs::write(&srv_cert_path, srv_cert.pem()).expect("write srv cert");
+    fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write srv key");
+    fs::write(&cli_cert_path, cli_cert.pem()).expect("write cli cert");
+    fs::write(&cli_key_path, cli_key.serialize_pem()).expect("write cli key");
+
+    // 2. CLI parser parses all enterprise HTTP/TLS/mTLS flags.
+    let parsed_cfg = crate::parse_config_from([
+        "ledgerd",
+        "--ledger",
+        tmp.ledger_path().to_str().expect("ledger"),
+        "--meta-ledger",
+        tmp.meta_path().to_str().expect("meta"),
+        "--human-root-pubkey",
+        &crate::query::encode_hex(&human.verifying_key().to_bytes()),
+        "--propose-addr",
+        &tmp.propose_addr(),
+        "--tip-addr",
+        &tmp.tip_addr(),
+        "--http-addr",
+        "127.0.0.1:0",
+        "--api-token",
+        "tok123",
+        "--tls-cert",
+        srv_cert_path.to_str().expect("cert"),
+        "--tls-key",
+        srv_key_path.to_str().expect("key"),
+        "--tls-client-ca",
+        ca_path.to_str().expect("ca"),
+    ])
+    .expect("parse tls cli");
+    assert!(parsed_cfg.http.is_some());
+
+    // 3. Start strict mTLS SequencerServer.
+    let server = SequencerServer::start(parsed_cfg).expect("start mtls server");
+    let https_addr = server.http_addr().expect("https addr").to_string();
+
+    // Valid mTLS client with CA + client cert + Bearer token succeeds!
+    let mtls_client = LedgerClient::connect_http(crate::HttpClientConfig {
+        base_url: format!("https://{https_addr}"),
+        api_token: Some("tok123".to_string()),
+        ca_cert: Some(ca_path.clone()),
+        client_cert: Some(cli_cert_path.clone()),
+        client_key: Some(cli_key_path.clone()),
+    })
+    .expect("connect mtls client");
+    let snap = mtls_client.get_state().expect("get_state over mTLS");
+    assert!(matches!(
+        snap,
+        ProposeResponse::StateSnapshot {
+            phase: WorkflowPhase::Uninitialized,
+            height: 0,
+            ..
+        }
+    ));
+
+    // Client WITHOUT a client cert is rejected by strict mTLS!
+    let no_cert_client = LedgerClient::connect_http(crate::HttpClientConfig {
+        base_url: format!("https://{https_addr}"),
+        api_token: Some("tok123".to_string()),
+        ca_cert: Some(ca_path.clone()),
+        client_cert: None,
+        client_key: None,
+    })
+    .expect("construct no-cert client");
+    assert!(matches!(
+        no_cert_client.get_state(),
+        Err(LedgerdError::Transport(_))
+    ));
+
+    // Validation errors for mismatched TLS flags.
+    assert!(matches!(
+        LedgerClient::connect_http(crate::HttpClientConfig {
+            base_url: format!("https://{https_addr}"),
+            api_token: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        }),
+        Err(LedgerdError::Transport(_))
+    ));
+    assert!(matches!(
+        LedgerClient::connect_http(crate::HttpClientConfig {
+            base_url: "ftp://invalid".to_string(),
+            api_token: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        }),
+        Err(LedgerdError::Transport(_))
+    ));
+
+    server.shutdown().expect("shutdown mtls server");
+}
+
+#[test]
+fn query_projections_cover_all_tx_variants_phases_board_and_leases() {
+    let human = key_from_seed(81);
+    let auditor = key_from_seed(82);
+    let oracle = key_from_seed(83);
+    let coordinator = key_from_seed(84);
+    let worker = key_from_seed(85);
+
+    // Exercise tx_kind_name, tx_task_id, tx_commit_hash, and tx_summary across every Tx variant.
+    let all_txs = vec![
+        Tx::IntentSubmitted {
+            instructions_hash: [1; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coordinator.verifying_key().to_bytes(),
+        },
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: [2; 32],
+            audit_report_hash: [3; 32],
+        },
+        Tx::BlueprintRejected {
+            audit_report_hash: [4; 32],
+        },
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: vec![FileHash {
+                path: "specs/a.rs".to_string(),
+                blake3: [5; 32],
+            }],
+        },
+        Tx::DagConfirmed {
+            tasks: vec![TaskNode {
+                id: "t1".to_string(),
+                target_module: "m1".to_string(),
+                depends_on: vec![],
+            }],
+        },
+        Tx::WorkVerified {
+            final_commit_hash: "c0ffee".to_string(),
+            test_report_hash: [6; 32],
+        },
+        Tx::WorkRejected {
+            test_report_hash: [7; 32],
+            reopen_tasks: vec!["t1".to_string()],
+        },
+        Tx::BlueprintSealed {
+            final_tip_hash: [8; 32],
+        },
+        Tx::AgentRegister {
+            worker_pubkey: worker.verifying_key().to_bytes(),
+            role: AgentRole::Worker,
+            model_tier: "t".to_string(),
+        },
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 500,
+        },
+        Tx::BoardPost {
+            task_id: "t1".to_string(),
+            kind: BoardPostKind::Handoff,
+            payload_hash: [9; 32],
+        },
+        Tx::TaskSplit {
+            parent_task_id: "t1".to_string(),
+            subtasks: vec![],
+        },
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: "b0".to_string(),
+            git_commit_hash: "c1".to_string(),
+        },
+        Tx::ProofVerified {
+            task_id: "t1".to_string(),
+            git_commit_hash: "c1".to_string(),
+            artifact_hash: [10; 32],
+        },
+        Tx::ProofRejected {
+            task_id: "t1".to_string(),
+            git_commit_hash: "c1".to_string(),
+            error_log_hash: [11; 32],
+        },
+        Tx::LeaseExpire {
+            task_id: "t1".to_string(),
+        },
+        Tx::IntentUpdated {
+            instructions_hash: [12; 32],
+        },
+        Tx::BlueprintRevisionRequested {
+            reason_hash: [13; 32],
+        },
+        Tx::DagAmended { tasks: vec![] },
+        Tx::OrgPolicySet {
+            required_auditor_approvals: 2,
+            additional_auditor_pubkeys: vec![],
+            protected_paths: vec!["auth/".to_string()],
+        },
+    ];
+    let mut blocks = Vec::new();
+    for (idx, tx) in all_txs.into_iter().enumerate() {
+        let blk =
+            sign_block(&human, idx as u64, GENESIS_PREV_HASH, 100 + idx as i64, tx).expect("sign");
+        let j = crate::block_to_json(&blk);
+        assert!(!j["tx_kind"].as_str().expect("kind").is_empty());
+        assert!(!j["summary"].as_str().expect("summary").is_empty());
+        blocks.push(blk);
+    }
+
+    // Build a state covering all task statuses (Blocked, Ready, Locked active, Locked expired,
+    // PendingVerification, Completed, Split) + swarm_board entry + multiple WorkflowPhases.
+    let mut state = ledger_core::LedgerState::new(human.verifying_key().to_bytes());
+    state.swarm_board.push(ledger_core::BoardEntry {
+        height: 10,
+        timestamp_ns: 200,
+        signer_uuid: [0xaa; 16],
+        task_id: "t1".to_string(),
+        kind: BoardPostKind::Handoff,
+        payload_hash: [0xbb; 32],
+    });
+    for (id, status, lease) in [
+        ("t_blocked", ledger_core::TaskStatus::Blocked, None),
+        ("t_ready", ledger_core::TaskStatus::Ready, None),
+        (
+            "t_locked_active",
+            ledger_core::TaskStatus::Locked,
+            Some(5_000_000_000),
+        ),
+        (
+            "t_locked_expired",
+            ledger_core::TaskStatus::Locked,
+            Some(100),
+        ),
+        (
+            "t_pending",
+            ledger_core::TaskStatus::PendingVerification,
+            None,
+        ),
+        ("t_done", ledger_core::TaskStatus::Completed, None),
+        ("t_split", ledger_core::TaskStatus::Split, None),
+    ] {
+        state.tasks.insert(
+            id.to_string(),
+            ledger_core::TaskState {
+                id: id.to_string(),
+                target_module: format!("mod_{id}"),
+                depends_on: Vec::new(),
+                status,
+                locked_by: Some([0x11; 16]),
+                lease_until_ns: lease,
+                pending_base_commit: None,
+                pending_commit: Some("abc123".to_string()),
+                retry_count: 0,
+            },
+        );
+    }
+
+    for phase in [
+        WorkflowPhase::Uninitialized,
+        WorkflowPhase::AwaitingBlueprintAudit,
+        WorkflowPhase::AwaitingBlueprintRevision,
+        WorkflowPhase::AwaitingBlueprintConfirm,
+        WorkflowPhase::AwaitingDagConfirm,
+        WorkflowPhase::AutonomousExecution,
+        WorkflowPhase::AwaitingExternalVerification,
+        WorkflowPhase::AwaitingSeal,
+        WorkflowPhase::Sealed,
+    ] {
+        state.phase = phase;
+        let st = crate::state_to_json(&state, &blocks, 1_000_000_000);
+        assert_eq!(st["metrics"]["active_leases"], 1);
+        assert_eq!(st["metrics"]["expired_leases"], 1);
+        let prom = crate::render_prometheus_metrics(&state, &blocks, 1_000_000_000);
+        assert!(prom.contains("axiomledger_expired_leases 1"));
+    }
+
+    // Exercise each individual non-matching query filter branch without short-circuiting.
+    for q in [
+        "height>=100",
+        "height<=0",
+        "tx=NoSuch",
+        "tx!=IntentSubmitted",
+        "task=missing",
+        "signer=ffffffff",
+        "commit=zzzzzzzz",
+        "status=NoSuch",
+        "unmatched_free_term",
+    ] {
+        let _ = crate::execute_query(&state, &blocks, q, 1_000_000_000);
+    }
+
+    let commit_hit = crate::execute_query(&state, &blocks, "commit=abc123", 1_000_000_000);
+    assert_eq!(commit_hit["matched_task_count"], 7);
+}
+
+#[test]
+fn http_tls_client_and_server_error_paths_and_server_only_tls() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let tmp = TempDirGuard::new("http-tls-errors");
+    let human = key_from_seed(91);
+
+    let empty_pem = tmp.dir.join("empty.pem");
+    let bad_pem = tmp.dir.join("bad.pem");
+    fs::write(&empty_pem, "").expect("write empty pem");
+    fs::write(
+        &bad_pem,
+        "-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n",
+    )
+    .expect("write bad pem");
+    let missing = tmp.dir.join("missing.pem");
+
+    // Server TLS config error paths: missing cert, empty cert, invalid PEM, invalid key, missing/empty/bad client CA.
+    assert!(crate::build_rustls_server_config(&missing, &missing, None).is_err());
+    assert!(crate::build_rustls_server_config(&empty_pem, &empty_pem, None).is_err());
+    assert!(crate::build_rustls_server_config(&bad_pem, &bad_pem, None).is_err());
+
+    let mut ca_params = CertificateParams::new(Vec::new()).expect("ca params");
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "Test CA 2");
+    let ca_key = KeyPair::generate().expect("ca key");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+    let srv_params = CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+        .expect("srv params");
+    let srv_key = KeyPair::generate().expect("srv key");
+    let srv_cert = srv_params
+        .signed_by(&srv_key, &ca_cert, &ca_key)
+        .expect("srv cert");
+
+    let ca_path = tmp.dir.join("ca.crt");
+    let srv_cert_path = tmp.dir.join("srv.crt");
+    let srv_key_path = tmp.dir.join("srv.key");
+    fs::write(&ca_path, ca_cert.pem()).expect("write ca");
+    fs::write(&srv_cert_path, srv_cert.pem()).expect("write srv cert");
+    fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write srv key");
+
+    assert!(crate::build_rustls_server_config(&srv_cert_path, &missing, None).is_err());
+    assert!(
+        crate::build_rustls_server_config(&srv_cert_path, &srv_key_path, Some(&missing)).is_err()
+    );
+    assert!(
+        crate::build_rustls_server_config(&srv_cert_path, &srv_key_path, Some(&empty_pem)).is_err()
+    );
+    assert!(
+        crate::build_rustls_server_config(&srv_cert_path, &srv_key_path, Some(&bad_pem)).is_err()
+    );
+    assert!(crate::build_rustls_server_config(&srv_cert_path, &srv_key_path, None).is_ok());
+
+    // Mismatched TLS flags on SequencerServer::start fail cleanly.
+    for http_cfg in [
+        crate::HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            api_token: None,
+            tls_cert: Some(srv_cert_path.clone()),
+            tls_key: None,
+            tls_client_ca: None,
+        },
+        crate::HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: Some(ca_path.clone()),
+        },
+    ] {
+        let cfg = SequencerConfig {
+            ledger_path: tmp.ledger_path(),
+            meta_ledger_path: tmp.meta_path(),
+            blobs_dir: None,
+            human_root_pubkey: human.verifying_key().to_bytes(),
+            propose_addr: tmp.propose_addr(),
+            tip_addr: tmp.tip_addr(),
+            max_clock_skew_ns: None,
+            http: Some(http_cfg),
+        };
+        assert!(SequencerServer::start(cfg).is_err());
+    }
+
+    // Start plain HTTP server (no token) to test LedgerClient::connect("http://..."),
+    // malformed HTTP requests, oversized Content-Length, and invalid RPC payload.
+    let plain_cfg = SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+        http: Some(crate::HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+        }),
+    };
+    let server = SequencerServer::start(plain_cfg).expect("start plain http server");
+    let http_addr = server.http_addr().expect("http addr").to_string();
+
+    let via_connect = LedgerClient::connect(&format!("http://{http_addr}")).expect("connect http");
+    assert!(matches!(
+        via_connect.get_state().expect("get_state"),
+        ProposeResponse::StateSnapshot { height: 0, .. }
+    ));
+
+    // Empty TCP connection (EOF before request line) and SSE heartbeat ping.
+    drop(std::net::TcpStream::connect(&http_addr).expect("connect eof"));
+    {
+        let mut sse = std::net::TcpStream::connect(&http_addr).expect("connect sse ping");
+        sse.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        sse.write_all(b"GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .expect("write sse");
+        sse.flush().expect("flush");
+        let mut buf = [0u8; 256];
+        let mut total = String::new();
+        for _ in 0..4 {
+            if let Ok(n) = sse.read(&mut buf) {
+                total.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if total.contains(": ping") {
+                    break;
+                }
+            }
+        }
+        assert!(total.contains(": ping"));
+    }
+
+    // Malformed HTTP request line, oversized Content-Length, and invalid postcard body on /api/v1/rpc.
+    let _ = http_raw_request(&http_addr, "BADLINE\r\n\r\n");
+    let _ = http_raw_request(
+        &http_addr,
+        "POST /api/v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n",
+    );
+    let bad_rpc = http_raw_request(
+        &http_addr,
+        "POST /api/v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\nxyz",
+    );
+    assert!(bad_rpc.starts_with("HTTP/1.1 200 OK"));
+
+    // URL query parser handles bare flags, '+', valid %xx, and invalid %zz.
+    let qp = crate::http::parse_query_params("flag&q=a+b%20%ZZ%2f");
+    assert_eq!(qp.get("flag").map(String::as_str), Some(""));
+    assert_eq!(qp.get("q").map(String::as_str), Some("a b %ZZ/"));
+
+    server.shutdown().expect("shutdown plain http");
+
+    // Client config validation errors: empty host, bad port, missing/empty CA, half mTLS.
+    for bad in [
+        crate::HttpClientConfig {
+            base_url: "http://".to_string(),
+            api_token: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "http://localhost:notaport".to_string(),
+            api_token: None,
+            ca_cert: None,
+            client_cert: None,
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(missing.clone()),
+            client_cert: None,
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(empty_pem.clone()),
+            client_cert: None,
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(ca_path.clone()),
+            client_cert: Some(srv_cert_path.clone()),
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(ca_path.clone()),
+            client_cert: Some(missing.clone()),
+            client_key: Some(srv_key_path.clone()),
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(bad_pem.clone()),
+            client_cert: None,
+            client_key: None,
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(ca_path.clone()),
+            client_cert: Some(bad_pem),
+            client_key: Some(srv_key_path.clone()),
+        },
+        crate::HttpClientConfig {
+            base_url: "https://localhost".to_string(),
+            api_token: None,
+            ca_cert: Some(ca_path.clone()),
+            client_cert: Some(srv_cert_path.clone()),
+            client_key: Some(missing),
+        },
+    ] {
+        assert!(LedgerClient::connect_http(bad).is_err());
+    }
+
+    // Unreachable HTTP port fails cleanly with Transport error.
+    let unreachable_client = LedgerClient::connect_http(crate::HttpClientConfig {
+        base_url: "http://127.0.0.1:1".to_string(),
+        api_token: None,
+        ca_cert: None,
+        client_cert: None,
+        client_key: None,
+    })
+    .expect("construct unreachable client");
+    assert!(matches!(
+        unreachable_client.get_state(),
+        Err(LedgerdError::Transport(_))
+    ));
+
+    // Mock TCP server returning a response without Content-Length and a malformed status line.
+    let mock_listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let mock_addr = mock_listener.local_addr().expect("mock addr");
+    let mock_thread = std::thread::spawn(move || {
+        for (idx, stream_res) in mock_listener.incoming().take(2).enumerate() {
+            let mut s = stream_res.expect("accept mock");
+            let mut req_buf = [0u8; 512];
+            let _ = s.read(&mut req_buf);
+            if idx == 0 {
+                let _ = s.write_all(b"GARBAGE_STATUS\r\n\r\n");
+            } else {
+                let resp = crate::encode_response(&ProposeResponse::Blocks { blocks: Vec::new() })
+                    .expect("encode");
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n");
+                let _ = s.write_all(&resp);
+                let _ = s.flush();
+                let _ = s.shutdown(std::net::Shutdown::Write);
+            }
+        }
+    });
+    let mock_client = LedgerClient::connect_http(crate::HttpClientConfig {
+        base_url: format!("http://{mock_addr}"),
+        api_token: None,
+        ca_cert: None,
+        client_cert: None,
+        client_key: None,
+    })
+    .expect("connect mock");
+    assert!(mock_client.get_state().is_err());
+    assert!(mock_client
+        .get_blocks(0)
+        .expect("eof body blocks")
+        .is_empty());
+    mock_thread.join().expect("join mock");
 }
