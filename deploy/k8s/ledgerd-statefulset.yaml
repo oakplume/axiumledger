@@ -1,0 +1,77 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: axiomledger
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: axiomledger-ledgerd
+  namespace: axiomledger
+spec:
+  selector:
+    app: axiomledger-ledgerd
+  ports:
+    - name: propose
+      port: 7100
+      targetPort: 7100
+    - name: tip
+      port: 7101
+      targetPort: 7101
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: axiomledger-ledgerd
+  namespace: axiomledger
+spec:
+  serviceName: axiomledger-ledgerd
+  # Single-writer invariant: ALWAYS keep replicas at 1 per active ledger.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: axiomledger-ledgerd
+  template:
+    metadata:
+      labels:
+        app: axiomledger-ledgerd
+    spec:
+      containers:
+        - name: ledgerd
+          image: debian:bookworm-slim
+          command:
+            - /bin/sh
+            - -ceu
+            - |
+              apt-get update && apt-get install -y --no-install-recommends curl ca-certificates
+              curl -fsSL "https://github.com/oakplume/axiumledger/releases/download/latest/axiomledger-linux-x86_64.tar.gz" \
+                | tar -xz -C /usr/local/bin axiomledger
+              exec /usr/local/bin/axiomledger daemon ledgerd \
+                --ledger /var/lib/axiomledger/active.ledger \
+                --meta-ledger /var/lib/axiomledger/meta.ledger \
+                --blobs-dir /var/lib/axiomledger/blobs \
+                --human-root-pubkey "${HUMAN_ROOT_PUBKEY}" \
+                --propose-addr tcp://0.0.0.0:7100 \
+                --tip-addr tcp://0.0.0.0:7101
+          env:
+            - name: HUMAN_ROOT_PUBKEY
+              valueFrom:
+                secretKeyRef:
+                  name: axiomledger-config
+                  key: human_root_pubkey
+          ports:
+            - containerPort: 7100
+              name: propose
+            - containerPort: 7101
+              name: tip
+          volumeMounts:
+            - name: ledger-data
+              mountPath: /var/lib/axiomledger
+  volumeClaimTemplates:
+    - metadata:
+        name: ledger-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
