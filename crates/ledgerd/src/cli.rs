@@ -10,6 +10,7 @@ use std::time::Duration;
 use clap::Parser;
 use ledger_proto::PubKey32;
 
+use crate::assistant::AssistantConfig;
 use crate::error::LedgerdError;
 use crate::http::HttpServerConfig;
 use crate::server::{SequencerConfig, SequencerServer};
@@ -65,6 +66,14 @@ pub struct CliArgs {
     /// Optional PEM-encoded client CA bundle (enables strict mutual TLS / mTLS).
     #[arg(long)]
     pub tls_client_ca: Option<PathBuf>,
+
+    /// Optional wrapped LLM CLI executable for the Control Plane Assistant (`POST /api/v1/assistant`).
+    #[arg(long)]
+    pub assistant_cmd: Option<String>,
+
+    /// Arguments passed to `--assistant-cmd` (may be repeated; supports `{prompt}`).
+    #[arg(long = "assistant-arg", allow_hyphen_values = true)]
+    pub assistant_args: Vec<String>,
 }
 
 impl CliArgs {
@@ -83,12 +92,17 @@ impl CliArgs {
         let api_token = self
             .api_token
             .or_else(|| std::env::var("AXIOMLEDGER_API_TOKEN").ok());
+        let assistant = self.assistant_cmd.map(|cmd| AssistantConfig {
+            cmd,
+            args: self.assistant_args,
+        });
         let http = self.http_addr.map(|bind_addr| HttpServerConfig {
             bind_addr,
             api_token,
             tls_cert: self.tls_cert,
             tls_key: self.tls_key,
             tls_client_ca: self.tls_client_ca,
+            assistant,
         });
         Ok(SequencerConfig {
             ledger_path: self.ledger,

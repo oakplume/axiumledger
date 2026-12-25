@@ -17,6 +17,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::json;
 
+use crate::assistant::{run_assistant_query, AssistantConfig};
 use crate::error::LedgerdError;
 use crate::query::{
     block_to_json, build_evidence_json, execute_query, render_prometheus_metrics, state_to_json,
@@ -43,6 +44,8 @@ pub struct HttpServerConfig {
     pub tls_key: Option<PathBuf>,
     /// Optional PEM-encoded client CA bundle (enables strict mutual TLS / mTLS).
     pub tls_client_ca: Option<PathBuf>,
+    /// Optional wrapped LLM CLI for the Control Plane Assistant (`POST /api/v1/assistant`).
+    pub assistant: Option<AssistantConfig>,
 }
 
 /// Broadcast hub pushing committed block JSON events to connected SSE clients.
@@ -158,6 +161,7 @@ pub(crate) fn start_http_server(
     listener.set_nonblocking(true)?;
     let bound_addr = listener.local_addr()?.to_string();
     let api_token = config.api_token.map(Arc::new);
+    let assistant = config.assistant.map(Arc::new);
 
     let handle = thread::Builder::new()
         .name("ledgerd-http".to_string())
@@ -170,11 +174,13 @@ pub(crate) fn start_http_server(
                         let shutdown = Arc::clone(&shutdown);
                         let tls_config = tls_config.clone();
                         let api_token = api_token.clone();
+                        let assistant = assistant.clone();
                         if let Err(err) = thread::Builder::new()
                             .name("ledgerd-http-conn".to_string())
                             .spawn(move || {
                                 handle_tcp_stream(
-                                    stream, tls_config, api_token, engine, events, shutdown,
+                                    stream, tls_config, api_token, assistant, engine, events,
+                                    shutdown,
                                 );
                             })
                         {
@@ -199,6 +205,7 @@ fn handle_tcp_stream(
     stream: TcpStream,
     tls_config: Option<Arc<ServerConfig>>,
     api_token: Option<Arc<String>>,
+    assistant: Option<Arc<AssistantConfig>>,
     engine: Arc<Mutex<SequencerEngine>>,
     events: Arc<EventHub>,
     shutdown: Arc<AtomicBool>,
@@ -217,6 +224,7 @@ fn handle_tcp_stream(
                 handle_http_request(
                     tls_stream,
                     api_token.as_deref(),
+                    assistant.as_deref(),
                     &engine,
                     &events,
                     &shutdown,
@@ -224,7 +232,14 @@ fn handle_tcp_stream(
             }
             Err(err) => Err(io::Error::other(err.to_string())),
         },
-        None => handle_http_request(stream, api_token.as_deref(), &engine, &events, &shutdown),
+        None => handle_http_request(
+            stream,
+            api_token.as_deref(),
+            assistant.as_deref(),
+            &engine,
+            &events,
+            &shutdown,
+        ),
     };
 
     if let Err(err) = result {
@@ -307,6 +322,7 @@ fn lock_engine(engine: &Mutex<SequencerEngine>) -> io::Result<MutexGuard<'_, Seq
 fn handle_http_request<S: Read + Write>(
     mut stream: S,
     api_token: Option<&String>,
+    assistant: Option<&AssistantConfig>,
     engine: &Arc<Mutex<SequencerEngine>>,
     events: &Arc<EventHub>,
     shutdown: &Arc<AtomicBool>,
@@ -403,6 +419,28 @@ fn handle_http_request<S: Read + Write>(
             write_json(&mut stream, 200, "OK", &payload)
         }
         ("GET", "/api/v1/events") => stream_sse(&mut stream, events, shutdown),
+        ("POST", "/api/v1/assistant") => {
+            let body_json: serde_json::Value = serde_json::from_slice(&req.body)
+                .unwrap_or_else(|_| json!({ "question": String::from_utf8_lossy(&req.body) }));
+            let question = body_json["question"].as_str().unwrap_or("").trim();
+            let (state_clone, blocks_clone, blobs_clone) = {
+                let guard = lock_engine(engine)?;
+                (
+                    guard.state.clone(),
+                    guard.blocks.clone(),
+                    guard.blobs.clone(),
+                )
+            };
+            let payload = run_assistant_query(
+                &state_clone,
+                &blocks_clone,
+                Some(&blobs_clone),
+                question,
+                current_unix_time_ns(),
+                assistant,
+            );
+            write_json(&mut stream, 200, "OK", &payload)
+        }
         ("POST", "/api/v1/rpc") => {
             let response = match decode_request(&req.body) {
                 Ok(rpc_req) => lock_engine(engine)?.handle_request(rpc_req),

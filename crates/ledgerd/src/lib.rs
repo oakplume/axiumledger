@@ -1,5 +1,6 @@
 //! Single-writer sequencer daemon, `nng` RPC protocol, and `meta.ledger` anchoring for `verus-harness`.
 
+mod assistant;
 mod blobs;
 mod cli;
 mod client;
@@ -12,6 +13,8 @@ mod rpc;
 mod server;
 #[cfg(test)]
 mod tests;
+
+pub use assistant::{run_assistant_query, translate_nl_to_query, AssistantConfig};
 
 pub use blobs::{BlobStore, MAX_BLOB_SIZE_BYTES};
 pub use cli::{parse_config_from, parse_hex_pubkey, run_from_args, run_with_args, CliArgs};

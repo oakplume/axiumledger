@@ -61,6 +61,10 @@ pub struct UpOptions {
     pub tls_key: Option<PathBuf>,
     /// Optional PEM-encoded client CA bundle for strict mTLS.
     pub tls_client_ca: Option<PathBuf>,
+    /// Optional explicit wrapped LLM CLI for the Control Plane Assistant (defaults to the wrapped `--worker` / `--worker-cmd`).
+    pub assistant_cmd: Option<String>,
+    /// Arguments passed to `--assistant-cmd`.
+    pub assistant_args: Vec<String>,
 }
 
 /// Command-line specification for a single isolated child daemon process.
@@ -131,6 +135,31 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
     if let Some(ca) = &opts.tls_client_ca {
         ledgerd_args.push("--tls-client-ca".to_string());
         ledgerd_args.push(ca.to_string_lossy().into_owned());
+    }
+    let effective_assistant = if let Some(cmd) = &opts.assistant_cmd {
+        Some((cmd.clone(), opts.assistant_args.clone()))
+    } else if let Some(cmd) = &opts.worker_cmd {
+        Some((cmd.clone(), opts.worker_args.clone()))
+    } else {
+        match opts.worker {
+            Some(WorkerPreset::Codex) => Some((
+                "codex".to_string(),
+                vec!["exec".to_string(), "{prompt}".to_string()],
+            )),
+            Some(WorkerPreset::Opencode) => Some((
+                "opencode".to_string(),
+                vec!["run".to_string(), "{prompt}".to_string()],
+            )),
+            _ => None,
+        }
+    };
+    if let Some((cmd, args)) = effective_assistant {
+        ledgerd_args.push("--assistant-cmd".to_string());
+        ledgerd_args.push(cmd);
+        for arg in args {
+            ledgerd_args.push("--assistant-arg".to_string());
+            ledgerd_args.push(arg);
+        }
     }
     specs.push(DaemonSpec {
         name: "ledgerd",

@@ -1625,6 +1625,7 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant: None,
         }),
     };
 
@@ -1753,6 +1754,20 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
         "GET /nope HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n",
     );
     assert!(not_found.starts_with("HTTP/1.1 404 Not Found"));
+
+    // POST /api/v1/assistant returns structured investigation response, chart, and executed query.
+    let asst_body = r#"{"question":"Check Gate 5 readiness and rejections"}"#;
+    let asst_resp = http_raw_request(
+        &http_addr,
+        &format!(
+            "POST /api/v1/assistant HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            asst_body.len(),
+            asst_body
+        ),
+    );
+    assert!(asst_resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(asst_resp.contains("\"executed_query\""));
+    assert!(asst_resp.contains("\"mode\":\"local-nl\""));
 
     // Wrong Bearer token (both same-length and different-length) on HTTP RPC client fails cleanly.
     for tok in ["wrong-token", "short"] {
@@ -2173,6 +2188,7 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
             tls_cert: Some(srv_cert_path.clone()),
             tls_key: None,
             tls_client_ca: None,
+            assistant: None,
         },
         crate::HttpServerConfig {
             bind_addr: "127.0.0.1:0".to_string(),
@@ -2180,6 +2196,7 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: Some(ca_path.clone()),
+            assistant: None,
         },
     ] {
         let cfg = SequencerConfig {
@@ -2211,6 +2228,7 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant: None,
         }),
     };
     let server = SequencerServer::start(plain_cfg).expect("start plain http server");
@@ -2380,4 +2398,154 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
         .expect("eof body blocks")
         .is_empty());
     mock_thread.join().expect("join mock");
+}
+
+#[test]
+fn assistant_engine_nl_routing_wrapped_llm_invocation_and_fallback() {
+    let tmp = TempDirGuard::new("assistant-blobs");
+    let blob_store = BlobStore::open(tmp.dir.join("blobs")).expect("open blobs");
+    let err_hash = blob_store
+        .put(b"Oracle rejected: frozen spec hash mismatch on specs/core.rs")
+        .expect("put rejection log");
+
+    let human = key_from_seed(95);
+    let mut state = ledger_core::LedgerState::new(human.verifying_key().to_bytes());
+    state.tasks.insert(
+        "task_pay".to_string(),
+        ledger_core::TaskState {
+            id: "task_pay".to_string(),
+            target_module: "src/pay.rs".to_string(),
+            depends_on: Vec::new(),
+            status: ledger_core::TaskStatus::Locked,
+            locked_by: Some([0x11; 16]),
+            lease_until_ns: Some(10),
+            pending_base_commit: None,
+            pending_commit: None,
+            retry_count: 0,
+        },
+    );
+    let blocks = vec![sign_block(
+        &human,
+        0,
+        GENESIS_PREV_HASH,
+        100,
+        Tx::ProofRejected {
+            task_id: "task_pay".to_string(),
+            git_commit_hash: "bad123".to_string(),
+            error_log_hash: err_hash,
+        },
+    )
+    .expect("sign")];
+
+    assert!(
+        crate::translate_nl_to_query("show rejections for task_pay", &state)
+            .contains("tx=Rejected task=task_pay")
+    );
+    assert!(crate::translate_nl_to_query("show verified proofs", &state).contains("tx=Verified"));
+    assert!(crate::translate_nl_to_query("show auditor policy", &state).contains("tx=OrgPolicySet"));
+    assert!(crate::translate_nl_to_query("check expired leases", &state).contains("status=Locked"));
+    assert!(crate::translate_nl_to_query("show blocked tasks", &state).contains("status=Blocked"));
+    assert!(crate::translate_nl_to_query("ready tasks", &state).contains("status=Ready"));
+    assert!(crate::translate_nl_to_query("completed tasks", &state).contains("status=Completed"));
+
+    for q in [
+        "Why did task_pay fail?",
+        "Check Gate 5 seal readiness",
+        "Summarize overall status",
+    ] {
+        let res = crate::run_assistant_query(&state, &blocks, Some(&blob_store), q, 1_000, None);
+        assert_eq!(res["mode"], "local-nl");
+        assert_eq!(res["ledger_context"]["verified_blob_count"], 1);
+        assert!(!res["answer"].as_str().expect("answer").is_empty());
+    }
+    let fail_res = crate::run_assistant_query(
+        &state,
+        &blocks,
+        Some(&blob_store),
+        "Why did task_pay fail?",
+        1_000,
+        None,
+    );
+    assert!(fail_res["answer"]
+        .as_str()
+        .expect("answer")
+        .contains("frozen spec hash mismatch"));
+
+    let (echo_cmd, echo_args) = if cfg!(windows) {
+        (
+            "cmd".to_string(),
+            vec!["/C".to_string(), "echo".to_string(), "LLM_OK".to_string()],
+        )
+    } else {
+        ("echo".to_string(), vec!["LLM_OK".to_string()])
+    };
+    let llm_ok = crate::run_assistant_query(
+        &state,
+        &blocks,
+        Some(&blob_store),
+        "summarize",
+        1_000,
+        Some(&crate::AssistantConfig {
+            cmd: echo_cmd,
+            args: echo_args,
+        }),
+    );
+    assert_eq!(llm_ok["mode"], "llm");
+    assert!(llm_ok["answer"]
+        .as_str()
+        .expect("llm answer")
+        .contains("LLM_OK"));
+
+    let fallback = crate::run_assistant_query(
+        &state,
+        &blocks,
+        None,
+        "summarize",
+        1_000,
+        Some(&crate::AssistantConfig {
+            cmd: "nonexistent-wrapped-llm-bin-xyz".to_string(),
+            args: vec!["{prompt}".to_string()],
+        }),
+    );
+    assert_eq!(fallback["mode"], "local-nl-fallback");
+    assert!(fallback["provider_error"].as_str().is_some());
+
+    // Non-zero exit and empty stdout from wrapped LLM both trigger clean fallback.
+    let (fail_cmd, fail_args, empty_args) = if cfg!(windows) {
+        (
+            "cmd".to_string(),
+            vec!["/C".to_string(), "exit".to_string(), "1".to_string()],
+            vec!["/C".to_string(), "rem".to_string()],
+        )
+    } else {
+        (
+            "sh".to_string(),
+            vec!["-c".to_string(), "exit 1".to_string()],
+            vec!["-c".to_string(), "true".to_string()],
+        )
+    };
+    let nonzero_res = crate::run_assistant_query(
+        &state,
+        &blocks,
+        Some(&blob_store),
+        "summarize",
+        1_000,
+        Some(&crate::AssistantConfig {
+            cmd: fail_cmd.clone(),
+            args: fail_args,
+        }),
+    );
+    assert_eq!(nonzero_res["mode"], "local-nl-fallback");
+    let empty_res = crate::run_assistant_query(
+        &state,
+        &blocks,
+        Some(&blob_store),
+        "summarize",
+        1_000,
+        Some(&crate::AssistantConfig {
+            cmd: fail_cmd,
+            args: empty_args,
+        }),
+    );
+    assert_eq!(empty_res["mode"], "local-nl-fallback");
 }

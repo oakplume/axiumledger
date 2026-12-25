@@ -189,6 +189,12 @@ pub enum Command {
         /// Optional PEM-encoded client CA bundle (enables strict mutual TLS / mTLS).
         #[arg(long)]
         tls_client_ca: Option<PathBuf>,
+        /// Optional wrapped LLM CLI for the Control Plane Assistant (defaults to the wrapped `--worker` / `--worker-cmd`).
+        #[arg(long)]
+        assistant_cmd: Option<String>,
+        /// Arguments passed to `--assistant-cmd` (may be repeated; supports `{prompt}`).
+        #[arg(long = "assistant-arg", allow_hyphen_values = true)]
+        assistant_args: Vec<String>,
     },
     /// Run a single isolated daemon process (`ledgerd`, `oracle`, or `swarm`).
     Daemon {
@@ -571,6 +577,8 @@ pub fn execute_command_with_config<W: Write>(
             tls_cert,
             tls_key,
             tls_client_ca,
+            assistant_cmd,
+            assistant_args,
         } => {
             let loaded = cfg.ok_or_else(|| {
                 CliError::InvalidArgument(
@@ -595,6 +603,8 @@ pub fn execute_command_with_config<W: Write>(
                 tls_cert,
                 tls_key,
                 tls_client_ca,
+                assistant_cmd,
+                assistant_args,
             };
             run_up(&exe, loaded, &opts, stop, out)
         }

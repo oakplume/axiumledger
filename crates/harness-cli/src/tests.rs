@@ -1163,6 +1163,8 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             tls_cert: Some(PathBuf::from("tls.crt")),
             tls_key: Some(PathBuf::from("tls.key")),
             tls_client_ca: Some(PathBuf::from("ca.crt")),
+            assistant_cmd: None,
+            assistant_args: Vec::new(),
         },
     );
     assert_eq!(preset_specs.len(), 3);
@@ -1175,6 +1177,10 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     assert!(preset_specs[0]
         .args
         .contains(&"--tls-client-ca".to_string()));
+    assert!(preset_specs[0]
+        .args
+        .contains(&"--assistant-cmd".to_string()));
+    assert!(preset_specs[0].args.contains(&"codex".to_string()));
     assert_eq!(preset_specs[1].name, "oracle");
     assert!(preset_specs[1].args.contains(&"--mock-verus".to_string()));
     assert!(preset_specs[1].args.contains(&"--verus-bin".to_string()));
@@ -1204,6 +1210,8 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant_cmd: None,
+            assistant_args: Vec::new(),
         },
     );
     assert!(custom_specs[2].args.contains(&"--worker-cmd".to_string()));
@@ -1213,7 +1221,7 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     let no_swarm_specs = build_daemon_specs(
         &loaded,
         &UpOptions {
-            worker: None,
+            worker: Some(WorkerPreset::Opencode),
             workers: 1,
             worker_cmd: None,
             worker_args: Vec::new(),
@@ -1229,9 +1237,37 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant_cmd: None,
+            assistant_args: Vec::new(),
         },
     );
     assert_eq!(no_swarm_specs.len(), 2);
+    assert!(no_swarm_specs[0].args.contains(&"opencode".to_string()));
+
+    let explicit_asst_specs = build_daemon_specs(
+        &loaded,
+        &UpOptions {
+            worker: None,
+            workers: 1,
+            worker_cmd: None,
+            worker_args: Vec::new(),
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::None,
+            mock_verus: true,
+            verus_bin: None,
+            verify_cmd: None,
+            verify_args: Vec::new(),
+            no_swarm: true,
+            http_addr: None,
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            assistant_cmd: Some("claude".to_string()),
+            assistant_args: vec!["-p".to_string(), "{prompt}".to_string()],
+        },
+    );
+    assert!(explicit_asst_specs[0].args.contains(&"claude".to_string()));
 
     // Zero workers fails fast before spawning any child process.
     let stop = AtomicBool::new(false);
@@ -1256,6 +1292,8 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant_cmd: None,
+            assistant_args: Vec::new(),
         },
         &stop,
         &mut out,
@@ -1904,6 +1942,8 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
+            assistant_cmd: None,
+            assistant_args: Vec::new(),
         },
         &mut Vec::new(),
     )
@@ -2034,6 +2074,8 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         tls_cert: None,
         tls_key: None,
         tls_client_ca: None,
+        assistant_cmd: None,
+        assistant_args: Vec::new(),
     };
 
     // 1. Missing executable returns an I/O error cleanly.
