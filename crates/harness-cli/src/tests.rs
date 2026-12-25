@@ -999,7 +999,44 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     .expect_err("sealed ledger must reject");
     assert!(matches!(rejected, CliError::ProposalRejected(_)));
 
+    // Run doctor against the live Sealed ledger before shutting down.
+    let sealed_cfg = crate::config::LoadedConfig {
+        root_dir: tmp.path.clone(),
+        config_path: tmp.path.join(".axiomledger/config.json"),
+        config: crate::config::WorkspaceConfig {
+            repo: ".".to_string(),
+            propose_addr: propose_addr.clone(),
+            tip_addr: tip_addr.clone(),
+            ledger: "project.ledger".to_string(),
+            meta_ledger: "meta.ledger".to_string(),
+            keys: crate::config::RoleKeyPaths {
+                human: "human.key".to_string(),
+                auditor: "auditor.key".to_string(),
+                oracle: "oracle.key".to_string(),
+                coordinator: "coordinator.key".to_string(),
+            },
+            pubkeys: crate::config::RolePubKeys {
+                human: encode_hex(&human_pub),
+                auditor: encode_hex(&auditor_key.verifying_key().to_bytes()),
+                oracle: encode_hex(&oracle_key.verifying_key().to_bytes()),
+                coordinator: encode_hex(&coordinator_key.verifying_key().to_bytes()),
+            },
+        },
+    };
+    let mut sealed_doc_out = Vec::new();
+    crate::doctor::run_doctor(&sealed_cfg, None, &mut sealed_doc_out).expect("doctor sealed");
+    assert!(String::from_utf8(sealed_doc_out)
+        .expect("utf8")
+        .contains("ledger is Sealed"));
+
     server.shutdown().expect("shutdown sequencer");
+
+    // Archive sealed ledger via run_new_run into <genesis_hash>.ledger.
+    let mut new_run_out = Vec::new();
+    crate::doctor::run_new_run(&sealed_cfg, &mut new_run_out).expect("archive sealed ledger");
+    let new_run_text = String::from_utf8(new_run_out).expect("utf8");
+    assert!(new_run_text.contains("ready_for_new_run=true"));
+    assert!(!tmp.path.join("project.ledger").exists());
 }
 
 #[test]
@@ -1388,6 +1425,315 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
     assert_eq!(exclude_text.matches(".axiomledger/").count(), 1);
     assert_eq!(exclude_text.matches(".worktrees/").count(), 1);
 
+    // Export SLSA Provenance v1 JSON statement.
+    let slsa_path = tmp.path.join("evidence/slsa.json");
+    let slsa_out = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "export-evidence",
+        "--format",
+        "slsa",
+        "--out",
+        slsa_path.to_str().expect("slsa path"),
+    ])
+    .expect("export-evidence slsa");
+    assert!(slsa_out.contains("format=Slsa"));
+    let slsa_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&slsa_path).expect("read slsa"))
+            .expect("parse slsa json");
+    assert_eq!(slsa_json["_type"], "https://in-toto.io/Statement/v1");
+    assert_eq!(slsa_json["predicateType"], "https://slsa.dev/provenance/v1");
+
+    // Doctor reports clean state, then detects spec drift and intent drift.
+    let doc_ok = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "doctor",
+        "--intent",
+        intent_path.to_str().expect("intent"),
+    ])
+    .expect("doctor clean");
+    assert!(doc_ok.contains("OK: ledgerd online"));
+
+    fs::write(specs_dir.join("spec.rs"), "// drifted spec\n").expect("mutate spec");
+    fs::write(&intent_path, "# Updated intent on disk\n").expect("mutate intent");
+    let doc_drift = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "doctor",
+        "--intent",
+        intent_path.to_str().expect("intent"),
+    ])
+    .expect("doctor drift");
+    assert!(doc_drift.contains("frozen spec drift detected"));
+    assert!(doc_drift.contains("intent drift detected"));
+
+    // update-intent commits IntentUpdated; set-policy configures OrgPolicySet.
+    let upd_intent = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "update-intent",
+        "--file",
+        intent_path.to_str().expect("intent"),
+    ])
+    .expect("update-intent");
+    assert!(upd_intent.contains("committed=IntentUpdated"));
+
+    let set_pol = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "set-policy",
+        "--required-auditors",
+        "1",
+        "--add-auditor",
+        loaded.pubkey(KeyRole::Auditor),
+        "--protect-path",
+        "auth/",
+    ])
+    .expect("set-policy");
+    assert!(set_pol.contains("committed=OrgPolicySet"));
+
+    // amend-blueprint pauses AutonomousExecution back to AwaitingBlueprintAudit,
+    // then re-audit and re-confirm returns to AutonomousExecution.
+    let amend = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "amend-blueprint",
+        "--reason",
+        "updated spec after review",
+    ])
+    .expect("amend-blueprint");
+    assert!(amend.contains("committed=BlueprintRevisionRequested"));
+
+    run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "audit-blueprint",
+        "--report",
+        audit_path.to_str().expect("audit"),
+        "--specs",
+        specs_dir.to_str().expect("specs"),
+    ])
+    .expect("re-audit after amend");
+    run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "confirm-blueprint",
+        "--specs",
+        specs_dir.to_str().expect("specs"),
+    ])
+    .expect("re-confirm after amend");
+
+    // unlock-task on a non-expired lock returns ProposalRejected (exercises CLI arm).
+    let unlock_err = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "unlock-task",
+        "--task",
+        "task_1",
+    ])
+    .expect_err("task_1 is PendingVerification / not expired");
+    assert!(matches!(unlock_err, CliError::ProposalRejected(_)));
+
+    // update-dag rejects while task_1 is PendingVerification (exercises CLI arm).
+    let upd_dag_err = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "update-dag",
+        "--dag",
+        dag_path.to_str().expect("dag"),
+    ])
+    .expect_err("update-dag while task_1 pending verification must fail");
+    assert!(matches!(upd_dag_err, CliError::ProposalRejected(_)));
+
+    // Remove frozen spec file to exercise doctor missing-spec warning.
+    fs::remove_file(specs_dir.join("spec.rs")).expect("remove spec.rs");
+    let doc_missing =
+        run_cli(&["axiomledger", "--config", cfg_arg, "doctor"]).expect("doctor missing spec");
+    assert!(doc_missing.contains("frozen spec missing on disk"));
+
+    // Verify task_1 with oracle so task_1 becomes Completed, then exercise successful update-dag,
+    // an expired LockClaim + doctor expired-lock warning + successful unlock-task!
+    let oracle_key = load_signing_key(&loaded.key_path(KeyRole::Oracle)).expect("oracle key");
+    let client_direct = LedgerClient::connect(&propose_addr).expect("connect client");
+    let submit_direct = |signer: &SigningKey, tx: Tx| {
+        let (h, tip) = match client_direct.get_state().expect("get_state") {
+            ProposeResponse::StateSnapshot {
+                height, tip_hash, ..
+            } => (height, tip_hash),
+            other => panic!("unexpected: {other:?}"),
+        };
+        let blk = sign_block(signer, h, tip, now_ns(), tx).expect("sign");
+        match client_direct.propose_block(tip, blk).expect("propose") {
+            ProposeResponse::Ack { .. } => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+    };
+    submit_direct(
+        &oracle_key,
+        Tx::ProofVerified {
+            task_id: "task_1".to_string(),
+            git_commit_hash: "deadbeef1234".to_string(),
+            artifact_hash: [0x55; 32],
+        },
+    );
+    // Reopen task_1 via reject-work so we return to AutonomousExecution with no locked tasks.
+    let rej_report = tmp.path.join("rej.md");
+    fs::write(&rej_report, "reopen for dag test").expect("write rej");
+    run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "reject-work",
+        "--report",
+        rej_report.to_str().expect("rej"),
+        "--reopen",
+        "task_1",
+    ])
+    .expect("reject-work");
+
+    // Successful update-dag!
+    let upd_dag_ok = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "update-dag",
+        "--dag",
+        dag_path.to_str().expect("dag"),
+    ])
+    .expect("update-dag ok");
+    assert!(upd_dag_ok.contains("committed=DagAmended"));
+
+    // Lock task_1 with a tiny 1ms lease, sleep 10ms, check doctor warning, then unlock-task!
+    let coord_key = load_signing_key(&loaded.key_path(KeyRole::Coordinator)).expect("coord key");
+    let worker_tmp = SigningKey::from_bytes(&[0x71; 32]);
+    submit_direct(
+        &coord_key,
+        Tx::AgentRegister {
+            worker_pubkey: worker_tmp.verifying_key().to_bytes(),
+            role: AgentRole::Worker,
+            model_tier: "test".to_string(),
+        },
+    );
+    submit_direct(
+        &worker_tmp,
+        Tx::LockClaim {
+            task_id: "task_1".to_string(),
+            lease_until_ns: now_ns() + 1_000_000,
+        },
+    );
+    thread::sleep(Duration::from_millis(15));
+    let doc_expired =
+        run_cli(&["axiomledger", "--config", cfg_arg, "doctor"]).expect("doctor expired lock");
+    assert!(doc_expired.contains("lock is expired"));
+
+    let unlock_ok = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "unlock-task",
+        "--task",
+        "task_1",
+    ])
+    .expect("unlock-task ok");
+    assert!(unlock_ok.contains("committed=LeaseExpire"));
+
+    // Exercise format_tip_block on the 4 new governance/recovery Tx variants.
+    for tx in [
+        Tx::IntentUpdated {
+            instructions_hash: [0x11; 32],
+        },
+        Tx::BlueprintRevisionRequested {
+            reason_hash: [0x22; 32],
+        },
+        Tx::DagAmended { tasks: Vec::new() },
+        Tx::OrgPolicySet {
+            required_auditor_approvals: 2,
+            additional_auditor_pubkeys: vec![[0x33; 32]],
+            protected_paths: vec!["auth/".to_string()],
+        },
+    ] {
+        let blk = sign_block(&human_key, 1, GENESIS_PREV_HASH, now_ns(), tx).expect("sign");
+        assert!(!format_tip_block(&blk).is_empty());
+    }
+
+    // Doctor and NewRun without config fail cleanly.
+    assert!(matches!(
+        execute_command(Command::Doctor { intent: None }, &mut Vec::new()),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(Command::NewRun, &mut Vec::new()),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        crate::build_compliance_evidence_json(
+            ProposeResponse::Rejected {
+                reason: "bad".to_string()
+            },
+            &[]
+        ),
+        Err(CliError::UnexpectedResponse(_))
+    ));
+    assert!(matches!(
+        crate::build_slsa_provenance_json(
+            ProposeResponse::Rejected {
+                reason: "bad".to_string()
+            },
+            &[]
+        ),
+        Err(CliError::UnexpectedResponse(_))
+    ));
+
+    // new-run rejects an unsealed active ledger.
+    let unsealed_err = run_cli(&["axiomledger", "--config", cfg_arg, "new-run"])
+        .expect_err("unsealed new-run must fail");
+    assert!(matches!(unsealed_err, CliError::InvalidArgument(_)));
+
+    // Doctor with unreachable ledgerd reports offline warning cleanly.
+    let offline_dir = TempDir::new("doctor-offline");
+    let offline_loaded = crate::config::init_workspace(&crate::config::InitOptions {
+        root_dir: offline_dir.path.clone(),
+        repo: offline_dir.path.clone(),
+        keys_dir: Some(offline_dir.path.join(".axiomledger/keys")),
+        propose_addr: "ipc:///tmp/verus-nonexistent-doctor-offline.ipc".to_string(),
+        tip_addr: "ipc:///tmp/verus-nonexistent-doctor-tip.ipc".to_string(),
+        force: false,
+    })
+    .expect("init offline workspace");
+    let mut offline_out = Vec::new();
+    crate::doctor::run_doctor(&offline_loaded, None, &mut offline_out)
+        .expect("doctor offline should not crash");
+    let offline_text = String::from_utf8(offline_out).expect("utf8");
+    assert!(offline_text.contains("WARN: private keys directory"));
+    assert!(offline_text.contains("WARN: ledgerd unreachable"));
+    let missing_ledger_err = crate::doctor::run_new_run(&offline_loaded, &mut Vec::new())
+        .expect_err("missing active ledger must fail");
+    assert!(matches!(missing_ledger_err, CliError::InvalidArgument(_)));
+
+    // Empty active ledger file also fails run_new_run cleanly.
+    fs::create_dir_all(
+        offline_loaded
+            .ledger_path()
+            .parent()
+            .expect("ledger parent"),
+    )
+    .expect("create ledger dir");
+    fs::write(offline_loaded.ledger_path(), b"").expect("write empty ledger");
+    let empty_ledger_err = crate::doctor::run_new_run(&offline_loaded, &mut Vec::new())
+        .expect_err("empty active ledger must fail");
+    assert!(matches!(empty_ledger_err, CliError::InvalidArgument(_)));
+
     // Empty --task or --commit must be rejected by submit-commit.
     let bad_sidecar = run_cli(&[
         "axiomledger",
@@ -1401,6 +1747,76 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
     ])
     .expect_err("empty task id must fail");
     assert!(matches!(bad_sidecar, CliError::InvalidArgument(_)));
+
+    // Missing keys/propose-addr error paths on recovery/governance subcommands.
+    assert!(matches!(
+        execute_command(
+            Command::UpdateIntent {
+                file: intent_path.clone(),
+                key: None,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(
+            Command::AmendBlueprint {
+                reason: "fix".to_string(),
+                key: None,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(
+            Command::UpdateDag {
+                dag: dag_path.clone(),
+                key: None,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(
+            Command::UnlockTask {
+                task: "task_1".to_string(),
+                key: None,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(
+            Command::ExportEvidence {
+                out: tmp.path.join("unused.json"),
+                format: crate::EvidenceFormat::Json,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        execute_command(
+            Command::SetPolicy {
+                required_auditors: 1,
+                additional_auditors: Vec::new(),
+                protected_paths: Vec::new(),
+                key: None,
+                propose_addr: None,
+            },
+            &mut Vec::new()
+        ),
+        Err(CliError::InvalidArgument(_))
+    ));
 
     // Default external keys dir sits outside the repo directory.
     let ext_keys = crate::config::default_external_keys_dir(&git_repo);
@@ -1469,7 +1885,76 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         .expect_err("invalid daemon flag must fail");
     assert!(matches!(daemon_bad, CliError::InvalidArgument(_)));
 
+    // Direct execute_command(Command::Daemon) exercises both success and failure arms.
+    execute_command(
+        Command::Daemon {
+            kind: crate::supervisor::DaemonKind::Ledgerd {
+                args: vec!["--help".into()],
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect("execute_command daemon --help");
+    let exec_daemon_err = execute_command(
+        Command::Daemon {
+            kind: crate::supervisor::DaemonKind::Ledgerd {
+                args: vec!["--unknown-flag-xyz".into()],
+            },
+        },
+        &mut Vec::new(),
+    )
+    .expect_err("execute_command daemon bad flag must fail");
+    assert!(matches!(exec_daemon_err, CliError::InvalidArgument(_)));
+
+    // Complete task_1 -> verify-work -> seal -> doctor (Sealed) -> shutdown -> new-run archive!
+    submit_direct(
+        &worker_tmp,
+        Tx::LockClaim {
+            task_id: "task_1".to_string(),
+            lease_until_ns: now_ns() + 60_000_000_000,
+        },
+    );
+    submit_direct(
+        &worker_tmp,
+        Tx::ProofCandidate {
+            task_id: "task_1".to_string(),
+            base_commit_hash: "base1234".to_string(),
+            git_commit_hash: "final5678".to_string(),
+        },
+    );
+    submit_direct(
+        &oracle_key,
+        Tx::ProofVerified {
+            task_id: "task_1".to_string(),
+            git_commit_hash: "final5678".to_string(),
+            artifact_hash: [0x66; 32],
+        },
+    );
+    let verify_report = tmp.path.join("verify-report.md");
+    fs::write(&verify_report, "All checks passed").expect("write verify report");
+    run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "verify-work",
+        "--commit",
+        "final5678",
+        "--report",
+        verify_report.to_str().expect("verify report"),
+    ])
+    .expect("verify-work");
+    run_cli(&["axiomledger", "--config", cfg_arg, "seal"]).expect("seal");
+
+    let doc_sealed =
+        run_cli(&["axiomledger", "--config", cfg_arg, "doctor"]).expect("doctor sealed");
+    assert!(doc_sealed.contains("INFO: ledger is Sealed"));
+
     server.shutdown().expect("shutdown sequencer");
+
+    let new_run_out =
+        run_cli(&["axiomledger", "--config", cfg_arg, "new-run"]).expect("new-run archive");
+    assert!(new_run_out.contains("ready_for_new_run=true"));
+    assert!(!loaded.ledger_path().exists());
 }
 
 #[test]

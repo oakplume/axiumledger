@@ -12,7 +12,8 @@ pub use ed25519_dalek::SigningKey;
 
 pub use crypto::{
     agent_uuid_from_pubkey, block_hash, decode_block, decode_versioned_block, encode_block,
-    encode_versioned_block, sign_block, signing_digest, verify_block_signature,
+    encode_versioned_block, sign_block, sign_block_with_signer, signing_digest,
+    verify_block_signature, BlockSigner, LocalKeySigner,
 };
 pub use error::ProtoError;
 pub use framing::{FrameReader, FrameWriter, RecoveryReport};
@@ -160,6 +161,24 @@ mod tests {
             },
             Tx::LeaseExpire {
                 task_id: "task-a".to_string(),
+            },
+            Tx::IntentUpdated {
+                instructions_hash: sample_hash(17),
+            },
+            Tx::BlueprintRevisionRequested {
+                reason_hash: sample_hash(18),
+            },
+            Tx::DagAmended {
+                tasks: vec![TaskNode {
+                    id: "task-a".to_string(),
+                    target_module: "crates/mod_a".to_string(),
+                    depends_on: vec![],
+                }],
+            },
+            Tx::OrgPolicySet {
+                required_auditor_approvals: 2,
+                additional_auditor_pubkeys: vec![sample_hash(19)],
+                protected_paths: vec!["auth/".to_string()],
             },
         ]
     }

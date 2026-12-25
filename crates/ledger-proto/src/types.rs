@@ -123,6 +123,25 @@ pub enum Tx {
     LeaseExpire {
         task_id: TaskId,
     },
+    /// Human-signed mid-flight update to the project intent blob (preserving prior history).
+    IntentUpdated {
+        instructions_hash: Hash32,
+    },
+    /// Human-signed pause from `AutonomousExecution` back to `AwaitingBlueprintAudit`
+    /// while preserving already-`Completed` tasks.
+    BlueprintRevisionRequested {
+        reason_hash: Hash32,
+    },
+    /// Human/Coordinator-signed governed amendment of non-completed, non-locked DAG tasks.
+    DagAmended {
+        tasks: Vec<TaskNode>,
+    },
+    /// Human-signed organization governance policy (M-of-N auditor approvals and protected paths).
+    OrgPolicySet {
+        required_auditor_approvals: u8,
+        additional_auditor_pubkeys: Vec<PubKey32>,
+        protected_paths: Vec<String>,
+    },
 }
 
 /// Chain-linking metadata and signer identity for a [`Block`].

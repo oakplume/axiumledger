@@ -128,7 +128,17 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             }
             state.blueprint_manifest_hash = Some(manifest_hash);
             state.frozen_spec_manifest = frozen_spec_manifest.clone();
-            state.phase = WorkflowPhase::AwaitingDagConfirm;
+            if state.tasks.is_empty() {
+                state.phase = WorkflowPhase::AwaitingDagConfirm;
+            } else if state
+                .tasks
+                .values()
+                .all(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Split))
+            {
+                state.phase = WorkflowPhase::AwaitingExternalVerification;
+            } else {
+                state.phase = WorkflowPhase::AutonomousExecution;
+            }
         }
 
         Tx::DagConfirmed { tasks } => {
@@ -284,6 +294,9 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
                 task_mut.pending_base_commit = Some(base_commit_hash.clone());
                 task_mut.pending_commit = Some(git_commit_hash.clone());
             }
+            if !state.candidate_submitter_pubkeys.contains(&signer) {
+                state.candidate_submitter_pubkeys.push(signer);
+            }
         }
 
         Tx::ProofVerified {
@@ -418,10 +431,20 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             test_report_hash,
         } => {
             require_phase(state.phase, WorkflowPhase::AwaitingExternalVerification)?;
-            require_optional_signer(signer, state.external_auditor_pubkey)?;
+            require_authorized_auditor(signer, state)?;
+            if state.candidate_submitter_pubkeys.contains(&signer) {
+                return Err(RejectReason::SeparationOfDutiesViolation);
+            }
+            if state.work_verified_signers.contains(&signer) {
+                return Err(RejectReason::DuplicateAuditorApproval);
+            }
 
+            state.work_verified_signers.push(signer);
             state.last_test_report_hash = Some(*test_report_hash);
-            state.phase = WorkflowPhase::AwaitingSeal;
+            let required = usize::from(state.required_auditor_approvals.max(1));
+            if state.work_verified_signers.len() >= required {
+                state.phase = WorkflowPhase::AwaitingSeal;
+            }
         }
 
         Tx::WorkRejected {
@@ -429,10 +452,11 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             reopen_tasks,
         } => {
             require_phase(state.phase, WorkflowPhase::AwaitingExternalVerification)?;
-            require_optional_signer(signer, state.external_auditor_pubkey)?;
+            require_authorized_auditor(signer, state)?;
 
             let updated_tasks = plan_work_reopen(&state.tasks, reopen_tasks)?;
             state.tasks = updated_tasks;
+            state.work_verified_signers.clear();
             state.last_test_report_hash = Some(*test_report_hash);
             state.phase = WorkflowPhase::AutonomousExecution;
         }
@@ -446,6 +470,95 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             }
 
             state.phase = WorkflowPhase::Sealed;
+        }
+
+        Tx::IntentUpdated { instructions_hash } => {
+            if matches!(
+                state.phase,
+                WorkflowPhase::Uninitialized | WorkflowPhase::AwaitingSeal
+            ) {
+                return Err(RejectReason::InvalidPhase {
+                    expected: WorkflowPhase::AutonomousExecution,
+                    actual: state.phase,
+                });
+            }
+            require_signer(signer, state.human_root_pubkey)?;
+            state.instructions_hash = Some(*instructions_hash);
+        }
+
+        Tx::BlueprintRevisionRequested { reason_hash } => {
+            if !matches!(
+                state.phase,
+                WorkflowPhase::AutonomousExecution | WorkflowPhase::AwaitingExternalVerification
+            ) {
+                return Err(RejectReason::InvalidPhase {
+                    expected: WorkflowPhase::AutonomousExecution,
+                    actual: state.phase,
+                });
+            }
+            require_signer(signer, state.human_root_pubkey)?;
+            state.audited_spec_manifest_hash = None;
+            state.work_verified_signers.clear();
+            state.last_audit_report_hash = Some(*reason_hash);
+            state.phase = WorkflowPhase::AwaitingBlueprintAudit;
+        }
+
+        Tx::DagAmended { tasks } => {
+            require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
+            require_coordinator_or_human(signer, state)?;
+
+            for existing in state.tasks.values() {
+                if matches!(
+                    existing.status,
+                    TaskStatus::Locked | TaskStatus::PendingVerification
+                ) {
+                    return Err(RejectReason::CannotAmendLockedTask(existing.id.clone()));
+                }
+            }
+
+            let mut amended = build_initial_dag(tasks)?;
+            for (id, prev) in &state.tasks {
+                if prev.status == TaskStatus::Completed {
+                    if let Some(node) = amended.get_mut(id) {
+                        node.status = TaskStatus::Completed;
+                    }
+                }
+            }
+            recompute_ready_statuses(&mut amended);
+            state.tasks = amended;
+            if state
+                .tasks
+                .values()
+                .all(|t| matches!(t.status, TaskStatus::Completed | TaskStatus::Split))
+            {
+                state.phase = WorkflowPhase::AwaitingExternalVerification;
+            }
+        }
+
+        Tx::OrgPolicySet {
+            required_auditor_approvals,
+            additional_auditor_pubkeys,
+            protected_paths,
+        } => {
+            if state.phase == WorkflowPhase::Uninitialized {
+                return Err(RejectReason::InvalidPhase {
+                    expected: WorkflowPhase::AwaitingBlueprintAudit,
+                    actual: state.phase,
+                });
+            }
+            require_signer(signer, state.human_root_pubkey)?;
+            let total_auditors = 1usize.saturating_add(additional_auditor_pubkeys.len());
+            if *required_auditor_approvals == 0
+                || usize::from(*required_auditor_approvals) > total_auditors
+            {
+                return Err(RejectReason::InvalidOrgPolicy(format!(
+                    "required_auditor_approvals ({}) must be in 1..={total_auditors}",
+                    required_auditor_approvals
+                )));
+            }
+            state.required_auditor_approvals = *required_auditor_approvals;
+            state.additional_auditor_pubkeys = additional_auditor_pubkeys.clone();
+            state.protected_paths = protected_paths.clone();
         }
     }
 
@@ -478,6 +591,16 @@ fn require_optional_signer(
     expected: Option<PubKey32>,
 ) -> Result<(), RejectReason> {
     if expected == Some(actual) {
+        Ok(())
+    } else {
+        Err(RejectReason::UnauthorizedSigner)
+    }
+}
+
+fn require_authorized_auditor(actual: PubKey32, state: &LedgerState) -> Result<(), RejectReason> {
+    if state.external_auditor_pubkey == Some(actual)
+        || state.additional_auditor_pubkeys.contains(&actual)
+    {
         Ok(())
     } else {
         Err(RejectReason::UnauthorizedSigner)

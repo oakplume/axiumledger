@@ -1789,13 +1789,17 @@ fn prompt_includes_intent_handoffs_and_rejection_log() {
             payload_hash: [2u8; 32],
         }],
         parent_handoff_blobs: vec![b"Exposed RingBuf::capacity() -> usize".to_vec()],
-        intent_text: Some("Build a panic-free bounded ring buffer.".to_string()),
+        intent_text: Some(format!(
+            "Build a panic-free bounded ring buffer. {}",
+            "x".repeat(2100)
+        )),
         last_rejection_log: Some("postcondition failed on line 42".to_string()),
     };
 
     let prompt = render_default_worker_prompt(&ctx);
     assert!(prompt.contains("--- Project Intent ---"));
     assert!(prompt.contains("panic-free bounded ring buffer"));
+    assert!(prompt.contains("...[truncated]"));
     assert!(prompt.contains("--- Parent Handoffs ---"));
     assert!(prompt.contains("[task_base]: Exposed RingBuf::capacity()"));
     assert!(prompt.contains("--- Previous Attempt Rejected"));

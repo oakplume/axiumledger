@@ -3,7 +3,40 @@
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::error::ProtoError;
-use crate::types::{AgentUuid, Block, BlockHeader, Hash32, PubKey32, Tx, VersionedBlock};
+use crate::types::{
+    AgentUuid, Block, BlockHeader, Hash32, PubKey32, Signature64, Tx, VersionedBlock,
+};
+
+/// Pluggable Ed25519 block signing abstraction supporting local keys, hardware tokens,
+/// SSH agents, OIDC short-lived certs, and cloud KMS/HSM signers.
+pub trait BlockSigner {
+    /// Returns the 32-byte Ed25519 public key corresponding to this signer.
+    fn pubkey(&self) -> PubKey32;
+    /// Signs a 32-byte canonical BLAKE3 block signing digest.
+    fn sign_digest(&self, digest: &Hash32) -> Result<Signature64, ProtoError>;
+}
+
+/// In-memory Ed25519 signer backed by a local [`SigningKey`].
+pub struct LocalKeySigner<'a> {
+    signing_key: &'a SigningKey,
+}
+
+impl<'a> LocalKeySigner<'a> {
+    /// Wraps `signing_key` as a [`BlockSigner`].
+    pub const fn new(signing_key: &'a SigningKey) -> Self {
+        Self { signing_key }
+    }
+}
+
+impl BlockSigner for LocalKeySigner<'_> {
+    fn pubkey(&self) -> PubKey32 {
+        self.signing_key.verifying_key().to_bytes()
+    }
+
+    fn sign_digest(&self, digest: &Hash32) -> Result<Signature64, ProtoError> {
+        Ok(self.signing_key.sign(digest).to_bytes())
+    }
+}
 
 /// Derives the 16-byte agent identifier as `BLAKE3(pubkey)[0..16]`.
 pub fn agent_uuid_from_pubkey(pubkey: &PubKey32) -> AgentUuid {
@@ -19,15 +52,15 @@ pub fn signing_digest(header: &BlockHeader, tx: &Tx) -> Result<Hash32, ProtoErro
     Ok(*blake3::hash(&encoded).as_bytes())
 }
 
-/// Constructs and signs a [`Block`] with the given Ed25519 [`SigningKey`].
-pub fn sign_block(
-    signing_key: &SigningKey,
+/// Constructs and signs a [`Block`] using any [`BlockSigner`] implementation.
+pub fn sign_block_with_signer(
+    signer: &dyn BlockSigner,
     height: u64,
     prev_hash: Hash32,
     timestamp_ns: i64,
     tx: Tx,
 ) -> Result<Block, ProtoError> {
-    let signer_pubkey: PubKey32 = signing_key.verifying_key().to_bytes();
+    let signer_pubkey = signer.pubkey();
     let signer_uuid = agent_uuid_from_pubkey(&signer_pubkey);
     let header = BlockHeader {
         height,
@@ -37,12 +70,24 @@ pub fn sign_block(
         signer_pubkey,
     };
     let digest = signing_digest(&header, &tx)?;
-    let signature = signing_key.sign(&digest).to_bytes();
+    let signature = signer.sign_digest(&digest)?;
     Ok(Block {
         header,
         tx,
         signature,
     })
+}
+
+/// Constructs and signs a [`Block`] with the given Ed25519 [`SigningKey`].
+pub fn sign_block(
+    signing_key: &SigningKey,
+    height: u64,
+    prev_hash: Hash32,
+    timestamp_ns: i64,
+    tx: Tx,
+) -> Result<Block, ProtoError> {
+    let signer = LocalKeySigner::new(signing_key);
+    sign_block_with_signer(&signer, height, prev_hash, timestamp_ns, tx)
 }
 
 /// Verifies both `signer_uuid == agent_uuid_from_pubkey(&signer_pubkey)` and the strict Ed25519 signature.

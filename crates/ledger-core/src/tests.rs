@@ -1841,3 +1841,382 @@ fn work_rejected_reopens_tasks_reblocks_transitive_dependents_and_recomplets() {
     );
     assert_eq!(state.phase, WorkflowPhase::Sealed);
 }
+
+#[test]
+fn recovery_amendments_sod_and_m_of_n_auditor_policy() {
+    let keys = TestKeys::new();
+    let auditor_2 = SigningKey::from_bytes(&[0x99; 32]);
+    let mut state = setup_autonomous_state(
+        &keys,
+        vec![
+            TaskNode {
+                id: "t1".to_string(),
+                target_module: "m1".to_string(),
+                depends_on: vec![],
+            },
+            TaskNode {
+                id: "t2".to_string(),
+                target_module: "m2".to_string(),
+                depends_on: vec!["t1".to_string()],
+            },
+        ],
+    );
+
+    // Update intent mid-flight.
+    apply_ok(
+        &mut state,
+        &keys.human,
+        450,
+        Tx::IntentUpdated {
+            instructions_hash: hash(0xAB),
+        },
+    );
+    assert_eq!(state.instructions_hash, Some(hash(0xAB)));
+
+    // Complete t1 with worker_a.
+    apply_ok(
+        &mut state,
+        &keys.worker_a,
+        500,
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 5_000,
+        },
+    );
+    // DagAmended must reject while t1 is Locked.
+    let bad_amend = make_block(
+        &state,
+        &keys.human,
+        510,
+        Tx::DagAmended {
+            tasks: vec![TaskNode {
+                id: "t1".to_string(),
+                target_module: "m1".to_string(),
+                depends_on: vec![],
+            }],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &bad_amend),
+        RejectReason::CannotAmendLockedTask("t1".to_string())
+    );
+
+    apply_ok(
+        &mut state,
+        &keys.worker_a,
+        520,
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: "base0".to_string(),
+            git_commit_hash: "commit1".to_string(),
+        },
+    );
+    apply_ok(
+        &mut state,
+        &keys.oracle,
+        530,
+        Tx::ProofVerified {
+            task_id: "t1".to_string(),
+            git_commit_hash: "commit1".to_string(),
+            artifact_hash: hash(0xC1),
+        },
+    );
+    assert_eq!(state.tasks["t1"].status, TaskStatus::Completed);
+
+    // Mid-flight blueprint amendment pauses to AwaitingBlueprintAudit and preserves Completed t1.
+    apply_ok(
+        &mut state,
+        &keys.human,
+        540,
+        Tx::BlueprintRevisionRequested {
+            reason_hash: hash(0xD1),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintAudit);
+
+    let new_specs = vec![FileHash {
+        path: "specs/invariants_v2.rs".to_string(),
+        blake3: hash(0xD2),
+    }];
+    apply_ok(
+        &mut state,
+        &keys.auditor,
+        550,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&new_specs),
+            audit_report_hash: hash(0xD3),
+        },
+    );
+    apply_ok(
+        &mut state,
+        &keys.human,
+        560,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: new_specs,
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AutonomousExecution);
+    assert_eq!(state.tasks["t1"].status, TaskStatus::Completed);
+
+    // DagAmended preserves Completed t1 and updates t2 target_module.
+    apply_ok(
+        &mut state,
+        &keys.human,
+        570,
+        Tx::DagAmended {
+            tasks: vec![
+                TaskNode {
+                    id: "t1".to_string(),
+                    target_module: "m1".to_string(),
+                    depends_on: vec![],
+                },
+                TaskNode {
+                    id: "t2".to_string(),
+                    target_module: "m2_updated".to_string(),
+                    depends_on: vec!["t1".to_string()],
+                },
+            ],
+        },
+    );
+    assert_eq!(state.tasks["t1"].status, TaskStatus::Completed);
+    assert_eq!(state.tasks["t2"].target_module, "m2_updated");
+    assert_eq!(state.tasks["t2"].status, TaskStatus::Ready);
+
+    // Invalid OrgPolicySet (0 or > total auditors) is rejected.
+    let bad_pol = make_block(
+        &state,
+        &keys.human,
+        580,
+        Tx::OrgPolicySet {
+            required_auditor_approvals: 3,
+            additional_auditor_pubkeys: vec![TestKeys::pubkey(&auditor_2)],
+            protected_paths: vec!["auth/".to_string()],
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut state, &bad_pol),
+        RejectReason::InvalidOrgPolicy(_)
+    ));
+
+    // Configure 2-of-3 auditors (including worker_a to test Separation of Duties!).
+    apply_ok(
+        &mut state,
+        &keys.human,
+        590,
+        Tx::OrgPolicySet {
+            required_auditor_approvals: 2,
+            additional_auditor_pubkeys: vec![
+                TestKeys::pubkey(&auditor_2),
+                TestKeys::pubkey(&keys.worker_a),
+            ],
+            protected_paths: vec!["auth/".to_string()],
+        },
+    );
+
+    // Complete t2 -> AwaitingExternalVerification.
+    apply_ok(
+        &mut state,
+        &keys.worker_b,
+        600,
+        Tx::LockClaim {
+            task_id: "t2".to_string(),
+            lease_until_ns: 6_000,
+        },
+    );
+    apply_ok(
+        &mut state,
+        &keys.worker_b,
+        610,
+        Tx::ProofCandidate {
+            task_id: "t2".to_string(),
+            base_commit_hash: "commit1".to_string(),
+            git_commit_hash: "commit2".to_string(),
+        },
+    );
+    apply_ok(
+        &mut state,
+        &keys.oracle,
+        620,
+        Tx::ProofVerified {
+            task_id: "t2".to_string(),
+            git_commit_hash: "commit2".to_string(),
+            artifact_hash: hash(0xC2),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingExternalVerification);
+
+    // worker_a submitted a ProofCandidate earlier, so SoD rejects worker_a auditing!
+    let sod_block = make_block(
+        &state,
+        &keys.worker_a,
+        630,
+        Tx::WorkVerified {
+            final_commit_hash: "commit2".to_string(),
+            test_report_hash: hash(0xE1),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &sod_block),
+        RejectReason::SeparationOfDutiesViolation
+    );
+
+    // First auditor signs -> stays in AwaitingExternalVerification (1/2).
+    apply_ok(
+        &mut state,
+        &keys.auditor,
+        640,
+        Tx::WorkVerified {
+            final_commit_hash: "commit2".to_string(),
+            test_report_hash: hash(0xE1),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingExternalVerification);
+
+    // Same auditor signing twice is rejected.
+    let dup_block = make_block(
+        &state,
+        &keys.auditor,
+        650,
+        Tx::WorkVerified {
+            final_commit_hash: "commit2".to_string(),
+            test_report_hash: hash(0xE1),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &dup_block),
+        RejectReason::DuplicateAuditorApproval
+    );
+
+    // Second distinct auditor signs -> reaches 2/2 and advances to AwaitingSeal!
+    apply_ok(
+        &mut state,
+        &auditor_2,
+        660,
+        Tx::WorkVerified {
+            final_commit_hash: "commit2".to_string(),
+            test_report_hash: hash(0xE2),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingSeal);
+
+    // Uninitialized phase rejects IntentUpdated and OrgPolicySet.
+    let mut fresh = LedgerState::new(TestKeys::pubkey(&keys.human));
+    let bad_intent = make_block(
+        &fresh,
+        &keys.human,
+        10,
+        Tx::IntentUpdated {
+            instructions_hash: hash(1),
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut fresh, &bad_intent),
+        RejectReason::InvalidPhase { .. }
+    ));
+    let bad_policy = make_block(
+        &fresh,
+        &keys.human,
+        10,
+        Tx::OrgPolicySet {
+            required_auditor_approvals: 1,
+            additional_auditor_pubkeys: Vec::new(),
+            protected_paths: Vec::new(),
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut fresh, &bad_policy),
+        RejectReason::InvalidPhase { .. }
+    ));
+
+    // DagAmended where all remaining tasks are already Completed transitions to AwaitingExternalVerification.
+    let mut done_dag = setup_autonomous_state(
+        &keys,
+        vec![
+            TaskNode {
+                id: "t1".to_string(),
+                target_module: "m1".to_string(),
+                depends_on: vec![],
+            },
+            TaskNode {
+                id: "t2".to_string(),
+                target_module: "m2".to_string(),
+                depends_on: vec!["t1".to_string()],
+            },
+        ],
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.worker_a,
+        500,
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 5_000,
+        },
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.worker_a,
+        510,
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: "b0".to_string(),
+            git_commit_hash: "c1".to_string(),
+        },
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.oracle,
+        520,
+        Tx::ProofVerified {
+            task_id: "t1".to_string(),
+            git_commit_hash: "c1".to_string(),
+            artifact_hash: hash(0x77),
+        },
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.human,
+        530,
+        Tx::DagAmended {
+            tasks: vec![TaskNode {
+                id: "t1".to_string(),
+                target_module: "m1".to_string(),
+                depends_on: vec![],
+            }],
+        },
+    );
+    assert_eq!(done_dag.phase, WorkflowPhase::AwaitingExternalVerification);
+
+    // Re-confirming a blueprint when all existing tasks are already Completed resumes AwaitingExternalVerification.
+    let updated_specs = vec![FileHash {
+        path: "specs/final.rs".to_string(),
+        blake3: hash(0x88),
+    }];
+    let updated_manifest_hash = crate::compute_blueprint_manifest_hash(&updated_specs);
+    apply_ok(
+        &mut done_dag,
+        &keys.human,
+        540,
+        Tx::BlueprintRevisionRequested {
+            reason_hash: hash(0x89),
+        },
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.auditor,
+        550,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: updated_manifest_hash,
+            audit_report_hash: hash(0x8A),
+        },
+    );
+    apply_ok(
+        &mut done_dag,
+        &keys.human,
+        560,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: updated_specs,
+        },
+    );
+    assert_eq!(done_dag.phase, WorkflowPhase::AwaitingExternalVerification);
+}

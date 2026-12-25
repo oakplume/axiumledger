@@ -4,6 +4,7 @@
 pub mod board;
 pub mod config;
 pub mod crypto;
+pub mod doctor;
 pub mod manifest;
 pub mod supervisor;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::config::{
     DEFAULT_TIP_ADDR,
 };
 use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
+use crate::doctor::{run_doctor, run_new_run};
 use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 
@@ -86,6 +88,16 @@ impl KeyRole {
             Self::Coordinator => "coordinator",
         }
     }
+}
+
+/// Export format for `axiomledger export-evidence`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum EvidenceFormat {
+    /// AxiomLedger structured compliance dossier (`axiomledger.compliance-evidence.v1`).
+    #[default]
+    Json,
+    /// Standard `in-toto` v1 / SLSA Provenance v1 JSON statement.
+    Slsa,
 }
 
 /// Top-level CLI parser for `axiomledger`.
@@ -287,13 +299,71 @@ pub enum Command {
         #[arg(long)]
         propose_addr: Option<String>,
     },
-    /// Export a self-contained JSON compliance evidence dossier from the signed ledger chain.
+    /// Export a self-contained compliance evidence dossier (`json` or `slsa`) from the signed ledger chain.
     ExportEvidence {
         #[arg(long)]
         out: PathBuf,
+        #[arg(long, value_enum, default_value_t = EvidenceFormat::Json)]
+        format: EvidenceFormat,
         #[arg(long)]
         propose_addr: Option<String>,
     },
+    /// Diagnose key isolation, frozen-spec drift, intent drift, stalled locks, and sealed status.
+    Doctor {
+        #[arg(long)]
+        intent: Option<PathBuf>,
+    },
+    /// Human-signed mid-flight update to the project intent blob (preserving prior history).
+    UpdateIntent {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Human-signed pause from AutonomousExecution back to AwaitingBlueprintAudit (preserving Completed tasks).
+    AmendBlueprint {
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Human/Coordinator-signed governed update of non-completed, non-locked DAG tasks.
+    UpdateDag {
+        #[arg(long)]
+        dag: PathBuf,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Force-expire a stalled task lock (Human/Coordinator) so it returns to Ready.
+    UnlockTask {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Configure org governance policy (M-of-N auditor approvals, additional auditors, protected paths).
+    SetPolicy {
+        #[arg(long, default_value_t = 1)]
+        required_auditors: u8,
+        #[arg(long = "add-auditor")]
+        additional_auditors: Vec<String>,
+        #[arg(long = "protect-path")]
+        protected_paths: Vec<String>,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Archive a sealed `active.ledger` to `<genesis_hash>.ledger` and prepare a fresh run.
+    NewRun,
 }
 
 /// Entrypoint called by `src/main.rs` with a Ctrl+C shutdown flag.
@@ -867,6 +937,7 @@ pub fn execute_command_with_config<W: Write>(
         }
         Command::ExportEvidence {
             out: evidence_path,
+            format,
             propose_addr,
         } => {
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
@@ -874,7 +945,10 @@ pub fn execute_command_with_config<W: Write>(
             let state_resp = client.get_state()?;
             let blocks = client.get_blocks(0)?;
 
-            let evidence = build_compliance_evidence_json(state_resp, &blocks)?;
+            let evidence = match format {
+                EvidenceFormat::Json => build_compliance_evidence_json(state_resp, &blocks)?,
+                EvidenceFormat::Slsa => build_slsa_provenance_json(state_resp, &blocks)?,
+            };
             if let Some(parent) = evidence_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     fs::create_dir_all(parent)?;
@@ -884,11 +958,145 @@ pub fn execute_command_with_config<W: Write>(
             write_line(
                 out,
                 &format!(
-                    "exported={} blocks={}",
+                    "exported={} format={:?} blocks={}",
                     evidence_path.display(),
+                    format,
                     blocks.len()
                 ),
             )
+        }
+        Command::Doctor { intent } => {
+            let loaded = cfg.ok_or_else(|| {
+                CliError::InvalidArgument(
+                    "no .axiomledger/config.json found; run 'axiomledger init' first".to_string(),
+                )
+            })?;
+            let default_intent = loaded.repo_path().join("intent.md");
+            let intent_ref = intent.as_deref().or(Some(default_intent.as_path()));
+            run_doctor(loaded, intent_ref, out)
+        }
+        Command::UpdateIntent {
+            file,
+            key,
+            propose_addr,
+        } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let bytes = fs::read(&file)?;
+            let signing_key = load_signing_key(&key)?;
+
+            let client = LedgerClient::connect(&propose_addr)?;
+            let instructions_hash = client.put_blob(&bytes)?;
+            let (height, block_hash) = propose_tx_with_client(&client, &signing_key, |_| {
+                Tx::IntentUpdated { instructions_hash }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=IntentUpdated height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::AmendBlueprint {
+            reason,
+            key,
+            propose_addr,
+        } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let signing_key = load_signing_key(&key)?;
+
+            let client = LedgerClient::connect(&propose_addr)?;
+            let reason_hash = client.put_blob(reason.as_bytes())?;
+            let (height, block_hash) = propose_tx_with_client(&client, &signing_key, |_| {
+                Tx::BlueprintRevisionRequested { reason_hash }
+            })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=BlueprintRevisionRequested height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::UpdateDag {
+            dag,
+            key,
+            propose_addr,
+        } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let tasks = load_dag_file(&dag)?;
+            let task_count = tasks.len();
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) =
+                propose_tx(&propose_addr, &signing_key, |_| Tx::DagAmended { tasks })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=DagAmended height={height} block_hash={} tasks={task_count}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::UnlockTask {
+            task,
+            key,
+            propose_addr,
+        } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let signing_key = load_signing_key(&key)?;
+
+            let (height, block_hash) =
+                propose_tx(&propose_addr, &signing_key, |_| Tx::LeaseExpire {
+                    task_id: task.clone(),
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=LeaseExpire task={task} height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::SetPolicy {
+            required_auditors,
+            additional_auditors,
+            protected_paths,
+            key,
+            propose_addr,
+        } => {
+            let key = require_key_path(key, cfg, KeyRole::Human)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let signing_key = load_signing_key(&key)?;
+            let mut parsed_auditors = Vec::with_capacity(additional_auditors.len());
+            for hex_pk in &additional_auditors {
+                parsed_auditors.push(decode_hex_32("add_auditor", hex_pk)?);
+            }
+            let (height, block_hash) =
+                propose_tx(&propose_addr, &signing_key, |_| Tx::OrgPolicySet {
+                    required_auditor_approvals: required_auditors,
+                    additional_auditor_pubkeys: parsed_auditors,
+                    protected_paths,
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=OrgPolicySet required_auditors={required_auditors} height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::NewRun => {
+            let loaded = cfg.ok_or_else(|| {
+                CliError::InvalidArgument(
+                    "no .axiomledger/config.json found; run 'axiomledger init' first".to_string(),
+                )
+            })?;
+            run_new_run(loaded, out)
         }
     }
 }
@@ -1090,6 +1298,67 @@ fn build_compliance_evidence_json(
         "blocks": block_entries,
     });
     Ok(serde_json::to_string_pretty(&payload)?)
+}
+
+fn build_slsa_provenance_json(
+    state_resp: ProposeResponse,
+    blocks: &[ledger_proto::Block],
+) -> Result<String, CliError> {
+    let ProposeResponse::StateSnapshot {
+        phase,
+        height,
+        tip_hash,
+        genesis_block_hash,
+        blueprint_manifest_hash,
+        frozen_spec_manifest,
+        tasks,
+        ..
+    } = state_resp
+    else {
+        return Err(CliError::UnexpectedResponse(format!("{state_resp:?}")));
+    };
+
+    let subjects: Vec<serde_json::Value> = frozen_spec_manifest
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "name": f.path,
+                "digest": { "blake3": encode_hex(&f.blake3) }
+            })
+        })
+        .collect();
+
+    let signers: Vec<String> = blocks
+        .iter()
+        .map(|b| encode_hex(&b.header.signer_pubkey))
+        .collect();
+
+    let statement = serde_json::json!({
+        "_type": "https://in-toto.io/Statement/v1",
+        "subject": subjects,
+        "predicateType": "https://slsa.dev/provenance/v1",
+        "predicate": {
+            "buildDefinition": {
+                "buildType": "https://axiomledger.dev/5-gate-ledger/v1",
+                "externalParameters": {
+                    "phase": format!("{phase:?}"),
+                    "height": height,
+                    "genesisBlockHash": genesis_block_hash.map(|h| encode_hex(&h)),
+                    "blueprintManifestHash": blueprint_manifest_hash.map(|h| encode_hex(&h)),
+                    "taskCount": tasks.len(),
+                }
+            },
+            "runDetails": {
+                "builder": { "id": "https://axiomledger.dev/axiomledger@0.1.0" },
+                "metadata": {
+                    "invocationId": encode_hex(&tip_hash),
+                    "blockCount": blocks.len(),
+                    "signerPubkeys": signers,
+                }
+            }
+        }
+    });
+    Ok(serde_json::to_string_pretty(&statement)?)
 }
 
 fn init_tracing() {

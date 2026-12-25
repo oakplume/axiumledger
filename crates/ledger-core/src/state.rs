@@ -88,6 +88,11 @@ pub struct LedgerState {
     pub tasks: BTreeMap<TaskId, TaskState>,
     pub registered_agents: BTreeMap<AgentUuid, RegisteredAgent>,
     pub swarm_board: Vec<BoardEntry>,
+    pub required_auditor_approvals: u8,
+    pub additional_auditor_pubkeys: Vec<PubKey32>,
+    pub protected_paths: Vec<String>,
+    pub work_verified_signers: Vec<PubKey32>,
+    pub candidate_submitter_pubkeys: Vec<PubKey32>,
 }
 
 impl LedgerState {
@@ -111,6 +116,11 @@ impl LedgerState {
             tasks: BTreeMap::new(),
             registered_agents: BTreeMap::new(),
             swarm_board: Vec::new(),
+            required_auditor_approvals: 1,
+            additional_auditor_pubkeys: Vec::new(),
+            protected_paths: Vec::new(),
+            work_verified_signers: Vec::new(),
+            candidate_submitter_pubkeys: Vec::new(),
         }
     }
 
@@ -187,4 +197,12 @@ pub enum RejectReason {
     EmptyReopenTasks,
     #[error("cannot reopen split task: {0}")]
     CannotReopenSplitTask(TaskId),
+    #[error("separation of duties violation: commit author cannot audit their own work")]
+    SeparationOfDutiesViolation,
+    #[error("auditor already signed Gate 5a approval for this verification cycle")]
+    DuplicateAuditorApproval,
+    #[error("invalid organization policy: {0}")]
+    InvalidOrgPolicy(String),
+    #[error("cannot amend task while locked or pending verification: {0}")]
+    CannotAmendLockedTask(TaskId),
 }

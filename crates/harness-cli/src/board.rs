@@ -215,6 +215,24 @@ fn summarize_tx(tx: &Tx) -> String {
             ..
         } => format!("ProofRejected(task={task_id}, commit={git_commit_hash})"),
         Tx::LeaseExpire { task_id } => format!("LeaseExpire(task={task_id})"),
+        Tx::IntentUpdated { instructions_hash } => {
+            format!("IntentUpdated(hash={})", encode_hex(instructions_hash))
+        }
+        Tx::BlueprintRevisionRequested { reason_hash } => {
+            format!(
+                "BlueprintRevisionRequested(reason={})",
+                encode_hex(reason_hash)
+            )
+        }
+        Tx::DagAmended { tasks } => format!("DagAmended(tasks={})", tasks.len()),
+        Tx::OrgPolicySet {
+            required_auditor_approvals,
+            additional_auditor_pubkeys,
+            ..
+        } => format!(
+            "OrgPolicySet(required={required_auditor_approvals}, extra_auditors={})",
+            additional_auditor_pubkeys.len()
+        ),
     }
 }
 
