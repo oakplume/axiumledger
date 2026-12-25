@@ -134,6 +134,11 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
             coordinator_pubkey: coordinator.verifying_key().to_bytes(),
         },
     );
+    let frozen_manifest = vec![FileHash {
+        path: "specs/verified.rs".to_string(),
+        blake3: [0x22; 32],
+    }];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_and_ack(
         &setup_client,
         &auditor,
@@ -141,15 +146,10 @@ fn sixteen_threads_race_to_lock_fifty_dag_nodes_with_zero_double_locks_and_recov
         &mut tip,
         2_000,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [0x11; 32],
+            draft_spec_manifest_hash: expected_manifest_hash,
             audit_report_hash: [0x12; 32],
         },
     );
-    let frozen_manifest = vec![FileHash {
-        path: "specs/verified.rs".to_string(),
-        blake3: [0x22; 32],
-    }];
-    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_and_ack(
         &setup_client,
         &human,

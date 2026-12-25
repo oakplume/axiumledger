@@ -79,13 +79,17 @@ fn end_to_end_framed_replay_with_crash_tail_recovery() {
             coordinator_pubkey: pubkey(&coordinator),
         },
     );
+    let core_manifest = vec![FileHash {
+        path: "specs/core.rs".to_string(),
+        blake3: [0x04; 32],
+    }];
     append_and_apply(
         &mut writer,
         &mut live_state,
         &auditor,
         200,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [0x02; 32],
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&core_manifest),
             audit_report_hash: [0x03; 32],
         },
     );
@@ -95,10 +99,7 @@ fn end_to_end_framed_replay_with_crash_tail_recovery() {
         &human,
         300,
         Tx::BlueprintConfirmed {
-            frozen_spec_manifest: vec![FileHash {
-                path: "specs/core.rs".to_string(),
-                blake3: [0x04; 32],
-            }],
+            frozen_spec_manifest: core_manifest,
         },
     );
     append_and_apply(
@@ -397,16 +398,6 @@ fn end_to_end_v2_revision_and_work_rejection_replay() {
     );
     assert_eq!(live_state.genesis_block_hash, Some(genesis_hash));
 
-    append_and_apply(
-        &mut writer,
-        &mut live_state,
-        &auditor,
-        400,
-        Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [0x21; 32],
-            audit_report_hash: [0x22; 32],
-        },
-    );
     let manifest = vec![
         FileHash {
             path: "specs/z.rs".to_string(),
@@ -417,6 +408,16 @@ fn end_to_end_v2_revision_and_work_rejection_replay() {
             blake3: [0x32; 32],
         },
     ];
+    append_and_apply(
+        &mut writer,
+        &mut live_state,
+        &auditor,
+        400,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&manifest),
+            audit_report_hash: [0x22; 32],
+        },
+    );
     append_and_apply(
         &mut writer,
         &mut live_state,

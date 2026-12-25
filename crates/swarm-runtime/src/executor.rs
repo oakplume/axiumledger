@@ -9,6 +9,7 @@ use ledger_core::BoardEntry;
 use ledger_proto::TaskId;
 
 use crate::error::SwarmError;
+use crate::sandbox::{wrap_command, SandboxMode, SandboxPolicy};
 use crate::worktree::{sanitize_task_id, WorktreeManager};
 
 /// Built-in cross-platform worker presets that eliminate shell wrapper scripts.
@@ -33,9 +34,10 @@ impl WorkerPreset {
     }
 }
 
-/// Renders the standard task prompt passed to preset AI CLI workers.
+/// Renders the standard task prompt passed to preset AI CLI workers,
+/// including project intent, parent handoff notes, and any prior rejection log.
 pub fn render_default_worker_prompt(ctx: &TaskExecutionContext) -> String {
-    format!(
+    let mut prompt = format!(
         "You are an AxiomLedger swarm worker in an isolated git worktree ({}).\n\
          Implement task '{}' for target module '{}'.\n\
          Observed parent handoffs: {}.\n\
@@ -46,7 +48,52 @@ pub fn render_default_worker_prompt(ctx: &TaskExecutionContext) -> String {
         ctx.task_id,
         ctx.target_module,
         ctx.parent_handoffs.len(),
-    )
+    );
+
+    if let Some(intent) = ctx.intent_text.as_deref().map(str::trim) {
+        if !intent.is_empty() {
+            prompt.push_str("\n\n--- Project Intent ---\n");
+            prompt.push_str(&truncate_section(intent, 2000));
+        }
+    }
+
+    if !ctx.parent_handoff_blobs.is_empty() {
+        prompt.push_str("\n\n--- Parent Handoffs ---");
+        for (idx, blob) in ctx.parent_handoff_blobs.iter().enumerate() {
+            let text = String::from_utf8_lossy(blob);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let task_label = ctx
+                    .parent_handoffs
+                    .get(idx)
+                    .map(|e| e.task_id.as_str())
+                    .unwrap_or("parent");
+                prompt.push_str(&format!(
+                    "\n[{task_label}]: {}",
+                    truncate_section(trimmed, 800)
+                ));
+            }
+        }
+    }
+
+    if let Some(rejection) = ctx.last_rejection_log.as_deref().map(str::trim) {
+        if !rejection.is_empty() {
+            prompt.push_str("\n\n--- Previous Attempt Rejected (Fix These Errors) ---\n");
+            prompt.push_str(&truncate_section(rejection, 2000));
+        }
+    }
+
+    prompt
+}
+
+fn truncate_section(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max_chars).collect();
+        out.push_str("...[truncated]");
+        out
+    }
 }
 
 /// Substitutes `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`,
@@ -105,6 +152,8 @@ pub struct TaskExecutionContext {
     pub worktree_path: PathBuf,
     pub parent_handoffs: Vec<BoardEntry>,
     pub parent_handoff_blobs: Vec<Vec<u8>>,
+    pub intent_text: Option<String>,
+    pub last_rejection_log: Option<String>,
 }
 
 /// Artifact produced by a [`WorkerExecutor`] after completing work inside an isolated worktree.
@@ -183,12 +232,26 @@ impl WorkerExecutor for MockWorkerExecutor {
 pub struct CommandWorkerExecutor {
     program: String,
     args: Vec<String>,
+    sandbox: SandboxMode,
+    deny_read_paths: Vec<PathBuf>,
 }
 
 impl CommandWorkerExecutor {
     /// Creates a new [`CommandWorkerExecutor`] for `program` and `args`.
     pub fn new(program: String, args: Vec<String>) -> Self {
-        Self { program, args }
+        Self {
+            program,
+            args,
+            sandbox: SandboxMode::None,
+            deny_read_paths: Vec::new(),
+        }
+    }
+
+    /// Configures an OS sandbox wrapper and denied read paths for this executor.
+    pub fn with_sandbox(mut self, sandbox: SandboxMode, deny_read_paths: Vec<PathBuf>) -> Self {
+        self.sandbox = sandbox;
+        self.deny_read_paths = deny_read_paths;
+        self
     }
 
     /// Creates a [`CommandWorkerExecutor`] for a built-in cross-platform [`WorkerPreset`].
@@ -232,8 +295,22 @@ impl WorkerExecutor for CommandWorkerExecutor {
             .map(|arg| render_arg_template(arg, ctx))
             .collect();
 
-        let output = Command::new(&resolved_program)
-            .args(&rendered_args)
+        let policy = SandboxPolicy {
+            worktree_path: ctx.worktree_path.clone(),
+            deny_read_paths: self.deny_read_paths.clone(),
+            allow_network: true,
+        };
+        let settings_dir = std::env::temp_dir().join("axiomledger-sandbox");
+        let (exec_program, exec_args, temp_settings) = wrap_command(
+            self.sandbox,
+            &policy,
+            &resolved_program,
+            &rendered_args,
+            &settings_dir,
+        )?;
+
+        let output_res = Command::new(&exec_program)
+            .args(&exec_args)
             .current_dir(&ctx.worktree_path)
             .env("SWARM_TASK_ID", &ctx.task_id)
             .env("SWARM_TARGET_MODULE", &ctx.target_module)
@@ -242,11 +319,18 @@ impl WorkerExecutor for CommandWorkerExecutor {
                 "SWARM_PARENT_HANDOFF_COUNT",
                 ctx.parent_handoffs.len().to_string(),
             )
-            .output()
-            .map_err(|err| SwarmError::Execution {
-                task_id: ctx.task_id.clone(),
-                message: format!("failed to spawn '{}': {err}", self.program),
-            })?;
+            .output();
+
+        if let Some(settings_file) = temp_settings {
+            if let Err(err) = fs::remove_file(&settings_file) {
+                tracing::debug!(path = %settings_file.display(), error = %err, "failed to remove temp sandbox settings");
+            }
+        }
+
+        let output = output_res.map_err(|err| SwarmError::Execution {
+            task_id: ctx.task_id.clone(),
+            message: format!("failed to spawn '{}': {err}", exec_program.display()),
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

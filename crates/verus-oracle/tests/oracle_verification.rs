@@ -260,7 +260,9 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         &auditor,
         200,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [2u8; 32],
+            draft_spec_manifest_hash: ledger_core::compute_blueprint_manifest_hash(
+                &frozen_manifest,
+            ),
             audit_report_hash: [3u8; 32],
         },
     );
@@ -300,6 +302,8 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         oracle_signing_key: oracle_key,
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     })
     .expect("start oracle daemon");
 

@@ -486,7 +486,12 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         .expect("propose unauthorized");
     assert!(matches!(rejected, ProposeResponse::Rejected { .. }));
 
-    // Gate 2: BlueprintValidated
+    // Gate 2: BlueprintValidated & Gate 3: BlueprintConfirmed
+    let frozen_manifest = vec![FileHash {
+        path: "specs/ledger.rs".to_string(),
+        blake3: [0x31; 32],
+    }];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     propose_ok(
         &client,
         &subscriber,
@@ -495,17 +500,10 @@ fn full_five_gate_lifecycle_pub0_broadcast_replay_and_meta_sealing() {
         &auditor,
         200,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [0x22; 32],
+            draft_spec_manifest_hash: expected_manifest_hash,
             audit_report_hash: [0x23; 32],
         },
     );
-
-    // Gate 3: BlueprintConfirmed
-    let frozen_manifest = vec![FileHash {
-        path: "specs/ledger.rs".to_string(),
-        blake3: [0x31; 32],
-    }];
-    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     propose_ok(
         &client,
         &subscriber,
@@ -1067,7 +1065,7 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
         &auditor,
         2,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [2; 32],
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&[]),
             audit_report_hash: [3; 32],
         },
     );

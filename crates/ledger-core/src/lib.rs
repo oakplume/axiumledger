@@ -96,12 +96,13 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
         }
 
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: _,
+            draft_spec_manifest_hash,
             audit_report_hash,
         } => {
             require_phase(state.phase, WorkflowPhase::AwaitingBlueprintAudit)?;
             require_optional_signer(signer, state.external_auditor_pubkey)?;
 
+            state.audited_spec_manifest_hash = Some(*draft_spec_manifest_hash);
             state.last_audit_report_hash = Some(*audit_report_hash);
             state.phase = WorkflowPhase::AwaitingBlueprintConfirm;
         }
@@ -110,6 +111,7 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             require_phase(state.phase, WorkflowPhase::AwaitingBlueprintAudit)?;
             require_optional_signer(signer, state.external_auditor_pubkey)?;
 
+            state.audited_spec_manifest_hash = None;
             state.last_audit_report_hash = Some(*audit_report_hash);
             state.phase = WorkflowPhase::AwaitingBlueprintRevision;
         }
@@ -120,8 +122,11 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             require_phase(state.phase, WorkflowPhase::AwaitingBlueprintConfirm)?;
             require_signer(signer, state.human_root_pubkey)?;
 
-            state.blueprint_manifest_hash =
-                Some(compute_blueprint_manifest_hash(frozen_spec_manifest));
+            let manifest_hash = compute_blueprint_manifest_hash(frozen_spec_manifest);
+            if state.audited_spec_manifest_hash != Some(manifest_hash) {
+                return Err(RejectReason::BlueprintManifestMismatch);
+            }
+            state.blueprint_manifest_hash = Some(manifest_hash);
             state.frozen_spec_manifest = frozen_spec_manifest.clone();
             state.phase = WorkflowPhase::AwaitingDagConfirm;
         }

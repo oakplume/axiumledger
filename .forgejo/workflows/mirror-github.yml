@@ -72,21 +72,21 @@ jobs:
           tar -czf dist/axiomledger-linux-x86_64.tar.gz -C target/release axiomledger -C "${PWD}" README.md
 
           DEB_DIR="$(mktemp -d)"
+          chmod 0755 "${DEB_DIR}"
           mkdir -p "${DEB_DIR}/DEBIAN" "${DEB_DIR}/usr/local/bin"
+          chmod 0755 "${DEB_DIR}/DEBIAN"
           install -m 0755 target/release/axiomledger "${DEB_DIR}/usr/local/bin/axiomledger"
-          cat <<'EOF' > "${DEB_DIR}/DEBIAN/control"
-          Package: axiomledger
-          Version: 0.1.0
-          Section: devel
-          Priority: optional
-          Architecture: amd64
-          Maintainer: Oakplume <maintainers@oakplume.local>
-          Description: Verifiable autonomous swarm development harness
-           Single-binary CLI and process-isolated daemon supervisor (ledgerd,
-           verus-oracle, swarm-runtime) backed by an append-only Ed25519 ledger.
-          EOF
-          sed -i 's/^          //' "${DEB_DIR}/DEBIAN/control"
-          dpkg-deb --build "${DEB_DIR}" dist/axiomledger_0.1.0_amd64.deb
+          printf '%s\n' \
+            'Package: axiomledger' \
+            'Version: 0.1.0' \
+            'Section: devel' \
+            'Priority: optional' \
+            'Architecture: amd64' \
+            'Maintainer: Oakplume <maintainers@oakplume.local>' \
+            'Description: Verifiable autonomous swarm development harness' \
+            ' Single-binary CLI and process-isolated daemon supervisor.' \
+            > "${DEB_DIR}/DEBIAN/control"
+          dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.1.0_amd64.deb
           rm -rf "${DEB_DIR}"
 
       - name: Cross-compile Linux aarch64 (.tar.gz + .deb)
@@ -106,21 +106,21 @@ jobs:
           if cargo build --workspace --release --locked --target aarch64-unknown-linux-gnu; then
             tar -czf dist/axiomledger-linux-aarch64.tar.gz -C target/aarch64-unknown-linux-gnu/release axiomledger -C "${PWD}" README.md
             DEB_DIR="$(mktemp -d)"
+            chmod 0755 "${DEB_DIR}"
             mkdir -p "${DEB_DIR}/DEBIAN" "${DEB_DIR}/usr/local/bin"
+            chmod 0755 "${DEB_DIR}/DEBIAN"
             install -m 0755 target/aarch64-unknown-linux-gnu/release/axiomledger "${DEB_DIR}/usr/local/bin/axiomledger"
-            cat <<'EOF' > "${DEB_DIR}/DEBIAN/control"
-            Package: axiomledger
-            Version: 0.1.0
-            Section: devel
-            Priority: optional
-            Architecture: arm64
-            Maintainer: Oakplume <maintainers@oakplume.local>
-            Description: Verifiable autonomous swarm development harness
-             Single-binary CLI and process-isolated daemon supervisor (ledgerd,
-             verus-oracle, swarm-runtime) backed by an append-only Ed25519 ledger.
-            EOF
-            sed -i 's/^            //' "${DEB_DIR}/DEBIAN/control"
-            dpkg-deb --build "${DEB_DIR}" dist/axiomledger_0.1.0_arm64.deb
+            printf '%s\n' \
+              'Package: axiomledger' \
+              'Version: 0.1.0' \
+              'Section: devel' \
+              'Priority: optional' \
+              'Architecture: arm64' \
+              'Maintainer: Oakplume <maintainers@oakplume.local>' \
+              'Description: Verifiable autonomous swarm development harness' \
+              ' Single-binary CLI and process-isolated daemon supervisor.' \
+              > "${DEB_DIR}/DEBIAN/control"
+            dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.1.0_arm64.deb
             rm -rf "${DEB_DIR}"
           else
             echo "warning: Linux aarch64 cross-compile failed; continuing with amd64 release" >&2

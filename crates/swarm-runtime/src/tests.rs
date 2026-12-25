@@ -179,7 +179,7 @@ fn start_sequencer_at_autonomous(
     submit(
         &keys.auditor,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [0x22; 32],
+            draft_spec_manifest_hash: ledger_core::compute_blueprint_manifest_hash(&frozen_specs),
             audit_report_hash: [0x33; 32],
         },
     );
@@ -388,6 +388,8 @@ fn mock_and_command_executors_work_and_report_failures() {
             payload_hash: [2u8; 32],
         }],
         parent_handoff_blobs: vec![b"handoff:task=task_prev".to_vec()],
+        intent_text: None,
+        last_rejection_log: None,
     };
 
     let mock_exec = MockWorkerExecutor::new();
@@ -1548,6 +1550,8 @@ fn worker_presets_and_arg_templates_render_deterministically() {
         worktree_path: PathBuf::from("/tmp/wt-task_alpha"),
         parent_handoffs: Vec::new(),
         parent_handoff_blobs: Vec::new(),
+        intent_text: None,
+        last_rejection_log: None,
     };
 
     let prompt = render_default_worker_prompt(&ctx);
@@ -1617,4 +1621,183 @@ fn cli_parses_worker_preset_flag() {
     .expect("parse codex preset");
     assert_eq!(cfg.worker_preset, Some(WorkerPreset::Codex));
     assert!(!cfg.mock);
+    assert_eq!(cfg.lease_duration, Duration::from_secs(900));
+    assert_eq!(cfg.sandbox, crate::sandbox::SandboxMode::None);
+
+    let custom_lease = parse_config_from([
+        "swarm-runtime",
+        "--repo",
+        tmp.path.to_str().expect("utf8 path"),
+        "--propose-addr",
+        "tcp://127.0.0.1:7100",
+        "--tip-addr",
+        "tcp://127.0.0.1:7101",
+        "--coordinator-key",
+        key_path.to_str().expect("utf8 key"),
+        "--lease-secs",
+        "1800",
+        "--sandbox",
+        "bwrap",
+        "--deny-read",
+        "/var/keys",
+    ])
+    .expect("parse custom lease and sandbox");
+    assert_eq!(custom_lease.lease_duration, Duration::from_secs(1800));
+    assert_eq!(custom_lease.sandbox, crate::sandbox::SandboxMode::Bwrap);
+    assert_eq!(
+        custom_lease.deny_read_paths,
+        vec![PathBuf::from("/var/keys")]
+    );
+
+    let bad_lease = parse_config_from([
+        "swarm-runtime",
+        "--repo",
+        tmp.path.to_str().expect("utf8 path"),
+        "--propose-addr",
+        "tcp://127.0.0.1:7100",
+        "--tip-addr",
+        "tcp://127.0.0.1:7101",
+        "--coordinator-key",
+        key_path.to_str().expect("utf8 key"),
+        "--lease-secs",
+        "3601",
+    ]);
+    assert!(bad_lease.is_err());
+}
+
+#[test]
+fn sandbox_policy_validation_and_wrappers_enforce_invariants() {
+    use crate::sandbox::{
+        build_bwrap_args, build_srt_settings_json, validate_policy, wrap_command, SandboxMode,
+        SandboxPolicy,
+    };
+
+    assert_eq!(SandboxMode::None.as_str(), "none");
+    assert_eq!(SandboxMode::Srt.as_str(), "srt");
+    assert_eq!(SandboxMode::Bwrap.as_str(), "bwrap");
+
+    let valid = SandboxPolicy {
+        worktree_path: PathBuf::from("/work/wt-task_1"),
+        deny_read_paths: vec![PathBuf::from("/secure/keys")],
+        allow_network: false,
+    };
+    validate_policy(&valid).expect("valid policy");
+
+    // Prefix-similar paths (/work/wt-1 vs /work/wt-10) must NOT falsely collide.
+    let sibling = SandboxPolicy {
+        worktree_path: PathBuf::from("/work/wt-10"),
+        deny_read_paths: vec![PathBuf::from("/work/wt-1")],
+        allow_network: true,
+    };
+    validate_policy(&sibling).expect("sibling path must not collide");
+
+    // Empty worktree, parent traversal, and overlapping denied path must fail.
+    assert!(validate_policy(&SandboxPolicy {
+        worktree_path: PathBuf::new(),
+        deny_read_paths: Vec::new(),
+        allow_network: false,
+    })
+    .is_err());
+    assert!(validate_policy(&SandboxPolicy {
+        worktree_path: PathBuf::from("/work/../escape"),
+        deny_read_paths: Vec::new(),
+        allow_network: false,
+    })
+    .is_err());
+    assert!(validate_policy(&SandboxPolicy {
+        worktree_path: PathBuf::from("/work/wt-1"),
+        deny_read_paths: vec![PathBuf::from("/secure/../keys")],
+        allow_network: false,
+    })
+    .is_err());
+    assert!(validate_policy(&SandboxPolicy {
+        worktree_path: PathBuf::from("/work/wt-1"),
+        deny_read_paths: vec![PathBuf::from("/work")],
+        allow_network: false,
+    })
+    .is_err());
+
+    let srt_no_net = build_srt_settings_json(&valid);
+    assert!(srt_no_net.contains("\"allowedDomains\": []"));
+    assert!(srt_no_net.contains("/secure/keys"));
+
+    let srt_net = build_srt_settings_json(&SandboxPolicy {
+        worktree_path: PathBuf::from("/work/wt-\"quoted\"\n\r\t\\10"),
+        deny_read_paths: vec![PathBuf::from("/work/wt-1")],
+        allow_network: true,
+    });
+    assert!(srt_net.contains("\"allowedDomains\": [\"*\"]"));
+    assert!(srt_net.contains("\\\"quoted\\\"\\n\\r\\t\\\\10"));
+
+    let bwrap_args = build_bwrap_args(&valid, Path::new("codex"), &["exec".to_string()]);
+    assert!(bwrap_args.contains(&"--unshare-net".to_string()));
+    assert!(bwrap_args.contains(&"--tmpfs".to_string()));
+    assert!(bwrap_args.contains(&"/secure/keys".to_string()));
+    assert!(bwrap_args.contains(&"codex".to_string()));
+
+    let tmp = TempTestDir::new("sandbox-wrap");
+    let (p_none, a_none, f_none) = wrap_command(
+        SandboxMode::None,
+        &valid,
+        Path::new("echo"),
+        &["hi".to_string()],
+        &tmp.path,
+    )
+    .expect("wrap none");
+    assert_eq!(p_none, PathBuf::from("echo"));
+    assert_eq!(a_none, vec!["hi".to_string()]);
+    assert!(f_none.is_none());
+
+    let (_p_srt, a_srt, f_srt) = wrap_command(
+        SandboxMode::Srt,
+        &valid,
+        Path::new("codex"),
+        &["exec".to_string()],
+        &tmp.path,
+    )
+    .expect("wrap srt");
+    let settings_file = f_srt.expect("srt writes settings file");
+    assert!(settings_file.is_file());
+    assert_eq!(a_srt[0], "--settings");
+
+    let (_p_bwrap, a_bwrap, f_bwrap) = wrap_command(
+        SandboxMode::Bwrap,
+        &valid,
+        Path::new("codex"),
+        &["exec".to_string()],
+        &tmp.path,
+    )
+    .expect("wrap bwrap");
+    assert!(f_bwrap.is_none());
+    assert!(a_bwrap.contains(&"--bind".to_string()));
+}
+
+#[test]
+fn prompt_includes_intent_handoffs_and_rejection_log() {
+    use crate::executor::render_default_worker_prompt;
+
+    let ctx = TaskExecutionContext {
+        task_id: "task_retry".to_string(),
+        target_module: "src/ringbuf.rs".to_string(),
+        worktree_path: PathBuf::from("/tmp/wt-task_retry"),
+        parent_handoffs: vec![BoardEntry {
+            height: 7,
+            timestamp_ns: 100,
+            signer_uuid: [1u8; 16],
+            task_id: "task_base".to_string(),
+            kind: BoardPostKind::Handoff,
+            payload_hash: [2u8; 32],
+        }],
+        parent_handoff_blobs: vec![b"Exposed RingBuf::capacity() -> usize".to_vec()],
+        intent_text: Some("Build a panic-free bounded ring buffer.".to_string()),
+        last_rejection_log: Some("postcondition failed on line 42".to_string()),
+    };
+
+    let prompt = render_default_worker_prompt(&ctx);
+    assert!(prompt.contains("--- Project Intent ---"));
+    assert!(prompt.contains("panic-free bounded ring buffer"));
+    assert!(prompt.contains("--- Parent Handoffs ---"));
+    assert!(prompt.contains("[task_base]: Exposed RingBuf::capacity()"));
+    assert!(prompt.contains("--- Previous Attempt Rejected"));
+    assert!(prompt.contains("postcondition failed on line 42"));
 }

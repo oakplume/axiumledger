@@ -5,6 +5,7 @@ mod coordinator;
 mod error;
 mod executor;
 mod rpc;
+pub mod sandbox;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -24,6 +25,10 @@ pub use executor::{
 pub use rpc::{
     current_timestamp_ns, extract_state_snapshot, fetch_state_snapshot, generate_ephemeral_keypair,
     load_signing_key, CasOutcome, StateSnapshot,
+};
+pub use sandbox::{
+    build_bwrap_args, build_srt_settings_json, validate_policy, wrap_command, SandboxMode,
+    SandboxPolicy,
 };
 pub use worker::{WorkerPool, WorkerPoolConfig, WorkerPoolHandle};
 pub use worktree::{

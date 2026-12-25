@@ -726,6 +726,8 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
         audit_path.to_str().expect("path"),
         "--specs",
         specs_dir.to_str().expect("path"),
+        "--repo-root",
+        repo_root.to_str().expect("path"),
         "--key",
         auditor_key_path.to_str().expect("path"),
         "--propose-addr",
@@ -1008,6 +1010,7 @@ fn init_workspace_and_config_discovery_work_cross_platform() {
     let opts = InitOptions {
         root_dir: tmp.path.clone(),
         repo: tmp.path.clone(),
+        keys_dir: Some(tmp.path.join(".axiomledger/keys")),
         propose_addr: "tcp://127.0.0.1:7190".to_string(),
         tip_addr: "tcp://127.0.0.1:7191".to_string(),
         force: false,
@@ -1069,6 +1072,7 @@ fn init_workspace_and_config_discovery_work_cross_platform() {
     let sub_loaded = init_workspace(&InitOptions {
         root_dir: tmp.path.clone(),
         repo: sub_repo,
+        keys_dir: Some(tmp.path.join(".axiomledger/keys")),
         propose_addr: "tcp://127.0.0.1:7190".to_string(),
         tip_addr: "tcp://127.0.0.1:7191".to_string(),
         force: false,
@@ -1095,6 +1099,7 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     let loaded = init_workspace(&InitOptions {
         root_dir: tmp.path.clone(),
         repo: tmp.path.clone(),
+        keys_dir: Some(tmp.path.join(".axiomledger/keys")),
         propose_addr: "tcp://127.0.0.1:7192".to_string(),
         tip_addr: "tcp://127.0.0.1:7193".to_string(),
         force: false,
@@ -1108,8 +1113,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             workers: 2,
             worker_cmd: None,
             worker_args: Vec::new(),
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::Srt,
             mock_verus: true,
             verus_bin: Some(PathBuf::from("cargo-verus")),
+            verify_cmd: Some("pytest".to_string()),
+            verify_args: vec!["-q".to_string()],
             no_swarm: false,
         },
     );
@@ -1119,9 +1128,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     assert_eq!(preset_specs[1].name, "oracle");
     assert!(preset_specs[1].args.contains(&"--mock-verus".to_string()));
     assert!(preset_specs[1].args.contains(&"--verus-bin".to_string()));
+    assert!(preset_specs[1].args.contains(&"--verify-cmd".to_string()));
+    assert!(preset_specs[1].args.contains(&"--verify-arg".to_string()));
     assert_eq!(preset_specs[2].name, "swarm");
     assert!(preset_specs[2].args.contains(&"--worker".to_string()));
     assert!(preset_specs[2].args.contains(&"codex".to_string()));
+    assert!(preset_specs[2].args.contains(&"--deny-read".to_string()));
 
     let custom_specs = build_daemon_specs(
         &loaded,
@@ -1130,8 +1142,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             workers: 1,
             worker_cmd: Some("opencode".to_string()),
             worker_args: vec!["run".to_string(), "{prompt}".to_string()],
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::None,
             mock_verus: false,
             verus_bin: None,
+            verify_cmd: None,
+            verify_args: Vec::new(),
             no_swarm: false,
         },
     );
@@ -1146,8 +1162,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             workers: 1,
             worker_cmd: None,
             worker_args: Vec::new(),
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::None,
             mock_verus: false,
             verus_bin: None,
+            verify_cmd: None,
+            verify_args: Vec::new(),
             no_swarm: true,
         },
     );
@@ -1164,8 +1184,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             workers: 0,
             worker_cmd: None,
             worker_args: Vec::new(),
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::None,
             mock_verus: true,
             verus_bin: None,
+            verify_cmd: None,
+            verify_args: Vec::new(),
             no_swarm: false,
         },
         &stop,
@@ -1314,6 +1338,74 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         .expect("simplified swarm-board");
     assert!(board.contains("Phase: AutonomousExecution"));
 
+    // Sidecar submit-commit registers an ephemeral worker, locks task_1, posts handoff, and submits ProofCandidate.
+    let sidecar_out = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "submit-commit",
+        "--task",
+        "task_1",
+        "--commit",
+        "deadbeef1234",
+        "--base-commit",
+        "000011112222",
+        "--handoff",
+        "Submitted from external IAO harness",
+    ])
+    .expect("sidecar submit-commit");
+    assert!(sidecar_out.contains("committed=ProofCandidate task=task_1 commit=deadbeef1234"));
+
+    // Export verifiable JSON compliance evidence dossier.
+    let evidence_path = tmp.path.join("evidence/dossier.json");
+    let export_out = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "export-evidence",
+        "--out",
+        evidence_path.to_str().expect("evidence path"),
+    ])
+    .expect("export-evidence");
+    assert!(export_out.contains("exported="));
+    let evidence_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&evidence_path).expect("read evidence"))
+            .expect("parse evidence json");
+    assert_eq!(
+        evidence_json["schema"],
+        "axiomledger.compliance-evidence.v1"
+    );
+    assert_eq!(evidence_json["phase"], "AutonomousExecution");
+    assert!(evidence_json["blocks"].as_array().expect("blocks").len() >= 7);
+
+    // Git info/exclude auto-exclusion is idempotent on a git repo.
+    let git_repo = tmp.path.join("fake-git-repo");
+    fs::create_dir_all(git_repo.join(".git")).expect("create .git dir");
+    crate::config::ensure_git_info_exclude(&git_repo).expect("first exclude");
+    crate::config::ensure_git_info_exclude(&git_repo).expect("second exclude");
+    let exclude_text =
+        fs::read_to_string(git_repo.join(".git/info/exclude")).expect("read exclude");
+    assert_eq!(exclude_text.matches(".axiomledger/").count(), 1);
+    assert_eq!(exclude_text.matches(".worktrees/").count(), 1);
+
+    // Empty --task or --commit must be rejected by submit-commit.
+    let bad_sidecar = run_cli(&[
+        "axiomledger",
+        "--config",
+        cfg_arg,
+        "submit-commit",
+        "--task",
+        "   ",
+        "--commit",
+        "abc123",
+    ])
+    .expect_err("empty task id must fail");
+    assert!(matches!(bad_sidecar, CliError::InvalidArgument(_)));
+
+    // Default external keys dir sits outside the repo directory.
+    let ext_keys = crate::config::default_external_keys_dir(&git_repo);
+    assert!(!ext_keys.starts_with(&git_repo));
+
     // Missing required flags when no config is provided must produce clear errors.
     let err_no_cfg = execute_command(
         Command::Seal {
@@ -1355,8 +1447,12 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
             workers: 1,
             worker_cmd: None,
             worker_args: Vec::new(),
+            lease_secs: 900,
+            sandbox: swarm_runtime::SandboxMode::None,
             mock_verus: true,
             verus_bin: None,
+            verify_cmd: None,
+            verify_args: Vec::new(),
             no_swarm: true,
         },
         &mut Vec::new(),
@@ -1395,6 +1491,7 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
     let loaded = init_workspace(&InitOptions {
         root_dir: tmp.path.clone(),
         repo: tmp.path.clone(),
+        keys_dir: Some(tmp.path.join(".axiomledger/keys")),
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         force: false,
@@ -1406,8 +1503,12 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         workers: 1,
         worker_cmd: None,
         worker_args: Vec::new(),
+        lease_secs: 900,
+        sandbox: swarm_runtime::SandboxMode::None,
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
         no_swarm: false,
     };
 

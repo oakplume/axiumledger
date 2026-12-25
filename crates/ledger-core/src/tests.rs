@@ -94,12 +94,16 @@ fn setup_autonomous_state(keys: &TestKeys, tasks: Vec<TaskNode>) -> LedgerState 
             coordinator_pubkey: TestKeys::pubkey(&keys.coordinator),
         },
     );
+    let frozen_manifest = vec![FileHash {
+        path: "specs/invariants.rs".to_string(),
+        blake3: hash(0x30),
+    }];
     apply_ok(
         &mut state,
         &keys.auditor,
         200,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: hash(0x20),
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&frozen_manifest),
             audit_report_hash: hash(0x21),
         },
     );
@@ -108,10 +112,7 @@ fn setup_autonomous_state(keys: &TestKeys, tasks: Vec<TaskNode>) -> LedgerState 
         &keys.human,
         300,
         Tx::BlueprintConfirmed {
-            frozen_spec_manifest: vec![FileHash {
-                path: "specs/invariants.rs".to_string(),
-                blake3: hash(0x30),
-            }],
+            frozen_spec_manifest: frozen_manifest,
         },
     );
     apply_ok(&mut state, &keys.human, 400, Tx::DagConfirmed { tasks });
@@ -470,15 +471,30 @@ fn rejects_phase_skipping_and_unauthorized_signers() {
         }
     );
 
-    // Advance to AwaitingBlueprintConfirm and test unauthorized confirm.
+    // Advance to AwaitingBlueprintConfirm and test unauthorized confirm + manifest mismatch.
     apply_ok(
         &mut state,
         &keys.auditor,
         20,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: hash(2),
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&[]),
             audit_report_hash: hash(3),
         },
+    );
+    let mismatched_confirm = make_block(
+        &state,
+        &keys.human,
+        30,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: vec![FileHash {
+                path: "specs/tampered.rs".to_string(),
+                blake3: hash(9),
+            }],
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &mismatched_confirm),
+        RejectReason::BlueprintManifestMismatch
     );
     let bad_confirm = make_block(
         &state,
@@ -536,7 +552,7 @@ fn rejects_invalid_dags() {
         &keys.auditor,
         20,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: hash(2),
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&[]),
             audit_report_hash: hash(3),
         },
     );
@@ -1515,19 +1531,6 @@ fn blueprint_rejection_revision_loop_and_identity_hashes() {
         RejectReason::UnauthorizedSigner
     );
 
-    apply_ok(
-        &mut state,
-        &revised_auditor,
-        240,
-        Tx::BlueprintValidated {
-            draft_spec_manifest_hash: hash(0x30),
-            audit_report_hash: hash(0x31),
-        },
-    );
-    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintConfirm);
-    assert_eq!(state.last_audit_report_hash, Some(hash(0x31)));
-
-    // BlueprintConfirmed computes deterministic order-independent blueprint_manifest_hash.
     let manifest_ab = vec![
         FileHash {
             path: "specs/b.rs".to_string(),
@@ -1538,6 +1541,19 @@ fn blueprint_rejection_revision_loop_and_identity_hashes() {
             blake3: hash(0xA0),
         },
     ];
+    apply_ok(
+        &mut state,
+        &revised_auditor,
+        240,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: compute_blueprint_manifest_hash(&manifest_ab),
+            audit_report_hash: hash(0x31),
+        },
+    );
+    assert_eq!(state.phase, WorkflowPhase::AwaitingBlueprintConfirm);
+    assert_eq!(state.last_audit_report_hash, Some(hash(0x31)));
+
+    // BlueprintConfirmed computes deterministic order-independent blueprint_manifest_hash.
     let manifest_ba = vec![manifest_ab[1].clone(), manifest_ab[0].clone()];
     assert_eq!(
         compute_blueprint_manifest_hash(&manifest_ab),

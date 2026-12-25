@@ -13,4 +13,6 @@ pub use audit::{audit_diff_added_lines, check_frozen_spec_manifest, run_mock_ver
 pub use cli::{load_signing_key, parse_config_from, run_from_args, run_with_args, CliArgs};
 pub use daemon::{OracleDaemon, OracleHandle};
 pub use error::OracleError;
-pub use pipeline::{verify_and_submit, verify_commit, OracleConfig, VerificationOutcome};
+pub use pipeline::{
+    verify_and_submit, verify_commit, verify_commit_with_cmd, OracleConfig, VerificationOutcome,
+};

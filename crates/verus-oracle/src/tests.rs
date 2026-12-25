@@ -161,7 +161,7 @@ fn bootstrap_ledger_to_execution(
         &mut tip,
         200,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: [2u8; 32],
+            draft_spec_manifest_hash: ledger_core::compute_blueprint_manifest_hash(&manifest),
             audit_report_hash: [3u8; 32],
         },
     );
@@ -764,6 +764,8 @@ fn verify_and_submit_and_daemon_catchup() {
         oracle_signing_key: oracle.clone(),
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     };
 
     let daemon = OracleDaemon::start(config.clone()).expect("start oracle daemon");
@@ -950,6 +952,8 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         oracle_signing_key: oracle.clone(),
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     })
     .expect("start live daemon");
     thread::sleep(Duration::from_millis(100));
@@ -1082,6 +1086,8 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         oracle_signing_key: oracle.clone(),
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     })
     .expect("start daemon with invalid propose_addr");
     thread::sleep(Duration::from_millis(80));
@@ -1165,6 +1171,8 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         oracle_signing_key: oracle,
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     })
     .expect("start daemon with missing repo");
     thread::sleep(Duration::from_millis(500));
@@ -1392,6 +1400,8 @@ fn hardened_manifest_wiring_mutation_rejected_and_stored_in_blob_store() {
         oracle_signing_key: oracle,
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     };
 
     let outcome = verify_and_submit(&config, "task-wiring", &wired_base, &bad_cargo_commit)
@@ -1419,4 +1429,104 @@ fn hardened_manifest_wiring_mutation_rejected_and_stored_in_blob_store() {
     assert_ne!(base_commit, bad_cargo_commit);
 
     server.shutdown().expect("shutdown server");
+}
+
+#[test]
+fn custom_verify_cmd_verifies_and_rejects_and_parses_cli_args() {
+    let dir = TempDir::new("custom-verify-cmd");
+    let repo = dir.path.join("repo");
+    fs::create_dir_all(&repo).expect("create repo dir");
+    let (base_commit, manifest) = init_test_repo(&repo);
+
+    fs::write(repo.join("src/extra.rs"), "pub fn ok() -> bool { true }\n").expect("write");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "add extra"]);
+    let commit = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let (pass_prog, pass_args) = if cfg!(windows) {
+        (
+            "cmd",
+            vec!["/C".to_string(), "echo custom-check-passed".to_string()],
+        )
+    } else {
+        (
+            "sh",
+            vec!["-c".to_string(), "echo custom-check-passed".to_string()],
+        )
+    };
+    let pass_outcome = crate::pipeline::verify_commit_with_cmd(
+        &repo,
+        &base_commit,
+        &commit,
+        &manifest,
+        false,
+        None,
+        Some(pass_prog),
+        &pass_args,
+    )
+    .expect("pass verify_cmd");
+    assert!(matches!(pass_outcome, VerificationOutcome::Verified { .. }));
+    assert!(String::from_utf8_lossy(pass_outcome.log_bytes()).contains("custom-check-passed"));
+
+    let (fail_prog, fail_args) = if cfg!(windows) {
+        (
+            "cmd",
+            vec![
+                "/C".to_string(),
+                "echo compliance-violation 1>&2 && exit /b 1".to_string(),
+            ],
+        )
+    } else {
+        (
+            "sh",
+            vec![
+                "-c".to_string(),
+                "echo compliance-violation >&2; exit 1".to_string(),
+            ],
+        )
+    };
+    let fail_outcome = crate::pipeline::verify_commit_with_cmd(
+        &repo,
+        &base_commit,
+        &commit,
+        &manifest,
+        false,
+        None,
+        Some(fail_prog),
+        &fail_args,
+    )
+    .expect("fail verify_cmd");
+    match fail_outcome {
+        VerificationOutcome::Rejected { reason, .. } => {
+            assert!(reason.contains("compliance-violation"));
+        }
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+
+    // CLI parsing for --verify-cmd and --verify-arg
+    let key_path = dir.path.join("oracle.key");
+    let key_hex: String = key_from_seed(9)
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    fs::write(&key_path, key_hex).expect("write key");
+    let parsed = crate::cli::parse_config_from([
+        "verus-oracle",
+        "--repo",
+        repo.to_str().expect("repo"),
+        "--propose-addr",
+        "tcp://127.0.0.1:7100",
+        "--tip-addr",
+        "tcp://127.0.0.1:7101",
+        "--key",
+        key_path.to_str().expect("key"),
+        "--verify-cmd",
+        "pytest",
+        "--verify-arg",
+        "-q",
+    ])
+    .expect("parse verify-cmd");
+    assert_eq!(parsed.verify_cmd.as_deref(), Some("pytest"));
+    assert_eq!(parsed.verify_args, vec!["-q".to_string()]);
 }

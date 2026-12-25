@@ -45,6 +45,14 @@ pub struct CliArgs {
     /// Optional explicit path to the Verus or Cargo binary when `--mock-verus` is false.
     #[arg(long)]
     pub verus_bin: Option<PathBuf>,
+
+    /// Pluggable compliance/test/security command executed in the fresh checkout (e.g. `cargo`, `pytest`, `dotnet`, `semgrep`).
+    #[arg(long)]
+    pub verify_cmd: Option<String>,
+
+    /// Arguments passed to `--verify-cmd` (may be repeated).
+    #[arg(long = "verify-arg", allow_hyphen_values = true)]
+    pub verify_args: Vec<String>,
 }
 
 impl CliArgs {
@@ -58,6 +66,8 @@ impl CliArgs {
             oracle_signing_key,
             mock_verus: self.mock_verus,
             verus_bin: self.verus_bin,
+            verify_cmd: self.verify_cmd,
+            verify_args: self.verify_args,
         })
     }
 }

@@ -126,14 +126,7 @@ fn normalize_relative_path(rel: &Path) -> String {
 
 /// Computes a deterministic BLAKE3 digest over a sorted specification manifest.
 pub fn hash_spec_manifest(manifest: &[FileHash]) -> Hash32 {
-    let mut hasher = blake3::Hasher::new();
-    for entry in manifest {
-        let path_bytes = entry.path.as_bytes();
-        hasher.update(&(path_bytes.len() as u64).to_le_bytes());
-        hasher.update(path_bytes);
-        hasher.update(&entry.blake3);
-    }
-    *hasher.finalize().as_bytes()
+    ledger_core::compute_blueprint_manifest_hash(manifest)
 }
 
 /// Parses a DAG definition JSON file into a list of [`TaskNode`]s.

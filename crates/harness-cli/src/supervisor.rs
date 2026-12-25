@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use ledgerd::LedgerClient;
-use swarm_runtime::WorkerPreset;
+use swarm_runtime::{SandboxMode, WorkerPreset};
 
 use crate::config::LoadedConfig;
 use crate::{CliError, KeyRole};
@@ -44,8 +44,12 @@ pub struct UpOptions {
     pub workers: usize,
     pub worker_cmd: Option<String>,
     pub worker_args: Vec<String>,
+    pub lease_secs: u64,
+    pub sandbox: SandboxMode,
     pub mock_verus: bool,
     pub verus_bin: Option<PathBuf>,
+    pub verify_cmd: Option<String>,
+    pub verify_args: Vec<String>,
     pub no_swarm: bool,
 }
 
@@ -125,6 +129,14 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
         oracle_args.push("--verus-bin".to_string());
         oracle_args.push(bin.to_string_lossy().into_owned());
     }
+    if let Some(cmd) = &opts.verify_cmd {
+        oracle_args.push("--verify-cmd".to_string());
+        oracle_args.push(cmd.clone());
+        for arg in &opts.verify_args {
+            oracle_args.push("--verify-arg".to_string());
+            oracle_args.push(arg.clone());
+        }
+    }
     specs.push(DaemonSpec {
         name: "oracle",
         args: oracle_args,
@@ -147,7 +159,17 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
                 .into_owned(),
             "--workers".to_string(),
             opts.workers.to_string(),
+            "--lease-secs".to_string(),
+            opts.lease_secs.to_string(),
+            "--sandbox".to_string(),
+            opts.sandbox.as_str().to_string(),
         ];
+        if opts.sandbox != SandboxMode::None {
+            if let Some(keys_dir) = loaded.keys_dir() {
+                swarm_args.push("--deny-read".to_string());
+                swarm_args.push(keys_dir.to_string_lossy().into_owned());
+            }
+        }
         if let Some(preset) = opts.worker {
             swarm_args.push("--worker".to_string());
             swarm_args.push(preset.as_str().to_string());

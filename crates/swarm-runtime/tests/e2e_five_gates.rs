@@ -191,6 +191,8 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         oracle_signing_key: oracle_key.clone(),
         mock_verus: true,
         verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
     })
     .expect("start verus-oracle");
 
@@ -220,12 +222,14 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         WorkflowPhase::AwaitingBlueprintAudit
     );
 
-    // Gate 2: BlueprintValidated (External Auditor)
+    // Gate 2: BlueprintValidated (External Auditor) & Gate 3: BlueprintConfirmed (Human)
+    let frozen_manifest = vec![frozen_spec];
+    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_signed(
         &client,
         &auditor_key,
         Tx::BlueprintValidated {
-            draft_spec_manifest_hash: frozen_spec.blake3,
+            draft_spec_manifest_hash: expected_manifest_hash,
             audit_report_hash: *blake3::hash(b"audit-pass").as_bytes(),
         },
     );
@@ -234,9 +238,6 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         WorkflowPhase::AwaitingBlueprintConfirm
     );
 
-    // Gate 3: BlueprintConfirmed (Human)
-    let frozen_manifest = vec![frozen_spec];
-    let expected_manifest_hash = compute_blueprint_manifest_hash(&frozen_manifest);
     submit_signed(
         &client,
         &human_key,

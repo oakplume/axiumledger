@@ -8,8 +8,8 @@ use ledger_proto::{sign_block, FileHash, Hash32, SigningKey, Tx};
 use ledgerd::{LedgerClient, ProposeResponse};
 
 use crate::audit::{
-    audit_diff_added_lines, check_frozen_spec_manifest, hash_str, run_mock_verus_scan,
-    run_real_verus,
+    audit_diff_added_lines, check_frozen_spec_manifest, hash_str, run_custom_verify_cmd,
+    run_mock_verus_scan, run_real_verus,
 };
 use crate::error::OracleError;
 use crate::git::{CheckoutOutcome, TempCheckout};
@@ -25,6 +25,8 @@ pub struct OracleConfig {
     pub oracle_signing_key: SigningKey,
     pub mock_verus: bool,
     pub verus_bin: Option<PathBuf>,
+    pub verify_cmd: Option<String>,
+    pub verify_args: Vec<String>,
 }
 
 /// Deterministic outcome produced by verifying a candidate git commit.
@@ -62,6 +64,31 @@ pub fn verify_commit(
     frozen_spec_manifest: &[FileHash],
     mock_verus: bool,
     verus_bin: Option<&Path>,
+) -> Result<VerificationOutcome, OracleError> {
+    verify_commit_with_cmd(
+        repo_path,
+        base_commit_hash,
+        commit_hash,
+        frozen_spec_manifest,
+        mock_verus,
+        verus_bin,
+        None,
+        &[],
+    )
+}
+
+/// Executes the fresh-context verification pipeline, optionally running a pluggable
+/// compliance/test/security command (`verify_cmd` + `verify_args`) instead of `cargo verus`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_commit_with_cmd(
+    repo_path: &Path,
+    base_commit_hash: &str,
+    commit_hash: &str,
+    frozen_spec_manifest: &[FileHash],
+    mock_verus: bool,
+    verus_bin: Option<&Path>,
+    verify_cmd: Option<&str>,
+    verify_args: &[String],
 ) -> Result<VerificationOutcome, OracleError> {
     let checkout = match TempCheckout::create(repo_path, commit_hash)? {
         CheckoutOutcome::Ready(checkout) => checkout,
@@ -101,7 +128,9 @@ pub fn verify_commit(
         });
     }
 
-    if mock_verus {
+    if let Some(cmd) = verify_cmd {
+        run_custom_verify_cmd(checkout.path(), cmd, verify_args)
+    } else if mock_verus {
         run_mock_verus_scan(checkout.path())
     } else {
         run_real_verus(checkout.path(), verus_bin)
@@ -120,13 +149,15 @@ pub fn verify_and_submit(
     let client = LedgerClient::connect(&config.propose_addr)?;
     let initial = fetch_state_snapshot(&client)?;
 
-    let outcome = verify_commit(
+    let outcome = verify_commit_with_cmd(
         &config.repo_path,
         base_commit_hash,
         git_commit_hash,
         &initial.frozen_spec_manifest,
         config.mock_verus,
         config.verus_bin.as_deref(),
+        config.verify_cmd.as_deref(),
+        &config.verify_args,
     )?;
 
     let _stored_hash = client.put_blob(outcome.log_bytes())?;

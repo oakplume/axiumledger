@@ -19,9 +19,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand, ValueEnum};
-use ledger_proto::{sign_block, Hash32, Tx};
+use ledger_proto::{sign_block, AgentRole, BoardPostKind, Hash32, Tx};
 use ledgerd::{LedgerClient, LedgerdError, ProposeResponse, TipSubscriber};
-use swarm_runtime::WorkerPreset;
+use swarm_runtime::{generate_ephemeral_keypair, SandboxMode, WorkerPreset};
 
 use crate::board::{follow_tip_blocks, format_blob_preview, render_state_snapshot_with_blobs};
 use crate::config::{
@@ -29,9 +29,7 @@ use crate::config::{
     DEFAULT_TIP_ADDR,
 };
 use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
-use crate::manifest::{
-    build_spec_manifest, collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file,
-};
+use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 
 const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
@@ -108,7 +106,7 @@ pub struct Cli {
 /// Supported subcommands for workspace setup, daemon supervision, 5-gate transitions, and live inspection.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Initialize `.axiomledger/` with role keys, ledger storage, and `config.json`.
+    /// Initialize `.axiomledger/` with ledger storage, external role keys, and `config.json`.
     Init {
         /// Project root directory where `.axiomledger/` is created (defaults to current directory).
         #[arg(long)]
@@ -116,6 +114,9 @@ pub enum Command {
         /// Target Git repository path (defaults to the project root directory).
         #[arg(long)]
         repo: Option<PathBuf>,
+        /// Directory where private role keys are stored (defaults to OS user app-data outside the repo).
+        #[arg(long)]
+        keys_dir: Option<PathBuf>,
         /// `nng` address for `ledgerd`'s `Rep0` proposal socket.
         #[arg(long, default_value = DEFAULT_PROPOSE_ADDR)]
         propose_addr: String,
@@ -140,12 +141,24 @@ pub enum Command {
         /// Arguments passed to `--worker-cmd` (may be repeated; supports `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`, `{prompt}`).
         #[arg(long = "worker-arg", allow_hyphen_values = true)]
         worker_args: Vec<String>,
+        /// Task lock lease duration in seconds (default 900 = 15 minutes; max 3600 = 1 hour).
+        #[arg(long, default_value_t = 900)]
+        lease_secs: u64,
+        /// Optional OS sandbox wrapper for worker commands (`none`, `srt`, `bwrap`).
+        #[arg(long, value_enum, default_value_t = SandboxMode::None)]
+        sandbox: SandboxMode,
         /// Use deterministic CI mock verifier instead of invoking `cargo verus`.
         #[arg(long, default_value_t = false)]
         mock_verus: bool,
         /// Optional explicit path to the Verus or Cargo binary when `--mock-verus` is false.
         #[arg(long)]
         verus_bin: Option<PathBuf>,
+        /// Pluggable compliance/test/security command run by the oracle in its fresh checkout (e.g. `cargo`, `pytest`, `dotnet`, `semgrep`).
+        #[arg(long)]
+        verify_cmd: Option<String>,
+        /// Arguments passed to `--verify-cmd` (may be repeated).
+        #[arg(long = "verify-arg", allow_hyphen_values = true)]
+        verify_args: Vec<String>,
         /// Start only `ledgerd` and `verus-oracle` without spawning `swarm-runtime`.
         #[arg(long, default_value_t = false)]
         no_swarm: bool,
@@ -183,6 +196,8 @@ pub enum Command {
         report: PathBuf,
         #[arg(long)]
         specs: PathBuf,
+        #[arg(long)]
+        repo_root: Option<PathBuf>,
         #[arg(long)]
         key: Option<PathBuf>,
         #[arg(long)]
@@ -254,6 +269,28 @@ pub enum Command {
     Seal {
         #[arg(long)]
         key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Sidecar mode: submit an externally produced commit for a DAG task to trigger oracle verification.
+    SubmitCommit {
+        #[arg(long)]
+        task: String,
+        #[arg(long)]
+        commit: String,
+        #[arg(long)]
+        base_commit: Option<String>,
+        #[arg(long)]
+        handoff: Option<String>,
+        #[arg(long)]
+        key: Option<PathBuf>,
+        #[arg(long)]
+        propose_addr: Option<String>,
+    },
+    /// Export a self-contained JSON compliance evidence dossier from the signed ledger chain.
+    ExportEvidence {
+        #[arg(long)]
+        out: PathBuf,
         #[arg(long)]
         propose_addr: Option<String>,
     },
@@ -398,6 +435,7 @@ pub fn execute_command_with_config<W: Write>(
         Command::Init {
             dir,
             repo,
+            keys_dir,
             propose_addr,
             tip_addr,
             force,
@@ -410,15 +448,21 @@ pub fn execute_command_with_config<W: Write>(
             let loaded = init_workspace(&InitOptions {
                 root_dir,
                 repo: repo_dir,
+                keys_dir,
                 propose_addr,
                 tip_addr,
                 force,
             })?;
+            let keys_dir_display = loaded
+                .keys_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
             write_line(
                 out,
                 &format!(
-                    "initialized={} propose_addr={} tip_addr={} human_pubkey={}",
+                    "initialized={} keys_dir={} propose_addr={} tip_addr={} human_pubkey={}",
                     loaded.config_path.display(),
+                    keys_dir_display,
                     loaded.config.propose_addr,
                     loaded.config.tip_addr,
                     loaded.pubkey(KeyRole::Human),
@@ -430,8 +474,12 @@ pub fn execute_command_with_config<W: Write>(
             workers,
             worker_cmd,
             worker_args,
+            lease_secs,
+            sandbox,
             mock_verus,
             verus_bin,
+            verify_cmd,
+            verify_args,
             no_swarm,
         } => {
             let loaded = cfg.ok_or_else(|| {
@@ -445,8 +493,12 @@ pub fn execute_command_with_config<W: Write>(
                 workers,
                 worker_cmd,
                 worker_args,
+                lease_secs,
+                sandbox,
                 mock_verus,
                 verus_bin,
+                verify_cmd,
+                verify_args,
                 no_swarm,
             };
             run_up(&exe, loaded, &opts, stop, out)
@@ -522,14 +574,16 @@ pub fn execute_command_with_config<W: Write>(
         Command::AuditBlueprint {
             report,
             specs,
+            repo_root,
             key,
             propose_addr,
         } => {
             let key = require_key_path(key, cfg, KeyRole::Auditor)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let effective_repo_root = repo_root.or_else(|| cfg.map(LoadedConfig::repo_path));
 
             let report_bytes = fs::read(&report)?;
-            let manifest = build_spec_manifest(&specs)?;
+            let manifest = collect_hardened_spec_manifest(&specs, effective_repo_root.as_deref())?;
             let draft_spec_manifest_hash = hash_spec_manifest(&manifest);
             let signing_key = load_signing_key(&key)?;
 
@@ -752,6 +806,90 @@ pub fn execute_command_with_config<W: Write>(
                 ),
             )
         }
+        Command::SubmitCommit {
+            task,
+            commit,
+            base_commit,
+            handoff,
+            key,
+            propose_addr,
+        } => {
+            let task_trimmed = task.trim();
+            let commit_trimmed = commit.trim();
+            if task_trimmed.is_empty() || commit_trimmed.is_empty() {
+                return Err(CliError::InvalidArgument(
+                    "--task and --commit must not be empty".to_string(),
+                ));
+            }
+            let coord_key_path = require_key_path(key, cfg, KeyRole::Coordinator)?;
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let coord_key = load_signing_key(&coord_key_path)?;
+            let worker_key = generate_ephemeral_keypair().map_err(|err| {
+                CliError::Entropy(format!("failed to generate sidecar worker key: {err}"))
+            })?;
+
+            let client = LedgerClient::connect(&propose_addr)?;
+            propose_tx_with_client(&client, &coord_key, |_| Tx::AgentRegister {
+                worker_pubkey: worker_key.verifying_key().to_bytes(),
+                role: AgentRole::Worker,
+                model_tier: "sidecar-external".to_string(),
+            })?;
+
+            let lease_until_ns = current_timestamp_ns()?.saturating_add(900_000_000_000);
+            propose_tx_with_client(&client, &worker_key, |_| Tx::LockClaim {
+                task_id: task_trimmed.to_string(),
+                lease_until_ns,
+            })?;
+
+            if let Some(note) = handoff {
+                let payload_hash = client.put_blob(note.as_bytes())?;
+                propose_tx_with_client(&client, &worker_key, |_| Tx::BoardPost {
+                    task_id: task_trimmed.to_string(),
+                    kind: BoardPostKind::Handoff,
+                    payload_hash,
+                })?;
+            }
+
+            let base_commit_hash = base_commit.unwrap_or_else(|| format!("{commit_trimmed}~1"));
+            let (height, block_hash) =
+                propose_tx_with_client(&client, &worker_key, |_| Tx::ProofCandidate {
+                    task_id: task_trimmed.to_string(),
+                    base_commit_hash,
+                    git_commit_hash: commit_trimmed.to_string(),
+                })?;
+            write_line(
+                out,
+                &format!(
+                    "committed=ProofCandidate task={task_trimmed} commit={commit_trimmed} height={height} block_hash={}",
+                    encode_hex(&block_hash)
+                ),
+            )
+        }
+        Command::ExportEvidence {
+            out: evidence_path,
+            propose_addr,
+        } => {
+            let propose_addr = require_propose_addr(propose_addr, cfg)?;
+            let client = LedgerClient::connect(&propose_addr)?;
+            let state_resp = client.get_state()?;
+            let blocks = client.get_blocks(0)?;
+
+            let evidence = build_compliance_evidence_json(state_resp, &blocks)?;
+            if let Some(parent) = evidence_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            fs::write(&evidence_path, format!("{evidence}\n"))?;
+            write_line(
+                out,
+                &format!(
+                    "exported={} blocks={}",
+                    evidence_path.display(),
+                    blocks.len()
+                ),
+            )
+        }
     }
 }
 
@@ -866,6 +1004,92 @@ fn current_timestamp_ns() -> Result<i64, CliError> {
         .duration_since(UNIX_EPOCH)
         .map_err(|err| CliError::Clock(err.to_string()))?;
     i64::try_from(duration.as_nanos()).map_err(|err| CliError::Clock(err.to_string()))
+}
+
+fn build_compliance_evidence_json(
+    state_resp: ProposeResponse,
+    blocks: &[ledger_proto::Block],
+) -> Result<String, CliError> {
+    let ProposeResponse::StateSnapshot {
+        phase,
+        height,
+        tip_hash,
+        genesis_block_hash,
+        blueprint_manifest_hash,
+        frozen_spec_manifest,
+        tasks,
+        swarm_board,
+    } = state_resp
+    else {
+        return Err(CliError::UnexpectedResponse(format!("{state_resp:?}")));
+    };
+
+    let frozen_specs: Vec<serde_json::Value> = frozen_spec_manifest
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "path": f.path,
+                "blake3": encode_hex(&f.blake3),
+            })
+        })
+        .collect();
+
+    let task_entries: Vec<serde_json::Value> = tasks
+        .iter()
+        .map(|t| {
+            serde_json::json!({
+                "id": t.id,
+                "target_module": t.target_module,
+                "depends_on": t.depends_on,
+                "status": format!("{:?}", t.status),
+                "retry_count": t.retry_count,
+                "pending_commit": t.pending_commit,
+            })
+        })
+        .collect();
+
+    let board_entries: Vec<serde_json::Value> = swarm_board
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "height": b.height,
+                "timestamp_ns": b.timestamp_ns,
+                "signer_uuid": encode_hex(&b.signer_uuid),
+                "task_id": b.task_id,
+                "kind": format!("{:?}", b.kind),
+                "payload_hash": encode_hex(&b.payload_hash),
+            })
+        })
+        .collect();
+
+    let block_entries: Vec<serde_json::Value> = blocks
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "height": b.header.height,
+                "prev_hash": encode_hex(&b.header.prev_hash),
+                "timestamp_ns": b.header.timestamp_ns,
+                "signer_uuid": encode_hex(&b.header.signer_uuid),
+                "signer_pubkey": encode_hex(&b.header.signer_pubkey),
+                "tx": format!("{:?}", b.tx),
+                "signature": encode_hex(&b.signature),
+            })
+        })
+        .collect();
+
+    let payload = serde_json::json!({
+        "schema": "axiomledger.compliance-evidence.v1",
+        "phase": format!("{phase:?}"),
+        "height": height,
+        "tip_hash": encode_hex(&tip_hash),
+        "genesis_block_hash": genesis_block_hash.map(|h| encode_hex(&h)),
+        "blueprint_manifest_hash": blueprint_manifest_hash.map(|h| encode_hex(&h)),
+        "frozen_spec_manifest": frozen_specs,
+        "tasks": task_entries,
+        "swarm_board": board_entries,
+        "blocks": block_entries,
+    });
+    Ok(serde_json::to_string_pretty(&payload)?)
 }
 
 fn init_tracing() {

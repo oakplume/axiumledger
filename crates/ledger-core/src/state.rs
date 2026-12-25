@@ -75,6 +75,7 @@ pub struct LedgerState {
     pub height: u64,
     pub tip_hash: Hash32,
     pub genesis_block_hash: Option<Hash32>,
+    pub audited_spec_manifest_hash: Option<Hash32>,
     pub blueprint_manifest_hash: Option<Hash32>,
     pub last_audit_report_hash: Option<Hash32>,
     pub last_test_report_hash: Option<Hash32>,
@@ -97,6 +98,7 @@ impl LedgerState {
             height: 0,
             tip_hash: GENESIS_PREV_HASH,
             genesis_block_hash: None,
+            audited_spec_manifest_hash: None,
             blueprint_manifest_hash: None,
             last_audit_report_hash: None,
             last_test_report_hash: None,
@@ -175,6 +177,8 @@ pub enum RejectReason {
     LeaseNotExpired { task_id: TaskId },
     #[error("invalid DAG: {0}")]
     InvalidDag(String),
+    #[error("blueprint manifest hash does not match the auditor-approved Gate 2 draft manifest")]
+    BlueprintManifestMismatch,
     #[error("final tip hash does not match current ledger tip")]
     FinalTipHashMismatch,
     #[error("task {task_id} cannot be split in status {status:?}")]

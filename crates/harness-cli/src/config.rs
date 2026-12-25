@@ -106,6 +106,13 @@ impl LoadedConfig {
             KeyRole::Coordinator => &self.config.pubkeys.coordinator,
         }
     }
+
+    /// Directory containing the role Ed25519 private key files.
+    pub fn keys_dir(&self) -> Option<PathBuf> {
+        self.key_path(KeyRole::Human)
+            .parent()
+            .map(Path::to_path_buf)
+    }
 }
 
 /// Options for `axiomledger init`.
@@ -113,29 +120,96 @@ impl LoadedConfig {
 pub struct InitOptions {
     pub root_dir: PathBuf,
     pub repo: PathBuf,
+    pub keys_dir: Option<PathBuf>,
     pub propose_addr: String,
     pub tip_addr: String,
     pub force: bool,
 }
 
-/// Initializes `.axiomledger/` with role keys, ledger directory, and `config.json`.
+/// Returns the default OS user-scoped directory for storing private keys outside the Git repo.
+pub fn default_external_keys_dir(root_dir: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(root_dir).unwrap_or_else(|_| root_dir.to_path_buf());
+    let digest = blake3::hash(canonical.to_string_lossy().as_bytes());
+    let short_id = &encode_hex(digest.as_bytes())[..16];
+
+    let base = if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share"))
+            })
+            .unwrap_or_else(std::env::temp_dir)
+    };
+
+    base.join("axiomledger")
+        .join("workspaces")
+        .join(short_id)
+        .join("keys")
+}
+
+/// Ensures `.axiomledger/` and `.worktrees/` are listed in `<repo>/.git/info/exclude`
+/// when `repo_dir` is a Git repository, without modifying tracked `.gitignore`.
+pub fn ensure_git_info_exclude(repo_dir: &Path) -> Result<(), CliError> {
+    let git_dir = repo_dir.join(".git");
+    if !git_dir.is_dir() {
+        return Ok(());
+    }
+    let info_dir = git_dir.join("info");
+    fs::create_dir_all(&info_dir)?;
+    let exclude_path = info_dir.join("exclude");
+    let existing = if exclude_path.is_file() {
+        fs::read_to_string(&exclude_path)?
+    } else {
+        String::new()
+    };
+
+    let mut updated = existing.clone();
+    let mut changed = false;
+    for pattern in [".axiomledger/", ".worktrees/"] {
+        if !existing.lines().any(|line| line.trim() == pattern) {
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str(pattern);
+            updated.push('\n');
+            changed = true;
+        }
+    }
+    if changed {
+        fs::write(&exclude_path, updated)?;
+    }
+    Ok(())
+}
+
+/// Initializes `.axiomledger/` with ledger storage, external role keys, and `config.json`.
 ///
-/// Existing key files are preserved unless `opts.force` is true.
+/// Private keys are stored outside the repository by default so agents working inside the repo
+/// cannot read or commit them. Existing key files are preserved unless `opts.force` is true.
 pub fn init_workspace(opts: &InitOptions) -> Result<LoadedConfig, CliError> {
     let ws_dir = opts.root_dir.join(WORKSPACE_DIR_NAME);
-    let keys_dir = ws_dir.join("keys");
+    let keys_dir = opts
+        .keys_dir
+        .clone()
+        .unwrap_or_else(|| default_external_keys_dir(&opts.root_dir));
     let ledgers_dir = ws_dir.join("ledgers");
     fs::create_dir_all(&keys_dir)?;
     fs::create_dir_all(&ledgers_dir)?;
 
-    let human_pub = ensure_role_key(KeyRole::Human, &keys_dir.join("human.key"), opts.force)?;
-    let auditor_pub = ensure_role_key(KeyRole::Auditor, &keys_dir.join("auditor.key"), opts.force)?;
-    let oracle_pub = ensure_role_key(KeyRole::Oracle, &keys_dir.join("oracle.key"), opts.force)?;
-    let coordinator_pub = ensure_role_key(
-        KeyRole::Coordinator,
-        &keys_dir.join("coordinator.key"),
-        opts.force,
-    )?;
+    let human_key_path = keys_dir.join("human.key");
+    let auditor_key_path = keys_dir.join("auditor.key");
+    let oracle_key_path = keys_dir.join("oracle.key");
+    let coordinator_key_path = keys_dir.join("coordinator.key");
+
+    let human_pub = ensure_role_key(KeyRole::Human, &human_key_path, opts.force)?;
+    let auditor_pub = ensure_role_key(KeyRole::Auditor, &auditor_key_path, opts.force)?;
+    let oracle_pub = ensure_role_key(KeyRole::Oracle, &oracle_key_path, opts.force)?;
+    let coordinator_pub = ensure_role_key(KeyRole::Coordinator, &coordinator_key_path, opts.force)?;
+
+    ensure_git_info_exclude(&opts.repo)?;
 
     let repo_value = if opts.repo == opts.root_dir || opts.repo == Path::new(".") {
         ".".to_string()
@@ -145,6 +219,12 @@ pub fn init_workspace(opts: &InitOptions) -> Result<LoadedConfig, CliError> {
         normalize_config_path(&opts.repo)
     };
 
+    let key_str = |p: &Path| {
+        p.strip_prefix(&opts.root_dir)
+            .map(normalize_config_path)
+            .unwrap_or_else(|_| normalize_config_path(p))
+    };
+
     let config = WorkspaceConfig {
         repo: repo_value,
         propose_addr: opts.propose_addr.clone(),
@@ -152,10 +232,10 @@ pub fn init_workspace(opts: &InitOptions) -> Result<LoadedConfig, CliError> {
         ledger: format!("{WORKSPACE_DIR_NAME}/ledgers/active.ledger"),
         meta_ledger: format!("{WORKSPACE_DIR_NAME}/ledgers/meta.ledger"),
         keys: RoleKeyPaths {
-            human: format!("{WORKSPACE_DIR_NAME}/keys/human.key"),
-            auditor: format!("{WORKSPACE_DIR_NAME}/keys/auditor.key"),
-            oracle: format!("{WORKSPACE_DIR_NAME}/keys/oracle.key"),
-            coordinator: format!("{WORKSPACE_DIR_NAME}/keys/coordinator.key"),
+            human: key_str(&human_key_path),
+            auditor: key_str(&auditor_key_path),
+            oracle: key_str(&oracle_key_path),
+            coordinator: key_str(&coordinator_key_path),
         },
         pubkeys: RolePubKeys {
             human: human_pub,

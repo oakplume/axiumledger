@@ -21,7 +21,8 @@ use crate::rpc::{
 };
 use crate::worktree::{WorktreeHandle, WorktreeManager};
 
-const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(60);
+/// Default task lock lease duration (15 minutes — realistic for LLM agent runs).
+pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(900);
 const DEFAULT_WORKER_POLL: Duration = Duration::from_millis(40);
 const DEFAULT_MODEL_TIER: &str = "tier-1";
 
@@ -380,13 +381,37 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
         parent_handoff_blobs.push(session.client.get_blob(entry.payload_hash)?);
     }
 
+    let blocks = session.client.get_blocks(0)?;
+    let intent_text = blocks.iter().find_map(|block| match &block.tx {
+        Tx::IntentSubmitted {
+            instructions_hash, ..
+        } => session
+            .client
+            .get_blob(*instructions_hash)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        _ => None,
+    });
+    let last_rejection_log = blocks.iter().rev().find_map(|block| match &block.tx {
+        Tx::ProofRejected {
+            task_id: rejected_task,
+            error_log_hash,
+            ..
+        } if rejected_task == task_id => session
+            .client
+            .get_blob(*error_log_hash)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+        _ => None,
+    });
+
     let integration_branch = integration_branch_name(snapshot.genesis_block_hash);
     let worktree = prepare_task_worktree(
         session.worktrees,
         task_id,
         &task.depends_on,
         integration_branch.as_deref(),
-        || Ok(session.client.get_blocks(0)?),
+        || Ok(blocks.clone()),
     )?;
 
     let base_commit_hash = worktree.base_commit_hash().to_string();
@@ -397,6 +422,8 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
         worktree_path: worktree.path().to_path_buf(),
         parent_handoffs,
         parent_handoff_blobs,
+        intent_text,
+        last_rejection_log,
     };
 
     // WorktreeHandle::drop cleans up the worktree automatically if execute() returns Err.

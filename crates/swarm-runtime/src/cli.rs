@@ -14,7 +14,8 @@ use crate::coordinator::{Coordinator, CoordinatorConfig};
 use crate::error::SwarmError;
 use crate::executor::{CommandWorkerExecutor, MockWorkerExecutor, WorkerExecutor, WorkerPreset};
 use crate::rpc::load_signing_key;
-use crate::worker::{WorkerPool, WorkerPoolConfig};
+use crate::sandbox::SandboxMode;
+use crate::worker::{WorkerPool, WorkerPoolConfig, DEFAULT_LEASE_DURATION};
 
 /// Autonomous swarm coordinator and worker pool runtime (`@coordinator` + `@worker-*`).
 #[derive(Parser)]
@@ -58,6 +59,18 @@ pub struct CliArgs {
     /// Arguments passed to `--worker-cmd` (may be repeated; supports `{task_id}`, `{target_module}`, `{worktree_path}`, `{parent_handoff_count}`, `{prompt}`).
     #[arg(long = "worker-arg", allow_hyphen_values = true)]
     pub worker_args: Vec<String>,
+
+    /// Task lock lease duration in seconds (default 900 = 15 minutes; max 3600 = 1 hour).
+    #[arg(long, default_value_t = DEFAULT_LEASE_DURATION.as_secs())]
+    pub lease_secs: u64,
+
+    /// Optional OS sandbox wrapper for worker commands (`none`, `srt`, `bwrap`).
+    #[arg(long, value_enum, default_value_t = SandboxMode::None)]
+    pub sandbox: SandboxMode,
+
+    /// Paths denied for read access inside the sandbox (may be repeated; e.g. keys directory).
+    #[arg(long = "deny-read")]
+    pub deny_read_paths: Vec<PathBuf>,
 }
 
 /// Validated runtime configuration produced by parsing [`CliArgs`].
@@ -71,6 +84,9 @@ pub struct RuntimeConfig {
     pub worker_preset: Option<WorkerPreset>,
     pub worker_cmd: String,
     pub worker_args: Vec<String>,
+    pub lease_duration: Duration,
+    pub sandbox: SandboxMode,
+    pub deny_read_paths: Vec<PathBuf>,
 }
 
 impl CliArgs {
@@ -79,6 +95,11 @@ impl CliArgs {
         if self.workers == 0 {
             return Err(SwarmError::CliArgs(
                 "--workers must be at least 1".to_string(),
+            ));
+        }
+        if self.lease_secs == 0 || self.lease_secs > 3600 {
+            return Err(SwarmError::CliArgs(
+                "--lease-secs must be between 1 and 3600".to_string(),
             ));
         }
         let coordinator_signing_key = load_signing_key(&self.coordinator_key)?;
@@ -92,6 +113,9 @@ impl CliArgs {
             worker_preset: self.worker,
             worker_cmd: self.worker_cmd,
             worker_args: self.worker_args,
+            lease_duration: Duration::from_secs(self.lease_secs),
+            sandbox: self.sandbox,
+            deny_read_paths: self.deny_read_paths,
         })
     }
 }
@@ -158,23 +182,26 @@ fn run_runtime(cli: CliArgs, stop: &AtomicBool) -> Result<(), SwarmError> {
         Arc::new(MockWorkerExecutor::new())
     } else if let Some(preset) = config.worker_preset {
         match CommandWorkerExecutor::from_preset(preset) {
-            Some(cmd_executor) => Arc::new(cmd_executor),
+            Some(cmd_executor) => {
+                Arc::new(cmd_executor.with_sandbox(config.sandbox, config.deny_read_paths))
+            }
             None => Arc::new(MockWorkerExecutor::new()),
         }
     } else {
-        Arc::new(CommandWorkerExecutor::new(
-            config.worker_cmd,
-            config.worker_args,
-        ))
+        Arc::new(
+            CommandWorkerExecutor::new(config.worker_cmd, config.worker_args)
+                .with_sandbox(config.sandbox, config.deny_read_paths),
+        )
     };
 
-    let pool_config = WorkerPoolConfig::new(
+    let mut pool_config = WorkerPoolConfig::new(
         config.repo_path,
         config.propose_addr,
         config.tip_addr,
         config.coordinator_signing_key,
         config.workers,
     );
+    pool_config.lease_duration = config.lease_duration;
 
     let pool_result = runtime.block_on(async move {
         let pool_handle = WorkerPool::spawn(pool_config, executor)?;

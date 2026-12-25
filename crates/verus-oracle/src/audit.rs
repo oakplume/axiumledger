@@ -207,6 +207,54 @@ pub(crate) fn run_real_verus(
     }
 }
 
+/// Executes a pluggable compliance/test/security command (`--verify-cmd` + `--verify-arg`)
+/// inside the fresh temporary `checkout_dir`.
+pub(crate) fn run_custom_verify_cmd(
+    checkout_dir: &Path,
+    program: &str,
+    args: &[String],
+) -> Result<VerificationOutcome, OracleError> {
+    let output = Command::new(program)
+        .args(args)
+        .current_dir(checkout_dir)
+        .output()
+        .map_err(|err| OracleError::VerusExec(format!("failed to spawn '{program}': {err}")))?;
+
+    let mut combined = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
+    combined.extend_from_slice(&output.stdout);
+    if !output.stdout.is_empty() && !output.stderr.is_empty() {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(&output.stderr);
+    let log_hash = *blake3::hash(&combined).as_bytes();
+
+    if output.status.success() {
+        Ok(VerificationOutcome::Verified {
+            artifact_hash: log_hash,
+            log_bytes: combined,
+        })
+    } else {
+        let stderr_preview = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr_preview.trim();
+        let reason = if detail.is_empty() {
+            format!(
+                "verify-cmd '{program}' exited with status {}",
+                output.status
+            )
+        } else {
+            format!(
+                "verify-cmd '{program}' exited with status {}: {detail}",
+                output.status
+            )
+        };
+        Ok(VerificationOutcome::Rejected {
+            reason,
+            error_log_hash: log_hash,
+            log_bytes: combined,
+        })
+    }
+}
+
 pub(crate) fn hash_str(text: &str) -> Hash32 {
     *blake3::hash(text.as_bytes()).as_bytes()
 }
