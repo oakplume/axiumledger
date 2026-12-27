@@ -311,6 +311,11 @@ mod tests {
             decode_block(&encoded),
             Err(ProtoError::TrailingBytes { remaining: 2 })
         ));
+
+        // Short signature slice triggers Sig64Visitor invalid_length / expecting error path.
+        let mut short_sig_bytes = encode_block(&block).expect("encode");
+        short_sig_bytes.truncate(short_sig_bytes.len() - 60);
+        assert!(decode_block(&short_sig_bytes).is_err());
     }
 
     #[test]

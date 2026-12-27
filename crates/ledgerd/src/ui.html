@@ -70,6 +70,14 @@
     .row-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .row-4, .row-2 { grid-template-columns: 1fr; }
   }
+  @media (max-width: 900px) {
+    .row-5 { grid-template-columns: 1fr; }
+    .assistant-drawer {
+      position: fixed; right: 0; top: 42px; width: 100vw; z-index: 40;
+      height: calc(100vh - 42px);
+    }
+    .scroll { overflow-x: auto; }
+  }
 
   .panel {
     background: var(--panel); border: 1px solid var(--border); border-radius: 3px;
@@ -646,6 +654,9 @@ document.getElementById('asst-input').addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendAssistant(); }
 });
 
+if (window.innerWidth <= 900) {
+  document.getElementById('assistant-drawer').classList.add('hidden');
+}
 refreshAll();
 connectSSE();
 </script>

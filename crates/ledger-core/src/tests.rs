@@ -2201,6 +2201,21 @@ fn recovery_amendments_sod_and_m_of_n_auditor_policy() {
             reason_hash: hash(0x89),
         },
     );
+    let duplicate_revision = make_block(
+        &done_dag,
+        &keys.human,
+        545,
+        Tx::BlueprintRevisionRequested {
+            reason_hash: hash(0x89),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut done_dag, &duplicate_revision),
+        RejectReason::InvalidPhase {
+            expected: WorkflowPhase::AutonomousExecution,
+            actual: WorkflowPhase::AwaitingBlueprintAudit,
+        }
+    );
     apply_ok(
         &mut done_dag,
         &keys.auditor,

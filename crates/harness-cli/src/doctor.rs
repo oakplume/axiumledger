@@ -9,7 +9,7 @@ use ledger_proto::{FrameReader, Hash32, Tx};
 use ledgerd::{LedgerClient, ProposeResponse};
 
 use crate::config::LoadedConfig;
-use crate::crypto::{decode_hex_32, encode_hex};
+use crate::crypto::{decode_hex_32, encode_hex, is_encrypted_key_file};
 use crate::manifest::hash_file;
 use crate::{current_timestamp_ns, CliError, KeyRole};
 
@@ -33,6 +33,30 @@ pub fn run_doctor<W: Write>(
         } else {
             writeln!(out, "OK: private keys isolated at {}", keys_dir.display())?;
         }
+    }
+
+    // Verify human.key and auditor.key are encrypted at rest (prevents local agents from forging gates).
+    let mut all_gate_keys_encrypted = true;
+    for role in [KeyRole::Human, KeyRole::Auditor] {
+        let key_path = cfg.key_path(role);
+        if key_path.is_file() && !is_encrypted_key_file(&key_path)? {
+            all_gate_keys_encrypted = false;
+            warnings += 1;
+            writeln!(
+                out,
+                "WARN: {}.key ({}) is stored in plaintext — any local agent running as your OS user could forge {} gates (run `axiomledger protect-key --key {}`)",
+                role.as_str(),
+                key_path.display(),
+                role.as_str(),
+                key_path.display()
+            )?;
+        }
+    }
+    if all_gate_keys_encrypted {
+        writeln!(
+            out,
+            "OK: human.key and auditor.key are encrypted at rest (Argon2id + ChaCha20-Poly1305)"
+        )?;
     }
 
     let client = match LedgerClient::connect(&cfg.config.propose_addr) {

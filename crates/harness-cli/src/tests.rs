@@ -56,6 +56,22 @@ fn now_ns() -> i64 {
 }
 
 fn run_cli(args: &[&str]) -> Result<String, CliError> {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    let inject_plaintext =
+        args.len() >= 2 && !matches!(args[1], "daemon" | "--help" | "-h" | "--version" | "-V");
+    if let Some((first, rest)) = args.split_first() {
+        full.push(*first);
+        if inject_plaintext {
+            full.push("--allow-plaintext-key");
+        }
+        full.extend_from_slice(rest);
+    }
+    let mut out = Vec::new();
+    run_with_args(full, &mut out)?;
+    Ok(String::from_utf8(out).expect("utf-8 cli output"))
+}
+
+fn run_cli_strict(args: &[&str]) -> Result<String, CliError> {
     let mut out = Vec::new();
     run_with_args(args, &mut out)?;
     Ok(String::from_utf8(out).expect("utf-8 cli output"))
@@ -1052,6 +1068,9 @@ fn init_workspace_and_config_discovery_work_cross_platform() {
         propose_addr: "tcp://127.0.0.1:7190".to_string(),
         tip_addr: "tcp://127.0.0.1:7191".to_string(),
         force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
     };
 
     let first = init_workspace(&opts).expect("init workspace");
@@ -1114,6 +1133,9 @@ fn init_workspace_and_config_discovery_work_cross_platform() {
         propose_addr: "tcp://127.0.0.1:7190".to_string(),
         tip_addr: "tcp://127.0.0.1:7191".to_string(),
         force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
     })
     .expect("init with subrepo");
     assert_eq!(sub_loaded.config.repo, "subrepo");
@@ -1141,6 +1163,9 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
         propose_addr: "tcp://127.0.0.1:7192".to_string(),
         tip_addr: "tcp://127.0.0.1:7193".to_string(),
         force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
     })
     .expect("init workspace");
 
@@ -1350,6 +1375,7 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         &propose_addr,
         "--tip-addr",
         &tip_addr,
+        "--unsafe-plaintext-keys",
     ])
     .expect("axiomledger init");
     assert!(init_out.contains("initialized="));
@@ -1776,6 +1802,9 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         propose_addr: "ipc:///tmp/verus-nonexistent-doctor-offline.ipc".to_string(),
         tip_addr: "ipc:///tmp/verus-nonexistent-doctor-tip.ipc".to_string(),
         force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
     })
     .expect("init offline workspace");
     let mut offline_out = Vec::new();
@@ -2054,6 +2083,9 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         propose_addr: propose_addr.clone(),
         tip_addr: tip_addr.clone(),
         force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
     })
     .expect("init workspace");
 
@@ -2185,4 +2217,295 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
     assert!(matches!(fail_err, CliError::InvalidArgument(_)));
 
     server.shutdown().expect("shutdown sequencer");
+}
+
+#[test]
+fn encrypted_human_and_auditor_keys_block_plaintext_agent_forgery() {
+    use crate::config::{init_workspace, InitOptions};
+    use crate::crypto::{
+        decode_hex_bytes, decrypt_seed_with_passphrase, encrypt_seed_with_passphrase,
+        generate_encrypted_keypair_file, is_encrypted_key_content, is_encrypted_key_file,
+        load_signing_key_for_role, load_signing_key_with_passphrase, protect_plaintext_key_file,
+    };
+
+    // 1. Seed encryption & decryption round-trip + negative security probes.
+    let seed = [0x42u8; 32];
+    let enc = encrypt_seed_with_passphrase(&seed, "correct-horse-battery").expect("encrypt seed");
+    assert!(is_encrypted_key_content(&enc));
+    assert!(!is_encrypted_key_content(&encode_hex(&seed)));
+    assert_eq!(
+        decrypt_seed_with_passphrase(&enc, "correct-horse-battery").expect("decrypt seed"),
+        seed
+    );
+
+    assert!(encrypt_seed_with_passphrase(&seed, "").is_err());
+    assert!(decrypt_seed_with_passphrase(&enc, "wrong-passphrase").is_err());
+    assert!(decrypt_seed_with_passphrase("not-encrypted", "pass").is_err());
+    assert!(decrypt_seed_with_passphrase("AXIOMLEDGER-ENC-KEY-V1:aa:bb", "pass").is_err());
+    assert!(decrypt_seed_with_passphrase("AXIOMLEDGER-ENC-KEY-V1:aa:bb:cc", "pass").is_err());
+    assert!(decode_hex_bytes("odd", "abc").is_err());
+
+    let mut tampered = enc.into_bytes();
+    let last = tampered.len() - 2;
+    tampered[last] = if tampered[last] == b'a' { b'b' } else { b'a' };
+    let tampered_str = String::from_utf8(tampered).expect("utf8");
+    assert!(decrypt_seed_with_passphrase(&tampered_str, "correct-horse-battery").is_err());
+
+    // 2. Encrypted keygen + load_signing_key_with_passphrase.
+    let tmp = TempDir::new("encrypted-keys");
+    let enc_key_path = tmp.path.join("human.key");
+    let out = generate_encrypted_keypair_file(KeyRole::Human, &enc_key_path, "human-secret")
+        .expect("generate encrypted key");
+    assert!(is_encrypted_key_file(&enc_key_path).expect("check encrypted"));
+    assert!(load_signing_key_with_passphrase(&enc_key_path, None).is_err());
+    let loaded_key =
+        load_signing_key_with_passphrase(&enc_key_path, Some("human-secret")).expect("unlock");
+    assert_eq!(loaded_key.verifying_key().to_bytes(), out.pubkey);
+
+    // 3. init_workspace with passphrases encrypts human.key & auditor.key while preserving them on re-init.
+    let ws_dir = tmp.path.join("enc-ws");
+    fs::create_dir_all(&ws_dir).expect("mkdir ws");
+    let init_opts = InitOptions {
+        root_dir: ws_dir.clone(),
+        repo: ws_dir.clone(),
+        keys_dir: Some(tmp.path.join("external-keys")),
+        propose_addr: "ipc:///tmp/verus-enc-ws-propose.ipc".to_string(),
+        tip_addr: "ipc:///tmp/verus-enc-ws-tip.ipc".to_string(),
+        force: false,
+        human_passphrase: Some("h-pass-123".to_string()),
+        auditor_passphrase: Some("a-pass-456".to_string()),
+        unsafe_plaintext_keys: false,
+    };
+    let loaded_ws = init_workspace(&init_opts).expect("init encrypted workspace");
+    assert!(is_encrypted_key_file(&loaded_ws.key_path(KeyRole::Human)).expect("human enc"));
+    assert!(is_encrypted_key_file(&loaded_ws.key_path(KeyRole::Auditor)).expect("auditor enc"));
+    assert!(!is_encrypted_key_file(&loaded_ws.key_path(KeyRole::Oracle)).expect("oracle plain"));
+
+    let reloaded_ws = init_workspace(&init_opts).expect("re-init preserves encrypted keys");
+    assert_eq!(
+        reloaded_ws.pubkey(KeyRole::Human),
+        loaded_ws.pubkey(KeyRole::Human)
+    );
+    assert_eq!(
+        reloaded_ws.pubkey(KeyRole::Auditor),
+        loaded_ws.pubkey(KeyRole::Auditor)
+    );
+
+    // Doctor reports OK for encrypted human/auditor keys.
+    let mut doc_enc = Vec::new();
+    crate::doctor::run_doctor(&loaded_ws, None, &mut doc_enc).expect("doctor encrypted");
+    let doc_enc_text = String::from_utf8(doc_enc).expect("utf8");
+    assert!(doc_enc_text.contains("OK: human.key and auditor.key are encrypted at rest"));
+
+    // 4. Plaintext human/auditor keys are REJECTED by default (preventing local AI agent gate forgery).
+    let plain_key_path = tmp.path.join("plain-human.key");
+    let plain_out = generate_keypair_file(KeyRole::Human, &plain_key_path).expect("gen plain");
+    let forged_err = load_signing_key_for_role(KeyRole::Human, &plain_key_path, false)
+        .expect_err("plaintext human key must be refused without --allow-plaintext-key");
+    assert!(matches!(forged_err, CliError::InvalidArgument(_)));
+    assert!(forged_err
+        .to_string()
+        .contains("refusing to sign human gate with unencrypted plaintext key"));
+
+    // Strict CLI invocation without --allow-plaintext-key rejects plaintext human key before contacting ledgerd.
+    let intent_f = tmp.path.join("intent.md");
+    fs::write(&intent_f, "# intent").expect("write intent");
+    let strict_err = run_cli_strict(&[
+        "axiomledger",
+        "submit-intent",
+        "--file",
+        intent_f.to_str().expect("intent"),
+        "--key",
+        plain_key_path.to_str().expect("plain key"),
+        "--auditor-pubkey",
+        &encode_hex(&plain_out.pubkey),
+        "--oracle-pubkey",
+        &encode_hex(&plain_out.pubkey),
+        "--coordinator-pubkey",
+        &encode_hex(&plain_out.pubkey),
+        "--propose-addr",
+        "ipc:///tmp/unused.ipc",
+    ])
+    .expect_err("strict CLI must block plaintext human key");
+    assert!(strict_err
+        .to_string()
+        .contains("refusing to sign human gate with unencrypted plaintext key"));
+
+    // Oracle/Coordinator plaintext keys still load for unattended daemons.
+    assert!(load_signing_key_for_role(KeyRole::Oracle, &plain_key_path, false).is_ok());
+    assert!(load_signing_key_with_passphrase(&plain_key_path, None).is_ok());
+
+    // prompt_new_passphrase_with covers empty, mismatch, and matching confirmation flows.
+    let mut seq_empty = vec![String::new()].into_iter();
+    assert!(
+        crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
+            Ok(seq_empty.next().unwrap_or_default())
+        })
+        .is_err()
+    );
+    let mut seq_mismatch = vec!["alpha".to_string(), "beta".to_string()].into_iter();
+    assert!(
+        crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
+            Ok(seq_mismatch.next().unwrap_or_default())
+        })
+        .is_err()
+    );
+    let mut seq_ok = vec!["strong-pass".to_string(), "strong-pass".to_string()].into_iter();
+    assert_eq!(
+        crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
+            Ok(seq_ok.next().unwrap_or_default())
+        })
+        .expect("matching passphrases"),
+        "strong-pass"
+    );
+
+    // load_signing_key_for_role_with unlocks encrypted keys and rejects wrong passphrases.
+    let unlocked = crate::crypto::load_signing_key_for_role_with(
+        KeyRole::Human,
+        &enc_key_path,
+        false,
+        &mut |_| Ok("human-secret".to_string()),
+    )
+    .expect("unlock encrypted key");
+    assert_eq!(unlocked.verifying_key().to_bytes(), out.pubkey);
+    assert!(crate::crypto::load_signing_key_for_role_with(
+        KeyRole::Human,
+        &enc_key_path,
+        false,
+        &mut |_| Ok("wrong".to_string()),
+    )
+    .is_err());
+
+    // protect_key_and_report upgrades in-place and rejects double-encryption.
+    let mut prot_out = Vec::new();
+    crate::protect_key_and_report(&plain_key_path, "new-strong-pass", &mut prot_out)
+        .expect("protect key");
+    let prot_text = String::from_utf8(prot_out).expect("utf8");
+    assert!(prot_text.contains("cipher=argon2id+chacha20poly1305"));
+    assert!(prot_text.contains(&encode_hex(&plain_out.pubkey)));
+    assert!(is_encrypted_key_file(&plain_key_path).expect("now encrypted"));
+    assert!(protect_plaintext_key_file(&plain_key_path, "again").is_err());
+
+    // init_workspace_with_prompt covers interactive passphrase creation and re-init unlock paths.
+    let prompt_ws_dir = tmp.path.join("prompt-ws");
+    fs::create_dir_all(&prompt_ws_dir).expect("mkdir prompt ws");
+    let prompt_opts = InitOptions {
+        root_dir: prompt_ws_dir.clone(),
+        repo: prompt_ws_dir.clone(),
+        keys_dir: Some(tmp.path.join("prompt-keys")),
+        propose_addr: "ipc:///tmp/verus-prompt-ws-propose.ipc".to_string(),
+        tip_addr: "ipc:///tmp/verus-prompt-ws-tip.ipc".to_string(),
+        force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: false,
+    };
+    let prompted_first = crate::config::init_workspace_with_prompt(&prompt_opts, &mut |_| {
+        Ok("tty-secret-99".to_string())
+    })
+    .expect("interactive init");
+    let prompted_second = crate::config::init_workspace_with_prompt(&prompt_opts, &mut |_| {
+        Ok("tty-secret-99".to_string())
+    })
+    .expect("interactive re-init unlock");
+    assert_eq!(
+        prompted_first.pubkey(KeyRole::Human),
+        prompted_second.pubkey(KeyRole::Human)
+    );
+
+    // Standalone config.json outside .axiomledger/ infers its parent directory cleanly.
+    let standalone_cfg = tmp.path.join("custom-config.json");
+    fs::copy(&prompted_first.config_path, &standalone_cfg).expect("copy config");
+    let standalone_loaded =
+        crate::config::load_config_file(&standalone_cfg).expect("load standalone config");
+    assert_eq!(standalone_loaded.root_dir, tmp.path);
+
+    // resolve_board_blobs skips missing blobs gracefully and deduplicates repeated hashes.
+    let blob_srv_seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let blob_pid = std::process::id();
+    let blob_propose = format!("inproc://harness-cli-blobs-{blob_pid}-{blob_srv_seq}-p");
+    let blob_tip = format!("inproc://harness-cli-blobs-{blob_pid}-{blob_srv_seq}-t");
+    let blob_srv = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("blobs-test.ledger"),
+        meta_ledger_path: tmp.path.join("blobs-test.meta"),
+        blobs_dir: None,
+        human_root_pubkey: [0x11; 32],
+        propose_addr: blob_propose.clone(),
+        tip_addr: blob_tip,
+        max_clock_skew_ns: None,
+        http: None,
+    })
+    .expect("start blob server");
+    let blob_client = LedgerClient::connect(&blob_propose).expect("connect blob client");
+    let stored_hash = blob_client
+        .put_blob(b"handoff summary payload")
+        .expect("put blob");
+    let present_entry = BoardEntry {
+        height: 1,
+        timestamp_ns: 1,
+        signer_uuid: [0x22; 16],
+        task_id: "t1".to_string(),
+        kind: ledger_proto::BoardPostKind::Handoff,
+        payload_hash: stored_hash,
+    };
+    let missing_entry = BoardEntry {
+        height: 2,
+        timestamp_ns: 2,
+        signer_uuid: [0x22; 16],
+        task_id: "t1".to_string(),
+        kind: ledger_proto::BoardPostKind::Handoff,
+        payload_hash: [0xee; 32],
+    };
+    let previews = crate::resolve_board_blobs(
+        &blob_client,
+        &[present_entry.clone(), present_entry, missing_entry],
+    );
+    assert_eq!(previews.len(), 1);
+    blob_srv.shutdown().expect("shutdown blob server");
+
+    // doctor confirms encrypted human.key + auditor.key on an encrypted workspace.
+    let mut enc_doc_out = Vec::new();
+    crate::doctor::run_doctor(&prompted_first, None, &mut enc_doc_out)
+        .expect("doctor on encrypted workspace");
+    let enc_doc_text = String::from_utf8(enc_doc_out).expect("utf8");
+    assert!(enc_doc_text.contains(
+        "OK: human.key and auditor.key are encrypted at rest (Argon2id + ChaCha20-Poly1305)"
+    ));
+
+    // ensure_git_info_exclude handles existing exclude files without a trailing newline,
+    // and init_workspace_with_prompt preserves an external repo path cleanly.
+    let ext_repo = tmp.path.join("external-repo");
+    fs::create_dir_all(ext_repo.join(".git/info")).expect("mkdir git info");
+    fs::write(ext_repo.join(".git/info/exclude"), "*.tmp").expect("write exclude");
+    let ext_ws = tmp.path.join("external-ws");
+    fs::create_dir_all(&ext_ws).expect("mkdir ext ws");
+    let ext_loaded = crate::config::init_workspace_with_prompt(
+        &InitOptions {
+            root_dir: ext_ws,
+            repo: ext_repo.clone(),
+            keys_dir: Some(tmp.path.join("ext-keys")),
+            propose_addr: "ipc:///tmp/verus-ext-ws-propose.ipc".to_string(),
+            tip_addr: "ipc:///tmp/verus-ext-ws-tip.ipc".to_string(),
+            force: false,
+            human_passphrase: Some("ext-pass-1".to_string()),
+            auditor_passphrase: Some("ext-pass-2".to_string()),
+            unsafe_plaintext_keys: false,
+        },
+        &mut |_| Ok(String::new()),
+    )
+    .expect("init with external repo");
+    assert_eq!(ext_loaded.repo_path(), ext_repo);
+    let exclude_after =
+        fs::read_to_string(ext_repo.join(".git/info/exclude")).expect("read exclude");
+    assert!(exclude_after.contains("*.tmp\n.axiomledger/\n.worktrees/\n"));
+
+    // execute_command_with_config delegates cleanly.
+    let stop_flag = std::sync::atomic::AtomicBool::new(false);
+    assert!(crate::execute_command_with_config(
+        crate::Command::NewRun,
+        None,
+        &stop_flag,
+        &mut Vec::new()
+    )
+    .is_err());
 }

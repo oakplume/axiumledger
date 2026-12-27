@@ -29,7 +29,10 @@ use crate::config::{
     discover_config, init_workspace, InitOptions, LoadedConfig, DEFAULT_PROPOSE_ADDR,
     DEFAULT_TIP_ADDR,
 };
-use crate::crypto::{decode_hex_32, encode_hex, generate_keypair_file, load_signing_key};
+use crate::crypto::{
+    decode_hex_32, encode_hex, generate_keypair_file, load_signing_key, load_signing_key_for_role,
+    prompt_new_passphrase_tty, protect_plaintext_key_file,
+};
 use crate::doctor::{run_doctor, run_new_run};
 use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
@@ -111,6 +114,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
+    /// Opt-in flag (CI/tests only) allowing unencrypted plaintext `human.key`/`auditor.key` to sign gates.
+    #[arg(long, global = true, default_value_t = false)]
+    pub allow_plaintext_key: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -138,6 +145,9 @@ pub enum Command {
         /// Regenerate existing role key files if they already exist.
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Opt-in flag (CI/tests only) to generate unencrypted plaintext `human.key`/`auditor.key`.
+        #[arg(long, default_value_t = false)]
+        unsafe_plaintext_keys: bool,
     },
     /// Start `ledgerd`, `verus-oracle`, and `swarm-runtime` as isolated child OS processes.
     Up {
@@ -385,6 +395,12 @@ pub enum Command {
     },
     /// Archive a sealed `active.ledger` to `<genesis_hash>.ledger` and prepare a fresh run.
     NewRun,
+    /// Encrypt an existing plaintext `human.key` or `auditor.key` in-place with Argon2id + ChaCha20-Poly1305.
+    ProtectKey {
+        /// Path to the plaintext key file to encrypt in-place.
+        #[arg(long)]
+        key: PathBuf,
+    },
 }
 
 /// Entrypoint called by `src/main.rs` with a Ctrl+C shutdown flag.
@@ -455,20 +471,29 @@ where
     }
 
     let cwd = std::env::current_dir()?;
-    let loaded_config = if matches!(cli.command, Command::Init { .. } | Command::Keygen { .. }) {
+    let loaded_config = if matches!(
+        cli.command,
+        Command::Init { .. } | Command::Keygen { .. } | Command::ProtectKey { .. }
+    ) {
         None
     } else {
         discover_config(cli.config.as_deref(), &cwd)?
     };
 
-    execute_command_with_config(cli.command, loaded_config.as_ref(), stop, out)?;
+    execute_command_inner(
+        cli.command,
+        loaded_config.as_ref(),
+        cli.allow_plaintext_key,
+        stop,
+        out,
+    )?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Executes a parsed [`Command`] without workspace config auto-discovery.
 pub fn execute_command<W: Write>(command: Command, out: &mut W) -> Result<(), CliError> {
     let stop = AtomicBool::new(false);
-    execute_command_with_config(command, None, &stop, out)
+    execute_command_inner(command, None, false, &stop, out)
 }
 
 fn require_propose_addr(
@@ -522,6 +547,16 @@ pub fn execute_command_with_config<W: Write>(
     stop: &AtomicBool,
     out: &mut W,
 ) -> Result<(), CliError> {
+    execute_command_inner(command, cfg, false, stop, out)
+}
+
+fn execute_command_inner<W: Write>(
+    command: Command,
+    cfg: Option<&LoadedConfig>,
+    allow_plaintext_key: bool,
+    stop: &AtomicBool,
+    out: &mut W,
+) -> Result<(), CliError> {
     match command {
         Command::Init {
             dir,
@@ -530,6 +565,7 @@ pub fn execute_command_with_config<W: Write>(
             propose_addr,
             tip_addr,
             force,
+            unsafe_plaintext_keys,
         } => {
             let root_dir = match dir {
                 Some(path) => path,
@@ -543,6 +579,9 @@ pub fn execute_command_with_config<W: Write>(
                 propose_addr,
                 tip_addr,
                 force,
+                human_passphrase: None,
+                auditor_passphrase: None,
+                unsafe_plaintext_keys,
             })?;
             let keys_dir_display = loaded
                 .keys_dir()
@@ -657,7 +696,7 @@ pub fn execute_command_with_config<W: Write>(
             let external_auditor_pubkey = decode_hex_32("auditor_pubkey", &auditor_pubkey)?;
             let oracle_pubkey = decode_hex_32("oracle_pubkey", &oracle_pubkey)?;
             let coordinator_pubkey = decode_hex_32("coordinator_pubkey", &coordinator_pubkey)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let client = LedgerClient::connect(&propose_addr)?;
             let instructions_hash = client.put_blob(&instructions_bytes)?;
@@ -690,7 +729,8 @@ pub fn execute_command_with_config<W: Write>(
             let report_bytes = fs::read(&report)?;
             let manifest = collect_hardened_spec_manifest(&specs, effective_repo_root.as_deref())?;
             let draft_spec_manifest_hash = hash_spec_manifest(&manifest);
-            let signing_key = load_signing_key(&key)?;
+            let signing_key =
+                load_signing_key_for_role(KeyRole::Auditor, &key, allow_plaintext_key)?;
 
             let client = LedgerClient::connect(&propose_addr)?;
             let audit_report_hash = client.put_blob(&report_bytes)?;
@@ -719,7 +759,8 @@ pub fn execute_command_with_config<W: Write>(
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
 
             let report_bytes = fs::read(&report)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key =
+                load_signing_key_for_role(KeyRole::Auditor, &key, allow_plaintext_key)?;
 
             let client = LedgerClient::connect(&propose_addr)?;
             let audit_report_hash = client.put_blob(&report_bytes)?;
@@ -748,7 +789,7 @@ pub fn execute_command_with_config<W: Write>(
             let frozen_spec_manifest =
                 collect_hardened_spec_manifest(&specs, effective_repo_root.as_deref())?;
             let file_count = frozen_spec_manifest.len();
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
                 Tx::BlueprintConfirmed {
@@ -773,7 +814,7 @@ pub fn execute_command_with_config<W: Write>(
 
             let tasks = load_dag_file(&dag)?;
             let task_count = tasks.len();
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |_tip_hash| {
                 Tx::DagConfirmed { tasks }
@@ -837,7 +878,8 @@ pub fn execute_command_with_config<W: Write>(
                 ));
             }
             let report_bytes = fs::read(&report)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key =
+                load_signing_key_for_role(KeyRole::Auditor, &key, allow_plaintext_key)?;
             let final_commit_hash = commit_trimmed.to_string();
 
             let client = LedgerClient::connect(&propose_addr)?;
@@ -875,7 +917,8 @@ pub fn execute_command_with_config<W: Write>(
                 normalized_tasks.push(trimmed.to_string());
             }
             let report_bytes = fs::read(&report)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key =
+                load_signing_key_for_role(KeyRole::Auditor, &key, allow_plaintext_key)?;
             let reopened_summary = normalized_tasks.join(",");
 
             let client = LedgerClient::connect(&propose_addr)?;
@@ -897,7 +940,7 @@ pub fn execute_command_with_config<W: Write>(
             let key = require_key_path(key, cfg, KeyRole::Human)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
 
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
             let (height, block_hash) = propose_tx(&propose_addr, &signing_key, |tip_hash| {
                 Tx::BlueprintSealed {
                     final_tip_hash: tip_hash,
@@ -1018,7 +1061,7 @@ pub fn execute_command_with_config<W: Write>(
             let key = require_key_path(key, cfg, KeyRole::Human)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
             let bytes = fs::read(&file)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let client = LedgerClient::connect(&propose_addr)?;
             let instructions_hash = client.put_blob(&bytes)?;
@@ -1040,7 +1083,7 @@ pub fn execute_command_with_config<W: Write>(
         } => {
             let key = require_key_path(key, cfg, KeyRole::Human)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let client = LedgerClient::connect(&propose_addr)?;
             let reason_hash = client.put_blob(reason.as_bytes())?;
@@ -1064,7 +1107,7 @@ pub fn execute_command_with_config<W: Write>(
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
             let tasks = load_dag_file(&dag)?;
             let task_count = tasks.len();
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let (height, block_hash) =
                 propose_tx(&propose_addr, &signing_key, |_| Tx::DagAmended { tasks })?;
@@ -1083,7 +1126,7 @@ pub fn execute_command_with_config<W: Write>(
         } => {
             let key = require_key_path(key, cfg, KeyRole::Human)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
 
             let (height, block_hash) =
                 propose_tx(&propose_addr, &signing_key, |_| Tx::LeaseExpire {
@@ -1106,7 +1149,7 @@ pub fn execute_command_with_config<W: Write>(
         } => {
             let key = require_key_path(key, cfg, KeyRole::Human)?;
             let propose_addr = require_propose_addr(propose_addr, cfg)?;
-            let signing_key = load_signing_key(&key)?;
+            let signing_key = load_signing_key_for_role(KeyRole::Human, &key, allow_plaintext_key)?;
             let mut parsed_auditors = Vec::with_capacity(additional_auditors.len());
             for hex_pk in &additional_auditors {
                 parsed_auditors.push(decode_hex_32("add_auditor", hex_pk)?);
@@ -1132,6 +1175,10 @@ pub fn execute_command_with_config<W: Write>(
                 )
             })?;
             run_new_run(loaded, out)
+        }
+        Command::ProtectKey { key } => {
+            let pass = prompt_new_passphrase_tty("signing")?;
+            protect_key_and_report(&key, &pass, out)
         }
     }
 }
@@ -1235,6 +1282,22 @@ where
     )?;
 
     extract_ack(client.propose_block(snapshot.tip_hash, block)?)
+}
+
+pub(crate) fn protect_key_and_report<W: Write>(
+    key: &std::path::Path,
+    passphrase: &str,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let pubkey = protect_plaintext_key_file(key, passphrase)?;
+    write_line(
+        out,
+        &format!(
+            "protected={} pubkey={} cipher=argon2id+chacha20poly1305",
+            key.display(),
+            encode_hex(&pubkey)
+        ),
+    )
 }
 
 fn write_line<W: Write>(out: &mut W, line: &str) -> Result<(), CliError> {

@@ -5,7 +5,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{encode_hex, generate_keypair_file, load_signing_key};
+use crate::crypto::{
+    encode_hex, generate_encrypted_keypair_file, generate_keypair_file, is_encrypted_key_file,
+    load_signing_key, load_signing_key_with_passphrase, prompt_new_passphrase_with,
+    prompt_passphrase_tty,
+};
 use crate::{CliError, KeyRole};
 
 /// Hidden workspace directory created by `axiomledger init` in the project root.
@@ -124,6 +128,12 @@ pub struct InitOptions {
     pub propose_addr: String,
     pub tip_addr: String,
     pub force: bool,
+    /// Optional passphrase to encrypt `human.key` without an interactive TTY prompt (used by tests/automation).
+    pub human_passphrase: Option<String>,
+    /// Optional passphrase to encrypt `auditor.key` without an interactive TTY prompt (used by tests/automation).
+    pub auditor_passphrase: Option<String>,
+    /// Opt-in flag (CI/tests only) to write plaintext `human.key` and `auditor.key` instead of Argon2id-encrypted keys.
+    pub unsafe_plaintext_keys: bool,
 }
 
 /// Returns the default OS user-scoped directory for storing private keys outside the Git repo.
@@ -190,6 +200,14 @@ pub fn ensure_git_info_exclude(repo_dir: &Path) -> Result<(), CliError> {
 /// Private keys are stored outside the repository by default so agents working inside the repo
 /// cannot read or commit them. Existing key files are preserved unless `opts.force` is true.
 pub fn init_workspace(opts: &InitOptions) -> Result<LoadedConfig, CliError> {
+    init_workspace_with_prompt(opts, &mut prompt_passphrase_tty)
+}
+
+/// Initializes `.axiomledger/` using a custom passphrase prompter (used by interactive TTY and tests).
+pub fn init_workspace_with_prompt(
+    opts: &InitOptions,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+) -> Result<LoadedConfig, CliError> {
     let ws_dir = opts.root_dir.join(WORKSPACE_DIR_NAME);
     let keys_dir = opts
         .keys_dir
@@ -204,10 +222,38 @@ pub fn init_workspace(opts: &InitOptions) -> Result<LoadedConfig, CliError> {
     let oracle_key_path = keys_dir.join("oracle.key");
     let coordinator_key_path = keys_dir.join("coordinator.key");
 
-    let human_pub = ensure_role_key(KeyRole::Human, &human_key_path, opts.force)?;
-    let auditor_pub = ensure_role_key(KeyRole::Auditor, &auditor_key_path, opts.force)?;
-    let oracle_pub = ensure_role_key(KeyRole::Oracle, &oracle_key_path, opts.force)?;
-    let coordinator_pub = ensure_role_key(KeyRole::Coordinator, &coordinator_key_path, opts.force)?;
+    let human_pub = ensure_role_key(
+        KeyRole::Human,
+        &human_key_path,
+        opts.force,
+        opts.human_passphrase.as_deref(),
+        opts.unsafe_plaintext_keys,
+        prompt_fn,
+    )?;
+    let auditor_pub = ensure_role_key(
+        KeyRole::Auditor,
+        &auditor_key_path,
+        opts.force,
+        opts.auditor_passphrase.as_deref(),
+        opts.unsafe_plaintext_keys,
+        prompt_fn,
+    )?;
+    let oracle_pub = ensure_role_key(
+        KeyRole::Oracle,
+        &oracle_key_path,
+        opts.force,
+        None,
+        true,
+        prompt_fn,
+    )?;
+    let coordinator_pub = ensure_role_key(
+        KeyRole::Coordinator,
+        &coordinator_key_path,
+        opts.force,
+        None,
+        true,
+        prompt_fn,
+    )?;
 
     ensure_git_info_exclude(&opts.repo)?;
 
@@ -288,11 +334,48 @@ pub fn discover_config(
     Ok(None)
 }
 
-fn ensure_role_key(role: KeyRole, path: &Path, force: bool) -> Result<String, CliError> {
+fn ensure_role_key(
+    role: KeyRole,
+    path: &Path,
+    force: bool,
+    passphrase: Option<&str>,
+    allow_plaintext: bool,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+) -> Result<String, CliError> {
     if path.is_file() && !force {
+        if is_encrypted_key_file(path)? {
+            let owned_pass;
+            let pass_ref = match passphrase {
+                Some(p) => p,
+                None => {
+                    owned_pass = prompt_fn(&format!(
+                        "Unlock existing {} key ({}): ",
+                        role.as_str(),
+                        path.display()
+                    ))?;
+                    owned_pass.as_str()
+                }
+            };
+            let signing_key = load_signing_key_with_passphrase(path, Some(pass_ref))?;
+            return Ok(encode_hex(signing_key.verifying_key().as_bytes()));
+        }
         let signing_key = load_signing_key(path)?;
         return Ok(encode_hex(signing_key.verifying_key().as_bytes()));
     }
+
+    if matches!(role, KeyRole::Human | KeyRole::Auditor) && !allow_plaintext {
+        let owned_pass;
+        let pass_ref = match passphrase {
+            Some(p) => p,
+            None => {
+                owned_pass = prompt_new_passphrase_with(role.as_str(), prompt_fn)?;
+                owned_pass.as_str()
+            }
+        };
+        let generated = generate_encrypted_keypair_file(role, path, pass_ref)?;
+        return Ok(encode_hex(&generated.pubkey));
+    }
+
     let generated = generate_keypair_file(role, path)?;
     Ok(encode_hex(&generated.pubkey))
 }
