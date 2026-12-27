@@ -16,6 +16,14 @@ from Block 0. A single release binary (`axiomledger`) supervises three isolated
 OS processes (`ledgerd`, `oracle`, `swarm`) with identical commands on Linux
 and Windows.
 
+### AxiomLedger Repositories (Open-Core Split)
+
+| Repository | Purpose |
+| :--- | :--- |
+| **`oakplume/axiumledger`** *(This Repo — Local / Core)* | Open-source Rust workspace, single `axiomledger` binary (`ledgerd`, `oracle`, `swarm`, CLI), encrypted local key custody, and core docs. |
+| **`oakplume/axiumledger-server`** *(Self-Hosted Enterprise)* | Hardened container image, Kubernetes `StatefulSet`, Helm chart, AWS/GCP/Azure customer-VPC Terraform, and mTLS/OIDC/KMS/WORM configs. |
+| **`oakplume/axiumledger-cloud`** *(Managed SaaS)* | Public signup website (Local / Cloud / Server), GCP Well-Architected multi-tenant control plane, and automated GCP tenant provisioner. |
+
 ---
 
 ## 1. Install the `axiomledger` executable
