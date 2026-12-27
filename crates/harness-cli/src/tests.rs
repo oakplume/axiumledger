@@ -1755,6 +1755,40 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
             additional_auditor_pubkeys: vec![[0x33; 32]],
             protected_paths: vec!["auth/".to_string()],
         },
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
     ] {
         let blk = sign_block(&human_key, 1, GENESIS_PREV_HASH, now_ns(), tx).expect("sign");
         assert!(!format_tip_block(&blk).is_empty());

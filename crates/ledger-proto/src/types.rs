@@ -54,6 +54,54 @@ pub enum BoardPostKind {
     Escalation,
 }
 
+/// Six Google Cloud Professional Agentic Architect (PAA) production agent profiles (ADR-0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentProfile {
+    ConversationalExternal,
+    EnterpriseAutomation,
+    CodingEngineering,
+    AutonomousReasoning,
+    DeterministicOrchestrator,
+    SpecialistPeer,
+}
+
+/// Human-in-the-loop approval policy bound to a spawned agent profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalPolicy {
+    None,
+    RiskTiered,
+    HitlStep,
+    FiveGateCoding,
+}
+
+/// Immutable spawn-time capability contract registered on the ledger before an agent acts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnPolicyManifest {
+    pub agent_pubkey: PubKey32,
+    pub profile: AgentProfile,
+    pub approval_policy: ApprovalPolicy,
+    pub allowed_tools: Vec<String>,
+    pub read_only: bool,
+    pub max_steps: u32,
+}
+
+/// Category of an out-of-band proposal submitted by a Context/Proposal agent for human decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalKind {
+    IntentDraft,
+    BlueprintDraft,
+    DagDraft,
+    AgentPolicy,
+    HitlAction,
+}
+
+/// Human or auditor decision on a pending proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProposalDecision {
+    Approved,
+    Rejected,
+}
+
 /// Transaction payload carried inside a signed [`Block`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Tx {
@@ -141,6 +189,38 @@ pub enum Tx {
         required_auditor_approvals: u8,
         additional_auditor_pubkeys: Vec<PubKey32>,
         protected_paths: Vec<String>,
+    },
+    /// Human/Coordinator-signed spawn-time PAA profile registration (ADR-0001 Gate 0).
+    AgentProfileRegistered {
+        manifest: SpawnPolicyManifest,
+    },
+    /// Proposal submitted by a Context/Proposal agent or human for out-of-band human sign-off.
+    ProposalSubmitted {
+        proposal_id: String,
+        kind: ProposalKind,
+        summary: String,
+        payload_hash: Hash32,
+    },
+    /// Out-of-band Human or Auditor decision on a pending proposal (non-self-approvable by agents).
+    ProposalDecided {
+        proposal_id: String,
+        decision: ProposalDecision,
+        note_hash: Hash32,
+    },
+    /// Tamper-evident action telemetry recorded for any of the 6 PAA agent profiles.
+    ActionAudit {
+        profile: AgentProfile,
+        action: String,
+        context_hash: Hash32,
+        input_hash: Hash32,
+        output_hash: Hash32,
+    },
+    /// Hard-blocked policy violation (e.g., prompt injection or disallowed tool call) logged by Gateway/Oracle/Human.
+    PolicyDenied {
+        profile: AgentProfile,
+        action: String,
+        reason: String,
+        input_hash: Hash32,
     },
 }
 

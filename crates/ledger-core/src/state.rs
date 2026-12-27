@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use ledger_proto::{
-    AgentRole, AgentUuid, BoardPostKind, FileHash, Hash32, PubKey32, TaskId, GENESIS_PREV_HASH,
+    AgentProfile, AgentRole, AgentUuid, BoardPostKind, FileHash, Hash32, ProposalDecision,
+    ProposalKind, PubKey32, SpawnPolicyManifest, TaskId, GENESIS_PREV_HASH,
 };
 
 /// Maximum permitted duration for a single task lock lease (1 hour in nanoseconds).
@@ -68,6 +69,54 @@ pub struct RegisteredAgent {
     pub model_tier: String,
 }
 
+/// Lifecycle status of an out-of-band human approval proposal (ADR-0001).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalStatus {
+    Pending,
+    Approved,
+    Rejected,
+}
+
+/// Proposal record tracked deterministically on [`LedgerState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposalRecord {
+    pub proposal_id: String,
+    pub kind: ProposalKind,
+    pub summary: String,
+    pub payload_hash: Hash32,
+    pub proposer_pubkey: PubKey32,
+    pub proposer_uuid: AgentUuid,
+    pub submitted_height: u64,
+    pub status: ProposalStatus,
+    pub decided_by: Option<PubKey32>,
+    pub decision_note_hash: Option<Hash32>,
+}
+
+/// Append-only action telemetry entry for any of the 6 PAA agent profiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionAuditEntry {
+    pub height: u64,
+    pub timestamp_ns: i64,
+    pub signer_uuid: AgentUuid,
+    pub profile: AgentProfile,
+    pub action: String,
+    pub context_hash: Hash32,
+    pub input_hash: Hash32,
+    pub output_hash: Hash32,
+}
+
+/// Append-only security alert entry recording a blocked policy violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyDenialEntry {
+    pub height: u64,
+    pub timestamp_ns: i64,
+    pub signer_uuid: AgentUuid,
+    pub profile: AgentProfile,
+    pub action: String,
+    pub reason: String,
+    pub input_hash: Hash32,
+}
+
 /// Complete deterministic state derived by replaying blocks from height 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerState {
@@ -93,6 +142,10 @@ pub struct LedgerState {
     pub protected_paths: Vec<String>,
     pub work_verified_signers: Vec<PubKey32>,
     pub candidate_submitter_pubkeys: Vec<PubKey32>,
+    pub agent_profiles: BTreeMap<AgentUuid, SpawnPolicyManifest>,
+    pub proposals: BTreeMap<String, ProposalRecord>,
+    pub action_audits: Vec<ActionAuditEntry>,
+    pub policy_denials: Vec<PolicyDenialEntry>,
 }
 
 impl LedgerState {
@@ -121,7 +174,19 @@ impl LedgerState {
             protected_paths: Vec::new(),
             work_verified_signers: Vec::new(),
             candidate_submitter_pubkeys: Vec::new(),
+            agent_profiles: BTreeMap::new(),
+            proposals: BTreeMap::new(),
+            action_audits: Vec::new(),
+            policy_denials: Vec::new(),
         }
+    }
+
+    /// Returns all pending proposals awaiting out-of-band human or auditor sign-off.
+    pub fn pending_proposals(&self) -> Vec<&ProposalRecord> {
+        self.proposals
+            .values()
+            .filter(|proposal| proposal.status == ProposalStatus::Pending)
+            .collect()
     }
 
     /// Returns all tasks currently eligible to be claimed via `LockClaim`.
@@ -205,4 +270,28 @@ pub enum RejectReason {
     InvalidOrgPolicy(String),
     #[error("cannot amend task while locked or pending verification: {0}")]
     CannotAmendLockedTask(TaskId),
+    #[error("invalid spawn policy manifest: {0}")]
+    InvalidPolicyManifest(String),
+    #[error("duplicate proposal id: {0}")]
+    DuplicateProposal(String),
+    #[error("unknown proposal id: {0}")]
+    UnknownProposal(String),
+    #[error("proposal {0} has already been decided")]
+    ProposalAlreadyDecided(String),
+    #[error("agent profile mismatch: registered {expected:?}, claimed {actual:?}")]
+    ProfileMismatch {
+        expected: AgentProfile,
+        actual: AgentProfile,
+    },
+    #[error("signer has no registered spawn policy profile")]
+    UnregisteredAgentProfile,
+}
+
+impl From<ProposalDecision> for ProposalStatus {
+    fn from(decision: ProposalDecision) -> Self {
+        match decision {
+            ProposalDecision::Approved => Self::Approved,
+            ProposalDecision::Rejected => Self::Rejected,
+        }
+    }
 }

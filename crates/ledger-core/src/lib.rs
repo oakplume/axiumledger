@@ -11,8 +11,8 @@ use ledger_proto::{
 };
 
 pub use state::{
-    BoardEntry, LedgerState, RegisteredAgent, RejectReason, TaskState, TaskStatus, WorkflowPhase,
-    MAX_LEASE_DURATION_NS,
+    ActionAuditEntry, BoardEntry, LedgerState, PolicyDenialEntry, ProposalRecord, ProposalStatus,
+    RegisteredAgent, RejectReason, TaskState, TaskStatus, WorkflowPhase, MAX_LEASE_DURATION_NS,
 };
 
 use dag::{build_initial_dag, plan_task_split, plan_work_reopen, recompute_ready_statuses};
@@ -559,6 +559,140 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             state.required_auditor_approvals = *required_auditor_approvals;
             state.additional_auditor_pubkeys = additional_auditor_pubkeys.clone();
             state.protected_paths = protected_paths.clone();
+        }
+
+        Tx::AgentProfileRegistered { manifest } => {
+            require_coordinator_or_human(signer, state)?;
+            if manifest.max_steps == 0 {
+                return Err(RejectReason::InvalidPolicyManifest(
+                    "max_steps must be greater than 0".to_string(),
+                ));
+            }
+            let uuid = agent_uuid_from_pubkey(&manifest.agent_pubkey);
+            state.agent_profiles.insert(uuid, manifest.clone());
+        }
+
+        Tx::ProposalSubmitted {
+            proposal_id,
+            kind,
+            summary,
+            payload_hash,
+        } => {
+            let trimmed_id = proposal_id.trim();
+            if trimmed_id.is_empty() || summary.trim().is_empty() {
+                return Err(RejectReason::InvalidPolicyManifest(
+                    "proposal_id and summary must not be empty".to_string(),
+                ));
+            }
+            if state.proposals.contains_key(trimmed_id) {
+                return Err(RejectReason::DuplicateProposal(trimmed_id.to_string()));
+            }
+            let signer_uuid = block.header.signer_uuid;
+            let authorized_proposer = signer == state.human_root_pubkey
+                || state.coordinator_pubkey == Some(signer)
+                || state.agent_profiles.contains_key(&signer_uuid);
+            if !authorized_proposer {
+                return Err(RejectReason::UnregisteredAgentProfile);
+            }
+            state.proposals.insert(
+                trimmed_id.to_string(),
+                ProposalRecord {
+                    proposal_id: trimmed_id.to_string(),
+                    kind: *kind,
+                    summary: summary.clone(),
+                    payload_hash: *payload_hash,
+                    proposer_pubkey: signer,
+                    proposer_uuid: signer_uuid,
+                    submitted_height: block.header.height,
+                    status: ProposalStatus::Pending,
+                    decided_by: None,
+                    decision_note_hash: None,
+                },
+            );
+        }
+
+        Tx::ProposalDecided {
+            proposal_id,
+            decision,
+            note_hash,
+        } => {
+            let is_human_or_auditor = signer == state.human_root_pubkey
+                || require_authorized_auditor(signer, state).is_ok();
+            if !is_human_or_auditor {
+                return Err(RejectReason::UnauthorizedSigner);
+            }
+            let proposal = state
+                .proposals
+                .get_mut(proposal_id)
+                .ok_or_else(|| RejectReason::UnknownProposal(proposal_id.clone()))?;
+            if proposal.status != ProposalStatus::Pending {
+                return Err(RejectReason::ProposalAlreadyDecided(proposal_id.clone()));
+            }
+            if proposal.proposer_pubkey == signer && signer != state.human_root_pubkey {
+                return Err(RejectReason::SeparationOfDutiesViolation);
+            }
+            proposal.status = (*decision).into();
+            proposal.decided_by = Some(signer);
+            proposal.decision_note_hash = Some(*note_hash);
+        }
+
+        Tx::ActionAudit {
+            profile,
+            action,
+            context_hash,
+            input_hash,
+            output_hash,
+        } => {
+            if action.trim().is_empty() {
+                return Err(RejectReason::InvalidPolicyManifest(
+                    "action must not be empty".to_string(),
+                ));
+            }
+            let signer_uuid = block.header.signer_uuid;
+            if let Some(manifest) = state.agent_profiles.get(&signer_uuid) {
+                if manifest.profile != *profile {
+                    return Err(RejectReason::ProfileMismatch {
+                        expected: manifest.profile,
+                        actual: *profile,
+                    });
+                }
+            } else if signer != state.human_root_pubkey && state.coordinator_pubkey != Some(signer)
+            {
+                return Err(RejectReason::UnregisteredAgentProfile);
+            }
+            state.action_audits.push(ActionAuditEntry {
+                height: block.header.height,
+                timestamp_ns: block.header.timestamp_ns,
+                signer_uuid,
+                profile: *profile,
+                action: action.clone(),
+                context_hash: *context_hash,
+                input_hash: *input_hash,
+                output_hash: *output_hash,
+            });
+        }
+
+        Tx::PolicyDenied {
+            profile,
+            action,
+            reason,
+            input_hash,
+        } => {
+            let authorized = signer == state.human_root_pubkey
+                || state.coordinator_pubkey == Some(signer)
+                || state.oracle_pubkey == Some(signer);
+            if !authorized {
+                return Err(RejectReason::UnauthorizedSigner);
+            }
+            state.policy_denials.push(PolicyDenialEntry {
+                height: block.header.height,
+                timestamp_ns: block.header.timestamp_ns,
+                signer_uuid: block.header.signer_uuid,
+                profile: *profile,
+                action: action.clone(),
+                reason: reason.clone(),
+                input_hash: *input_hash,
+            });
         }
     }
 

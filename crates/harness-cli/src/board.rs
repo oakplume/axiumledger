@@ -233,6 +233,27 @@ fn summarize_tx(tx: &Tx) -> String {
             "OrgPolicySet(required={required_auditor_approvals}, extra_auditors={})",
             additional_auditor_pubkeys.len()
         ),
+        Tx::AgentProfileRegistered { manifest } => format!(
+            "AgentProfileRegistered(profile={:?}, read_only={})",
+            manifest.profile, manifest.read_only
+        ),
+        Tx::ProposalSubmitted {
+            proposal_id, kind, ..
+        } => format!("ProposalSubmitted(id={proposal_id}, kind={kind:?})"),
+        Tx::ProposalDecided {
+            proposal_id,
+            decision,
+            ..
+        } => format!("ProposalDecided(id={proposal_id}, decision={decision:?})"),
+        Tx::ActionAudit {
+            profile, action, ..
+        } => format!("ActionAudit(profile={profile:?}, action={action})"),
+        Tx::PolicyDenied {
+            profile,
+            action,
+            reason,
+            ..
+        } => format!("PolicyDenied(profile={profile:?}, action={action}, reason={reason})"),
     }
 }
 

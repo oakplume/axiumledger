@@ -2235,3 +2235,282 @@ fn recovery_amendments_sod_and_m_of_n_auditor_policy() {
     );
     assert_eq!(done_dag.phase, WorkflowPhase::AwaitingExternalVerification);
 }
+
+#[test]
+fn paa_agent_profiles_proposals_and_action_audit_enforce_adr0001_invariants() {
+    use crate::ProposalStatus;
+    use ledger_proto::{
+        AgentProfile, ApprovalPolicy, ProposalDecision, ProposalKind, SpawnPolicyManifest,
+    };
+
+    let keys = TestKeys::new();
+    let mut state = LedgerState::new(keys.human.verifying_key().to_bytes());
+    let proposal_agent = SigningKey::from_bytes(&[0x91; 32]);
+    let unregistered_agent = SigningKey::from_bytes(&[0x92; 32]);
+
+    // Gate 0: Unregistered agent cannot submit proposals or action audits.
+    let unreg_prop = make_block(
+        &state,
+        &unregistered_agent,
+        10,
+        Tx::ProposalSubmitted {
+            proposal_id: "p-unreg".to_string(),
+            kind: ProposalKind::IntentDraft,
+            summary: "unauthorized draft".to_string(),
+            payload_hash: hash(0x10),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &unreg_prop),
+        RejectReason::UnregisteredAgentProfile
+    );
+    let unreg_audit = make_block(
+        &state,
+        &unregistered_agent,
+        11,
+        Tx::ActionAudit {
+            profile: AgentProfile::AutonomousReasoning,
+            action: "mcp:query".to_string(),
+            context_hash: hash(1),
+            input_hash: hash(2),
+            output_hash: hash(3),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &unreg_audit),
+        RejectReason::UnregisteredAgentProfile
+    );
+
+    // Invalid manifest (max_steps == 0) is rejected.
+    let bad_manifest = make_block(
+        &state,
+        &keys.human,
+        12,
+        Tx::AgentProfileRegistered {
+            manifest: SpawnPolicyManifest {
+                agent_pubkey: proposal_agent.verifying_key().to_bytes(),
+                profile: AgentProfile::EnterpriseAutomation,
+                approval_policy: ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["read_ledger".to_string()],
+                read_only: true,
+                max_steps: 0,
+            },
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut state, &bad_manifest),
+        RejectReason::InvalidPolicyManifest(_)
+    ));
+
+    // Human registers Context/Proposal Agent at Gate 0 (Uninitialized phase!).
+    apply_ok(
+        &mut state,
+        &keys.human,
+        20,
+        Tx::AgentProfileRegistered {
+            manifest: SpawnPolicyManifest {
+                agent_pubkey: proposal_agent.verifying_key().to_bytes(),
+                profile: AgentProfile::EnterpriseAutomation,
+                approval_policy: ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["read_ledger".to_string(), "propose_intent".to_string()],
+                read_only: true,
+                max_steps: 25,
+            },
+        },
+    );
+    assert_eq!(state.agent_profiles.len(), 1);
+
+    // Empty proposal_id or summary is rejected.
+    let empty_prop = make_block(
+        &state,
+        &proposal_agent,
+        25,
+        Tx::ProposalSubmitted {
+            proposal_id: "   ".to_string(),
+            kind: ProposalKind::IntentDraft,
+            summary: "bad".to_string(),
+            payload_hash: hash(0x11),
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut state, &empty_prop),
+        RejectReason::InvalidPolicyManifest(_)
+    ));
+
+    // Proposal Agent submits a Gate 0 IntentDraft proposal.
+    apply_ok(
+        &mut state,
+        &proposal_agent,
+        30,
+        Tx::ProposalSubmitted {
+            proposal_id: "prop-intent-1".to_string(),
+            kind: ProposalKind::IntentDraft,
+            summary: "Draft v0.8 intent".to_string(),
+            payload_hash: hash(0x12),
+        },
+    );
+    assert_eq!(state.pending_proposals().len(), 1);
+
+    // Duplicate proposal_id is rejected.
+    let dup_prop = make_block(
+        &state,
+        &proposal_agent,
+        31,
+        Tx::ProposalSubmitted {
+            proposal_id: "prop-intent-1".to_string(),
+            kind: ProposalKind::IntentDraft,
+            summary: "duplicate".to_string(),
+            payload_hash: hash(0x12),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &dup_prop),
+        RejectReason::DuplicateProposal("prop-intent-1".to_string())
+    );
+
+    // CRITICAL ADR-0001 INVARIANT: Proposal Agent CANNOT approve its own proposal!
+    let self_approve = make_block(
+        &state,
+        &proposal_agent,
+        32,
+        Tx::ProposalDecided {
+            proposal_id: "prop-intent-1".to_string(),
+            decision: ProposalDecision::Approved,
+            note_hash: hash(0x13),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &self_approve),
+        RejectReason::UnauthorizedSigner
+    );
+
+    // Unknown proposal is rejected.
+    let unknown_decide = make_block(
+        &state,
+        &keys.human,
+        33,
+        Tx::ProposalDecided {
+            proposal_id: "prop-missing".to_string(),
+            decision: ProposalDecision::Rejected,
+            note_hash: hash(0x14),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &unknown_decide),
+        RejectReason::UnknownProposal("prop-missing".to_string())
+    );
+
+    // Human approves out-of-band; second decision is rejected as ProposalAlreadyDecided.
+    apply_ok(
+        &mut state,
+        &keys.human,
+        35,
+        Tx::ProposalDecided {
+            proposal_id: "prop-intent-1".to_string(),
+            decision: ProposalDecision::Approved,
+            note_hash: hash(0x15),
+        },
+    );
+    assert!(state.pending_proposals().is_empty());
+    assert_eq!(
+        state.proposals["prop-intent-1"].status,
+        ProposalStatus::Approved
+    );
+    let double_decide = make_block(
+        &state,
+        &keys.human,
+        36,
+        Tx::ProposalDecided {
+            proposal_id: "prop-intent-1".to_string(),
+            decision: ProposalDecision::Rejected,
+            note_hash: hash(0x16),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &double_decide),
+        RejectReason::ProposalAlreadyDecided("prop-intent-1".to_string())
+    );
+
+    // Proposal Agent logs ActionAudit with matching profile; mismatched profile & empty action rejected.
+    let empty_action = make_block(
+        &state,
+        &proposal_agent,
+        37,
+        Tx::ActionAudit {
+            profile: AgentProfile::EnterpriseAutomation,
+            action: " ".to_string(),
+            context_hash: hash(1),
+            input_hash: hash(2),
+            output_hash: hash(3),
+        },
+    );
+    assert!(matches!(
+        assert_rejected_atomically(&mut state, &empty_action),
+        RejectReason::InvalidPolicyManifest(_)
+    ));
+    let wrong_profile = make_block(
+        &state,
+        &proposal_agent,
+        38,
+        Tx::ActionAudit {
+            profile: AgentProfile::CodingEngineering,
+            action: "write_code".to_string(),
+            context_hash: hash(1),
+            input_hash: hash(2),
+            output_hash: hash(3),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &wrong_profile),
+        RejectReason::ProfileMismatch {
+            expected: AgentProfile::EnterpriseAutomation,
+            actual: AgentProfile::CodingEngineering,
+        }
+    );
+    apply_ok(
+        &mut state,
+        &proposal_agent,
+        40,
+        Tx::ActionAudit {
+            profile: AgentProfile::EnterpriseAutomation,
+            action: "query_ledger".to_string(),
+            context_hash: hash(0x21),
+            input_hash: hash(0x22),
+            output_hash: hash(0x23),
+        },
+    );
+    assert_eq!(state.action_audits.len(), 1);
+
+    // PolicyDenied rejects unauthorized signer and records blocked attacks from Human/Coordinator/Oracle.
+    let unauth_deny = make_block(
+        &state,
+        &proposal_agent,
+        41,
+        Tx::PolicyDenied {
+            profile: AgentProfile::ConversationalExternal,
+            action: "dump_db".to_string(),
+            reason: "disallowed".to_string(),
+            input_hash: hash(0x31),
+        },
+    );
+    assert_eq!(
+        assert_rejected_atomically(&mut state, &unauth_deny),
+        RejectReason::UnauthorizedSigner
+    );
+    apply_ok(
+        &mut state,
+        &keys.human,
+        42,
+        Tx::PolicyDenied {
+            profile: AgentProfile::ConversationalExternal,
+            action: "dump_db".to_string(),
+            reason: "prompt injection blocked".to_string(),
+            input_hash: hash(0x32),
+        },
+    );
+    assert_eq!(state.policy_denials.len(), 1);
+    assert_eq!(
+        ProposalStatus::from(ProposalDecision::Rejected),
+        ProposalStatus::Rejected
+    );
+}

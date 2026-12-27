@@ -41,6 +41,11 @@ pub fn tx_kind_name(tx: &Tx) -> &'static str {
         Tx::BlueprintRevisionRequested { .. } => "BlueprintRevisionRequested",
         Tx::DagAmended { .. } => "DagAmended",
         Tx::OrgPolicySet { .. } => "OrgPolicySet",
+        Tx::AgentProfileRegistered { .. } => "AgentProfileRegistered",
+        Tx::ProposalSubmitted { .. } => "ProposalSubmitted",
+        Tx::ProposalDecided { .. } => "ProposalDecided",
+        Tx::ActionAudit { .. } => "ActionAudit",
+        Tx::PolicyDenied { .. } => "PolicyDenied",
     }
 }
 
@@ -136,6 +141,30 @@ pub fn tx_summary(tx: &Tx) -> String {
             "Org policy set required_auditors={required_auditor_approvals} protected_paths={}",
             protected_paths.len()
         ),
+        Tx::AgentProfileRegistered { manifest } => format!(
+            "Agent profile registered profile={:?} read_only={} policy={:?}",
+            manifest.profile, manifest.read_only, manifest.approval_policy
+        ),
+        Tx::ProposalSubmitted {
+            proposal_id,
+            kind,
+            summary,
+            ..
+        } => format!("Proposal submitted id={proposal_id} kind={kind:?} summary={summary}"),
+        Tx::ProposalDecided {
+            proposal_id,
+            decision,
+            ..
+        } => format!("Proposal decided id={proposal_id} decision={decision:?}"),
+        Tx::ActionAudit {
+            profile, action, ..
+        } => format!("Action audit profile={profile:?} action={action}"),
+        Tx::PolicyDenied {
+            profile,
+            action,
+            reason,
+            ..
+        } => format!("Policy denied profile={profile:?} action={action} reason={reason}"),
     }
 }
 

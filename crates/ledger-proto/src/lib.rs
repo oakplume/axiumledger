@@ -18,8 +18,9 @@ pub use crypto::{
 pub use error::ProtoError;
 pub use framing::{FrameReader, FrameWriter, RecoveryReport};
 pub use types::{
-    AgentRole, AgentUuid, Block, BlockHeader, BoardPostKind, FileHash, Hash32, PubKey32,
-    Signature64, TaskId, TaskNode, Tx, VersionedBlock, GENESIS_PREV_HASH,
+    AgentProfile, AgentRole, AgentUuid, ApprovalPolicy, Block, BlockHeader, BoardPostKind,
+    FileHash, Hash32, ProposalDecision, ProposalKind, PubKey32, Signature64, SpawnPolicyManifest,
+    TaskId, TaskNode, Tx, VersionedBlock, GENESIS_PREV_HASH,
 };
 
 #[cfg(test)]
@@ -179,6 +180,40 @@ mod tests {
                 required_auditor_approvals: 2,
                 additional_auditor_pubkeys: vec![sample_hash(19)],
                 protected_paths: vec!["auth/".to_string()],
+            },
+            Tx::AgentProfileRegistered {
+                manifest: SpawnPolicyManifest {
+                    agent_pubkey: sample_hash(20),
+                    profile: AgentProfile::EnterpriseAutomation,
+                    approval_policy: ApprovalPolicy::HitlStep,
+                    allowed_tools: vec!["query_ledger".to_string()],
+                    read_only: true,
+                    max_steps: 10,
+                },
+            },
+            Tx::ProposalSubmitted {
+                proposal_id: "prop-1".to_string(),
+                kind: ProposalKind::IntentDraft,
+                summary: "Draft intent for v0.8".to_string(),
+                payload_hash: sample_hash(21),
+            },
+            Tx::ProposalDecided {
+                proposal_id: "prop-1".to_string(),
+                decision: ProposalDecision::Approved,
+                note_hash: sample_hash(22),
+            },
+            Tx::ActionAudit {
+                profile: AgentProfile::ConversationalExternal,
+                action: "get_order_status".to_string(),
+                context_hash: sample_hash(23),
+                input_hash: sample_hash(24),
+                output_hash: sample_hash(25),
+            },
+            Tx::PolicyDenied {
+                profile: AgentProfile::ConversationalExternal,
+                action: "export_customers".to_string(),
+                reason: "disallowed tool".to_string(),
+                input_hash: sample_hash(26),
             },
         ]
     }

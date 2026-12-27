@@ -1134,6 +1134,47 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
     );
 
     server.shutdown().expect("shutdown");
+
+    // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.
+    for tx in [
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
+    ] {
+        assert!(!crate::query::tx_kind_name(&tx).is_empty());
+        assert!(!crate::query::tx_summary(&tx).is_empty());
+    }
 }
 
 #[test]
@@ -1310,6 +1351,47 @@ fn blob_store_put_get_idempotency_missing_and_tampered_detection() {
     );
 
     server.shutdown().expect("shutdown");
+
+    // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.
+    for tx in [
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
+    ] {
+        assert!(!crate::query::tx_kind_name(&tx).is_empty());
+        assert!(!crate::query::tx_summary(&tx).is_empty());
+    }
 }
 
 #[test]
@@ -1387,6 +1469,47 @@ fn clock_skew_bounds_reject_out_of_window_blocks_and_accept_current_time() {
     ));
 
     server.shutdown().expect("shutdown");
+
+    // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.
+    for tx in [
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
+    ] {
+        assert!(!crate::query::tx_kind_name(&tx).is_empty());
+        assert!(!crate::query::tx_summary(&tx).is_empty());
+    }
 }
 
 #[test]
@@ -1815,6 +1938,47 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
     );
 
     server.shutdown().expect("shutdown");
+
+    // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.
+    for tx in [
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
+    ] {
+        assert!(!crate::query::tx_kind_name(&tx).is_empty());
+        assert!(!crate::query::tx_summary(&tx).is_empty());
+    }
 }
 
 #[test]
@@ -2727,4 +2891,45 @@ fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
     assert!(sse_text.contains("data: {\"height\":99}"));
 
     server.shutdown().expect("shutdown");
+
+    // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.
+    for tx in [
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: [0x44; 32],
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+        Tx::ProposalSubmitted {
+            proposal_id: "p-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "draft".to_string(),
+            payload_hash: [0x45; 32],
+        },
+        Tx::ProposalDecided {
+            proposal_id: "p-1".to_string(),
+            decision: ledger_proto::ProposalDecision::Approved,
+            note_hash: [0x46; 32],
+        },
+        Tx::ActionAudit {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "get_order".to_string(),
+            context_hash: [0x47; 32],
+            input_hash: [0x48; 32],
+            output_hash: [0x49; 32],
+        },
+        Tx::PolicyDenied {
+            profile: ledger_proto::AgentProfile::ConversationalExternal,
+            action: "export_db".to_string(),
+            reason: "blocked".to_string(),
+            input_hash: [0x4a; 32],
+        },
+    ] {
+        assert!(!crate::query::tx_kind_name(&tx).is_empty());
+        assert!(!crate::query::tx_summary(&tx).is_empty());
+    }
 }
