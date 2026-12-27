@@ -8,6 +8,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use ledger_proto::{agent_uuid_from_pubkey, AgentUuid, PubKey32, SigningKey};
+use zeroize::Zeroizing;
 
 use crate::{CliError, KeyRole};
 
@@ -16,6 +17,7 @@ const ENCRYPTED_KEY_PREFIX: &str = "AXIOMLEDGER-ENC-KEY-V1:";
 const KEY_AEAD_AAD: &[u8] = b"axiomledger-key-v1";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
+const MIN_PASSPHRASE_LEN: usize = 12;
 
 /// Public identity metadata produced when generating a new Ed25519 keypair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +99,10 @@ pub fn is_encrypted_key_file(path: &Path) -> Result<bool, CliError> {
     Ok(is_encrypted_key_content(&contents))
 }
 
-fn derive_key_from_passphrase(passphrase: &str, salt: &[u8]) -> Result<[u8; 32], CliError> {
+fn derive_key_from_passphrase(
+    passphrase: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, CliError> {
     if passphrase.is_empty() {
         return Err(CliError::InvalidArgument(
             "key encryption passphrase must not be empty".to_string(),
@@ -106,9 +111,9 @@ fn derive_key_from_passphrase(passphrase: &str, salt: &[u8]) -> Result<[u8; 32],
     let params = Params::new(19_456, 2, 1, Some(32))
         .map_err(|err| CliError::InvalidArgument(format!("argon2 params error: {err}")))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut key = [0u8; 32];
+    let mut key = Zeroizing::new([0u8; 32]);
     argon2
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|err| CliError::InvalidArgument(format!("argon2 key derivation failed: {err}")))?;
     Ok(key)
 }
@@ -121,7 +126,7 @@ pub fn encrypt_seed_with_passphrase(seed: &[u8; 32], passphrase: &str) -> Result
     getrandom::fill(&mut nonce_bytes).map_err(|err| CliError::Entropy(err.to_string()))?;
 
     let derived = derive_key_from_passphrase(passphrase, &salt)?;
-    let cipher = ChaCha20Poly1305::new((&derived).into());
+    let cipher = ChaCha20Poly1305::new((&*derived).into());
     let nonce = Nonce::from_slice(&nonce_bytes);
     let ciphertext = cipher
         .encrypt(
@@ -169,21 +174,23 @@ pub fn decrypt_seed_with_passphrase(
     }
 
     let derived = derive_key_from_passphrase(passphrase, &salt)?;
-    let cipher = ChaCha20Poly1305::new((&derived).into());
+    let cipher = ChaCha20Poly1305::new((&*derived).into());
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let plaintext = cipher
-        .decrypt(
-            nonce,
-            Payload {
-                msg: ciphertext.as_slice(),
-                aad: KEY_AEAD_AAD,
-            },
-        )
-        .map_err(|_| {
-            CliError::InvalidArgument(
-                "failed to decrypt key: incorrect passphrase or corrupted key file".to_string(),
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext.as_slice(),
+                    aad: KEY_AEAD_AAD,
+                },
             )
-        })?;
+            .map_err(|_| {
+                CliError::InvalidArgument(
+                    "failed to decrypt key: incorrect passphrase or corrupted key file".to_string(),
+                )
+            })?,
+    );
 
     if plaintext.len() != 32 {
         return Err(CliError::InvalidArgument(
@@ -210,12 +217,12 @@ pub fn prompt_new_passphrase_with(
     prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
 ) -> Result<String, CliError> {
     let first = prompt_fn(&format!(
-        "Enter new passphrase for {role_label} key (human approval required): "
+        "Enter new passphrase for {role_label} key (min {MIN_PASSPHRASE_LEN} chars, human approval required): "
     ))?;
-    if first.is_empty() {
-        return Err(CliError::InvalidArgument(
-            "passphrase must not be empty".to_string(),
-        ));
+    if first.chars().count() < MIN_PASSPHRASE_LEN {
+        return Err(CliError::InvalidArgument(format!(
+            "passphrase must be at least {MIN_PASSPHRASE_LEN} characters (OWASP ASVS V2.1.1)"
+        )));
     }
     let second = prompt_fn(&format!("Confirm passphrase for {role_label} key: "))?;
     if first != second {
@@ -233,10 +240,10 @@ pub fn prompt_new_passphrase_tty(role_label: &str) -> Result<String, CliError> {
 
 /// Generates a fresh Ed25519 keypair from OS entropy and writes the 32-byte hex seed to `out_path`.
 pub fn generate_keypair_file(role: KeyRole, out_path: &Path) -> Result<KeygenOutput, CliError> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|err| CliError::Entropy(err.to_string()))?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut()).map_err(|err| CliError::Entropy(err.to_string()))?;
 
-    write_key_file(out_path, &format!("{}\n", encode_hex(&seed)))?;
+    write_key_file(out_path, &format!("{}\n", encode_hex(&*seed)))?;
     Ok(keygen_output_from_seed(role, &seed))
 }
 
@@ -246,8 +253,8 @@ pub fn generate_encrypted_keypair_file(
     out_path: &Path,
     passphrase: &str,
 ) -> Result<KeygenOutput, CliError> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).map_err(|err| CliError::Entropy(err.to_string()))?;
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(seed.as_mut()).map_err(|err| CliError::Entropy(err.to_string()))?;
 
     let envelope = encrypt_seed_with_passphrase(&seed, passphrase)?;
     write_key_file(out_path, &envelope)?;
@@ -263,9 +270,9 @@ pub fn protect_plaintext_key_file(path: &Path, passphrase: &str) -> Result<PubKe
             path.display()
         )));
     }
-    let seed = decode_hex_32("signing_key", &contents)?;
+    let seed = Zeroizing::new(decode_hex_32("signing_key", &contents)?);
     let envelope = encrypt_seed_with_passphrase(&seed, passphrase)?;
-    fs::write(path, envelope)?;
+    write_key_file(path, &envelope)?;
     Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes())
 }
 
@@ -275,7 +282,24 @@ fn write_key_file(out_path: &Path, content: &str) -> Result<(), CliError> {
             fs::create_dir_all(parent)?;
         }
     }
-    fs::write(out_path, content)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(out_path)?;
+        file.write_all(content.as_bytes())?;
+        fs::set_permissions(out_path, fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(out_path, content)?;
+    }
     Ok(())
 }
 
@@ -292,8 +316,8 @@ fn keygen_output_from_seed(role: KeyRole, seed: &[u8; 32]) -> KeygenOutput {
 
 /// Loads an Ed25519 [`SigningKey`] from a plaintext 32-byte hex seed file.
 pub fn load_signing_key(path: &Path) -> Result<SigningKey, CliError> {
-    let contents = fs::read_to_string(path)?;
-    let seed = decode_hex_32("signing_key", &contents)?;
+    let contents = Zeroizing::new(fs::read_to_string(path)?);
+    let seed = Zeroizing::new(decode_hex_32("signing_key", &contents)?);
     Ok(SigningKey::from_bytes(&seed))
 }
 
@@ -302,7 +326,7 @@ pub fn load_signing_key_with_passphrase(
     path: &Path,
     passphrase: Option<&str>,
 ) -> Result<SigningKey, CliError> {
-    let contents = fs::read_to_string(path)?;
+    let contents = Zeroizing::new(fs::read_to_string(path)?);
     if is_encrypted_key_content(&contents) {
         let pass = passphrase.ok_or_else(|| {
             CliError::InvalidArgument(format!(
@@ -310,10 +334,10 @@ pub fn load_signing_key_with_passphrase(
                 path.display()
             ))
         })?;
-        let seed = decrypt_seed_with_passphrase(&contents, pass)?;
+        let seed = Zeroizing::new(decrypt_seed_with_passphrase(&contents, pass)?);
         Ok(SigningKey::from_bytes(&seed))
     } else {
-        let seed = decode_hex_32("signing_key", &contents)?;
+        let seed = Zeroizing::new(decode_hex_32("signing_key", &contents)?);
         Ok(SigningKey::from_bytes(&seed))
     }
 }
@@ -325,14 +349,14 @@ pub fn load_signing_key_for_role_with(
     allow_plaintext_human: bool,
     prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
 ) -> Result<SigningKey, CliError> {
-    let contents = fs::read_to_string(path)?;
+    let contents = Zeroizing::new(fs::read_to_string(path)?);
     if is_encrypted_key_content(&contents) {
-        let pass = prompt_fn(&format!(
+        let pass = Zeroizing::new(prompt_fn(&format!(
             "Unlock {} signing key ({}): ",
             role.as_str(),
             path.display()
-        ))?;
-        let seed = decrypt_seed_with_passphrase(&contents, &pass)?;
+        ))?);
+        let seed = Zeroizing::new(decrypt_seed_with_passphrase(&contents, &pass)?);
         return Ok(SigningKey::from_bytes(&seed));
     }
 
@@ -345,7 +369,7 @@ pub fn load_signing_key_for_role_with(
         )));
     }
 
-    let seed = decode_hex_32("signing_key", &contents)?;
+    let seed = Zeroizing::new(decode_hex_32("signing_key", &contents)?);
     Ok(SigningKey::from_bytes(&seed))
 }
 

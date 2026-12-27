@@ -37,10 +37,19 @@ impl TempCheckout {
         let pid = std::process::id();
         let checkout_dir = std::env::temp_dir().join(format!("verus-oracle-checkout-{pid}-{seq}"));
 
+        let null_hooks = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        let hooks_cfg = format!("core.hooksPath={null_hooks}");
+
         let clone_output = run_git_cmd(
             Command::new("git")
                 .arg("-c")
                 .arg("core.autocrlf=false")
+                .arg("-c")
+                .arg(&hooks_cfg)
+                .arg("-c")
+                .arg("core.symlinks=false")
+                .arg("-c")
+                .arg("core.fsmonitor=false")
                 .arg("clone")
                 .arg("--no-hardlinks")
                 .arg("--no-checkout")
@@ -66,6 +75,12 @@ impl TempCheckout {
                 .arg(&checkout.path)
                 .arg("-c")
                 .arg("core.autocrlf=false")
+                .arg("-c")
+                .arg(&hooks_cfg)
+                .arg("-c")
+                .arg("core.symlinks=false")
+                .arg("-c")
+                .arg("core.fsmonitor=false")
                 .arg("checkout")
                 .arg("--detach")
                 .arg(trimmed),

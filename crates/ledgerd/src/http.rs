@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -27,9 +27,14 @@ use crate::server::{current_unix_time_ns, SequencerEngine};
 
 const CONTROL_PLANE_HTML: &str = include_str!("ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const MAX_SSE_SUBSCRIBERS: usize = 64;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
+const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n";
 
 /// Configuration for the optional distributed HTTP/HTTPS(+mTLS) Control Plane server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,12 +60,15 @@ pub(crate) struct EventHub {
 }
 
 impl EventHub {
-    pub(crate) fn subscribe(&self) -> mpsc::Receiver<String> {
+    pub(crate) fn subscribe(&self) -> Option<mpsc::Receiver<String>> {
         let (tx, rx) = mpsc::channel();
-        if let Ok(mut subs) = self.subscribers.lock() {
-            subs.push(tx);
+        let mut subs = self.subscribers.lock().ok()?;
+        subs.retain(|existing| existing.send(String::new()).is_ok());
+        if subs.len() >= MAX_SSE_SUBSCRIBERS {
+            return None;
         }
-        rx
+        subs.push(tx);
+        Some(rx)
     }
 
     pub(crate) fn broadcast(&self, payload: &str) {
@@ -68,6 +76,34 @@ impl EventHub {
             subs.retain(|tx| tx.send(payload.to_string()).is_ok());
         }
     }
+}
+
+pub(crate) struct ActiveConnectionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn try_acquire_connection(
+    counter: &Arc<AtomicUsize>,
+    max_connections: usize,
+) -> Option<ActiveConnectionGuard> {
+    let prev = counter.fetch_add(1, Ordering::AcqRel);
+    if prev >= max_connections {
+        counter.fetch_sub(1, Ordering::AcqRel);
+        tracing::warn!(
+            max_connections,
+            "rejecting HTTP connection: concurrency cap reached"
+        );
+        return None;
+    }
+    Some(ActiveConnectionGuard {
+        counter: Arc::clone(counter),
+    })
 }
 
 /// Builds a native `rustls` [`ServerConfig`] supporting server TLS and optional strict mTLS.
@@ -159,9 +195,20 @@ pub(crate) fn start_http_server(
 
     let listener = TcpListener::bind(&config.bind_addr)?;
     listener.set_nonblocking(true)?;
-    let bound_addr = listener.local_addr()?.to_string();
+    let local_addr = listener.local_addr()?;
+    let bound_addr = local_addr.to_string();
     let api_token = config.api_token.map(Arc::new);
     let assistant = config.assistant.map(Arc::new);
+    let active_connections = Arc::new(AtomicUsize::new(0));
+
+    if !local_addr.ip().is_loopback() && (tls_config.is_none() || api_token.is_none()) {
+        tracing::warn!(
+            bind_addr = %bound_addr,
+            tls_enabled = tls_config.is_some(),
+            bearer_auth_enabled = api_token.is_some(),
+            "ledgerd HTTP bound to non-loopback address without both TLS and Bearer authentication"
+        );
+    }
 
     let handle = thread::Builder::new()
         .name("ledgerd-http".to_string())
@@ -169,6 +216,12 @@ pub(crate) fn start_http_server(
             while !shutdown.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        let Some(conn_guard) =
+                            try_acquire_connection(&active_connections, MAX_CONCURRENT_CONNECTIONS)
+                        else {
+                            drop(stream);
+                            continue;
+                        };
                         let engine = Arc::clone(&engine);
                         let events = Arc::clone(&events);
                         let shutdown = Arc::clone(&shutdown);
@@ -178,6 +231,7 @@ pub(crate) fn start_http_server(
                         if let Err(err) = thread::Builder::new()
                             .name("ledgerd-http-conn".to_string())
                             .spawn(move || {
+                                let _guard = conn_guard;
                                 handle_tcp_stream(
                                     stream, tls_config, api_token, assistant, engine, events,
                                     shutdown,
@@ -255,11 +309,24 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<String> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP header line exceeds limit",
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 HTTP header line"))
+}
+
 fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpRequest>> {
     let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
+    let request_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+    if request_line.is_empty() {
         return Ok(None);
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -278,11 +345,18 @@ fn read_http_request<S: Read>(stream: &mut S) -> io::Result<Option<ParsedHttpReq
     let query = parse_query_params(query_str);
 
     let mut headers = HashMap::new();
+    let mut header_count = 0usize;
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)?;
+        if line.is_empty() || line == "\r\n" || line == "\n" {
             break;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP header count exceeds limit",
+            ));
         }
         if let Some((k, v)) = line.split_once(':') {
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
@@ -461,19 +535,30 @@ fn handle_http_request<S: Read + Write>(
     }
 }
 
-fn stream_sse<S: Write>(
+pub(crate) fn stream_sse<S: Write>(
     stream: &mut S,
     events: &Arc<EventHub>,
     shutdown: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let rx = events.subscribe();
+    let Some(rx) = events.subscribe() else {
+        return write_json(
+            stream,
+            503,
+            "Service Unavailable",
+            &json!({"error": "too many concurrent SSE subscribers"}),
+        );
+    };
     stream.write_all(
-        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: connected\n\n",
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n: connected\n\n"
+        )
+        .as_bytes(),
     )?;
     stream.flush()?;
 
     while !shutdown.load(Ordering::Acquire) {
         match rx.recv_timeout(SSE_HEARTBEAT_INTERVAL) {
+            Ok(payload) if payload.is_empty() => {}
             Ok(payload) => {
                 stream.write_all(format!("data: {payload}\n\n").as_bytes())?;
                 stream.flush()?;
@@ -493,9 +578,6 @@ fn is_authorized(req: &ParsedHttpRequest, expected: &str) -> bool {
         if let Some(provided) = auth.strip_prefix("Bearer ") {
             return constant_time_eq(provided.as_bytes(), expected.as_bytes());
         }
-    }
-    if let Some(provided) = req.query.get("token") {
-        return constant_time_eq(provided.as_bytes(), expected.as_bytes());
     }
     false
 }
@@ -529,7 +611,7 @@ fn write_response<S: Write>(
     body: &[u8],
 ) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;

@@ -6,8 +6,13 @@
 //! LLM binary is configured or when running air-gapped.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const ASSISTANT_CMD_TIMEOUT: Duration = Duration::from_secs(30);
+const ASSISTANT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 use ledger_core::{LedgerState, TaskStatus};
 use ledger_proto::{Block, Tx};
@@ -219,6 +224,14 @@ fn build_llm_prompt(
 }
 
 fn invoke_wrapped_llm(cfg: &AssistantConfig, prompt: &str) -> Result<String, String> {
+    invoke_wrapped_llm_with_timeout(cfg, prompt, ASSISTANT_CMD_TIMEOUT)
+}
+
+pub(crate) fn invoke_wrapped_llm_with_timeout(
+    cfg: &AssistantConfig,
+    prompt: &str,
+    timeout: Duration,
+) -> Result<String, String> {
     let mut uses_placeholder = false;
     let resolved_args: Vec<String> = cfg
         .args
@@ -242,33 +255,64 @@ fn invoke_wrapped_llm(cfg: &AssistantConfig, prompt: &str) -> Result<String, Str
         command.stdin(Stdio::piped());
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("failed to launch '{}': {err}", cfg.cmd))?;
+    let mut child = command.spawn().map_err(|err| {
+        tracing::warn!(cmd = %cfg.cmd, error = %err, "failed to launch assistant provider");
+        format!("assistant provider '{}' failed to launch", cfg.cmd)
+    })?;
 
     if !uses_placeholder {
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(prompt.as_bytes())
-                .map_err(|err| format!("failed to write prompt to '{}': {err}", cfg.cmd))?;
+            stdin.write_all(prompt.as_bytes()).map_err(|err| {
+                tracing::warn!(cmd = %cfg.cmd, error = %err, "failed to write prompt to assistant provider");
+                format!("assistant provider '{}' failed to receive prompt", cfg.cmd)
+            })?;
         }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed waiting for '{}': {err}", cfg.cmd))?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    tracing::warn!(cmd = %cfg.cmd, timeout_secs = timeout.as_secs(), "assistant provider timed out");
+                    return Err(format!("assistant provider '{}' timed out", cfg.cmd));
+                }
+                thread::sleep(ASSISTANT_POLL_INTERVAL);
+            }
+            Err(err) => {
+                tracing::warn!(cmd = %cfg.cmd, error = %err, "failed waiting for assistant provider");
+                return Err(format!("assistant provider '{}' failed", cfg.cmd));
+            }
+        }
+    };
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let mut stdout_bytes = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout_bytes);
+    }
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut err_pipe) = child.stderr.take() {
+        let _ = err_pipe.read_to_end(&mut stderr_bytes);
+    }
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        tracing::warn!(cmd = %cfg.cmd, status = %status, stderr = %stderr, "assistant provider exited with error");
         return Err(format!(
-            "'{}' exited with {}: {}",
-            cfg.cmd, output.status, stderr
+            "assistant provider '{}' exited with status {}",
+            cfg.cmd, status
         ));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
     if stdout.is_empty() {
-        return Err(format!("'{}' returned empty output", cfg.cmd));
+        return Err(format!(
+            "assistant provider '{}' returned empty output",
+            cfg.cmd
+        ));
     }
     Ok(stdout)
 }

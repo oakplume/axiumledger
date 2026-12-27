@@ -522,6 +522,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "verus-oracle",
+ "zeroize",
 ]
 
 [[package]]

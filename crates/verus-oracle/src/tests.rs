@@ -881,20 +881,47 @@ fn git_helpers_diff_error_and_default_cargo_verus_path() {
         .expect("cargo invocation should return Rejected on non-cargo dir");
     assert!(matches!(outcome, VerificationOutcome::Rejected { .. }));
 
-    // Word-boundary scanner continues past non-bounded prefix to catch later violation
+    // Word-boundary scanner continues past non-bounded prefix and catches spaced assume/admit calls.
     let combined_line = format!(
-        "+++ b/src/lib.rs\n+my_{}1); {}false);\n",
+        "+++ b/src/lib.rs\n+my_{}1); {}false);\n+{} (true);\n+{} ();\n",
         concat!("assu", "me("),
-        concat!("assu", "me(")
+        concat!("assu", "me("),
+        concat!("assu", "me"),
+        concat!("adm", "it"),
     );
     let violations = audit_diff_added_lines(&combined_line)
-        .expect_err("second word-bounded call must be caught");
-    assert_eq!(violations.len(), 1);
+        .expect_err("word-bounded and spaced calls must be caught");
+    assert_eq!(violations.len(), 3);
 
     // CAS conflict helper classification
     assert!(is_cas_conflict("CAS prev_hash mismatch: height 5"));
     assert!(is_cas_conflict("prev_hash mismatch"));
     assert!(!is_cas_conflict("unauthorized signer"));
+
+    // Frozen spec manifest rejects a directory path where a regular file is expected.
+    let dir_spec_root = TempDir::new("dir-spec-check");
+    fs::create_dir_all(dir_spec_root.path.join("specs/a.rs")).expect("mkdir fake spec dir");
+    let dir_manifest = vec![FileHash {
+        path: "specs/a.rs".to_string(),
+        blake3: [0x11; 32],
+    }];
+    let dir_err = check_frozen_spec_manifest(&dir_spec_root.path, &dir_manifest)
+        .expect_err("directory at frozen spec path must fail");
+    assert!(dir_err.contains("missing or unreadable"));
+
+    // verify_commit_with_cmd surfaces VerusExec when verify_cmd binary does not exist.
+    let missing_cmd_err = crate::verify_commit_with_cmd(
+        &repo.path,
+        "",
+        &base_commit,
+        &manifest,
+        false,
+        None,
+        Some("nonexistent-verify-bin-xyz-999"),
+        &[],
+    )
+    .expect_err("missing verify_cmd must fail");
+    assert!(matches!(missing_cmd_err, OracleError::VerusExec(_)));
 }
 
 #[test]

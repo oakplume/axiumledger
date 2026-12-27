@@ -18,7 +18,27 @@ const TOKEN_ASSUME_SPEC: &str = concat!("assu", "me_specification");
 const TOKEN_ASSUME_CALL: &str = concat!("assu", "me(");
 const TOKEN_ADMIT_CALL: &str = concat!("adm", "it(");
 
-/// Verifies every file in `manifest` exists under `checkout_dir` and matches its frozen BLAKE3 hash.
+const SENSITIVE_ENV_VARS: &[&str] = &[
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "PUSH_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "AZURE_CLIENT_SECRET",
+];
+
+fn scrub_sensitive_env(cmd: &mut Command) {
+    for var in SENSITIVE_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
+/// Verifies every file in `manifest` exists under `checkout_dir`, is not a symlink,
+/// and matches its frozen BLAKE3 hash.
 pub fn check_frozen_spec_manifest(
     checkout_dir: &Path,
     manifest: &[FileHash],
@@ -31,6 +51,18 @@ pub fn check_frozen_spec_manifest(
             ));
         }
         let full_path = checkout_dir.join(&entry.path);
+        let meta = fs::symlink_metadata(&full_path).map_err(|err| {
+            format!(
+                "frozen spec file '{}' missing or unreadable: {err}",
+                entry.path
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "frozen spec file '{}' must not be a symlink",
+                entry.path
+            ));
+        }
         let bytes = fs::read(&full_path).map_err(|err| {
             format!(
                 "frozen spec file '{}' missing or unreadable: {err}",
@@ -173,6 +205,7 @@ pub(crate) fn run_real_verus(
         }
     };
 
+    scrub_sensitive_env(&mut cmd);
     let output = cmd
         .current_dir(checkout_dir)
         .output()
@@ -214,9 +247,10 @@ pub(crate) fn run_custom_verify_cmd(
     program: &str,
     args: &[String],
 ) -> Result<VerificationOutcome, OracleError> {
-    let output = Command::new(program)
-        .args(args)
-        .current_dir(checkout_dir)
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(checkout_dir);
+    scrub_sensitive_env(&mut cmd);
+    let output = cmd
         .output()
         .map_err(|err| OracleError::VerusExec(format!("failed to spawn '{program}': {err}")))?;
 
@@ -270,10 +304,14 @@ fn find_banned_diff_pattern(line: &str) -> Option<&'static str> {
     if contains_word_bounded(line, TOKEN_ASSUME_SPEC, true) {
         return Some(TOKEN_ASSUME_SPEC);
     }
-    if contains_word_bounded(line, TOKEN_ASSUME_CALL, false) {
+    if contains_word_bounded(line, TOKEN_ASSUME_CALL, false)
+        || contains_word_bounded(&compact, TOKEN_ASSUME_CALL, false)
+    {
         return Some(TOKEN_ASSUME_CALL);
     }
-    if contains_word_bounded(line, TOKEN_ADMIT_CALL, false) {
+    if contains_word_bounded(line, TOKEN_ADMIT_CALL, false)
+        || contains_word_bounded(&compact, TOKEN_ADMIT_CALL, false)
+    {
         return Some(TOKEN_ADMIT_CALL);
     }
     None
@@ -287,10 +325,14 @@ fn find_mock_verus_violation(line: &str) -> Option<&'static str> {
     if contains_word_bounded(line, TOKEN_ASSUME_SPEC, true) {
         return Some(TOKEN_ASSUME_SPEC);
     }
-    if contains_word_bounded(line, TOKEN_ASSUME_CALL, false) {
+    if contains_word_bounded(line, TOKEN_ASSUME_CALL, false)
+        || contains_word_bounded(&compact, TOKEN_ASSUME_CALL, false)
+    {
         return Some(TOKEN_ASSUME_CALL);
     }
-    if contains_word_bounded(line, TOKEN_ADMIT_CALL, false) {
+    if contains_word_bounded(line, TOKEN_ADMIT_CALL, false)
+        || contains_word_bounded(&compact, TOKEN_ADMIT_CALL, false)
+    {
         return Some(TOKEN_ADMIT_CALL);
     }
     None

@@ -382,16 +382,12 @@
 
 <script>
 let apiToken = localStorage.getItem('axiomledger_token') || '';
-let eventSource = null;
+let sseAbort = null;
 let lastQuery = '';
 let cachedBlocks = [];
 document.getElementById('token-input').value = apiToken;
 
 function authHeaders() { return apiToken ? { 'Authorization': 'Bearer ' + apiToken } : {}; }
-function withTokenParam(url) {
-  if (!apiToken) return url;
-  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(apiToken);
-}
 function saveTokenAndReconnect() {
   apiToken = document.getElementById('token-input').value.trim();
   localStorage.setItem('axiomledger_token', apiToken);
@@ -593,8 +589,29 @@ async function runQuery() {
   const qr = await fetchJson('/api/v1/query?q=' + encodeURIComponent(lastQuery));
   renderQueryResult(qr);
 }
-function downloadEvidence(fmt) { window.open(withTokenParam('/api/v1/evidence?format=' + fmt), '_blank'); }
-function openMetrics() { window.open(withTokenParam('/metrics'), '_blank'); }
+async function downloadEvidence(fmt) {
+  try {
+    const res = await fetch('/api/v1/evidence?format=' + encodeURIComponent(fmt), { headers: authHeaders() });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'axiomledger-evidence-' + fmt + '.json';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) {
+    document.getElementById('inspector').textContent = 'Evidence export error: ' + e.message;
+  }
+}
+async function openMetrics() {
+  try {
+    const res = await fetch('/metrics', { headers: authHeaders() });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    document.getElementById('inspector').textContent = await res.text();
+  } catch (e) {
+    document.getElementById('inspector').textContent = 'Metrics error: ' + e.message;
+  }
+}
 
 function renderAssistantChart(chart) {
   if (!chart || !chart.points || !chart.points.length) return '';
@@ -634,19 +651,45 @@ async function sendAssistant() {
       '<div class="tool-pill">&#10003; run ledger query: ' + esc(res.executed_query) + '</div>' +
       renderAssistantChart(res.chart) +
       '<div style="white-space:pre-wrap">' + esc(res.answer) + '</div>' +
-      '<div class="panel-sub">Matched ' + res.matched_block_count + ' block(s), ' + res.matched_task_count + ' task(s) &middot; <a href="#" style="color:var(--cyan)" onclick="setQuery(\'' + esc(res.executed_query).replace(/'/g, "\\'") + '\');return false;">Apply to dashboard</a></div>';
+      '<div class="panel-sub">Matched ' + res.matched_block_count + ' block(s), ' + res.matched_task_count + ' task(s) &middot; <a href="#" class="apply-query-link" style="color:var(--cyan)">Apply to dashboard</a></div>';
+    const applyLink = el.querySelector('.apply-query-link');
+    if (applyLink) {
+      applyLink.dataset.query = res.executed_query || '';
+      applyLink.addEventListener('click', ev => { ev.preventDefault(); setQuery(ev.currentTarget.dataset.query); });
+    }
     body.scrollTop = body.scrollHeight;
   } catch (e) {
     document.getElementById(loadingId).innerHTML = '<span style="color:var(--red)">Assistant error: ' + esc(e.message) + '</span>';
   }
 }
 
-function connectSSE() {
-  if (eventSource) eventSource.close();
-  eventSource = new EventSource(withTokenParam('/api/v1/events'));
-  eventSource.onopen = () => { document.getElementById('sse-dot').className = 'dot live'; };
-  eventSource.onmessage = () => { refreshAll(); };
-  eventSource.onerror = () => { document.getElementById('sse-dot').className = 'dot err'; };
+async function connectSSE() {
+  if (sseAbort) sseAbort.abort();
+  sseAbort = new AbortController();
+  try {
+    const res = await fetch('/api/v1/events', { headers: authHeaders(), signal: sseAbort.signal });
+    if (!res.ok || !res.body) {
+      document.getElementById('sse-dot').className = 'dot err';
+      return;
+    }
+    document.getElementById('sse-dot').className = 'dot live';
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      if (buf.includes('data:')) {
+        buf = '';
+        refreshAll();
+      }
+    }
+  } catch (e) {
+    if (e.name !== 'AbortError') {
+      document.getElementById('sse-dot').className = 'dot err';
+    }
+  }
 }
 
 document.getElementById('query-input').addEventListener('keydown', e => { if (e.key === 'Enter') runQuery(); });

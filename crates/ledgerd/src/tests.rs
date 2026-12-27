@@ -1652,22 +1652,42 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
     );
     assert!(unauth.starts_with("HTTP/1.1 401 Unauthorized"));
 
-    // GET /api/v1/state with valid Bearer token returns 200 OK.
+    // GET /api/v1/state with ?token= in URL query string must be rejected (OWASP ASVS V3.1.1).
+    let query_token_unauth = http_raw_request(
+        &http_addr,
+        "GET /api/v1/state?token=enterprise-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(query_token_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // GET /api/v1/state with valid Bearer token returns 200 OK with strict security headers.
     let auth_state = http_raw_request(
         &http_addr,
         "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n",
     );
     assert!(auth_state.starts_with("HTTP/1.1 200 OK"));
+    assert!(auth_state.contains("X-Content-Type-Options: nosniff"));
+    assert!(auth_state.contains("X-Frame-Options: DENY"));
+    assert!(auth_state.contains("Referrer-Policy: no-referrer"));
+    assert!(auth_state.contains("Content-Security-Policy:"));
     assert!(auth_state.contains("\"phase\":\"Uninitialized\""));
 
-    // Connect SSE listener before proposing a block over HTTP RPC.
+    // Oversized header count (>64 headers) is rejected cleanly to prevent DoS.
+    let mut header_flood = String::from("GET /healthz HTTP/1.1\r\nHost: localhost\r\n");
+    for idx in 0..70 {
+        header_flood.push_str(&format!("X-Flood-{idx}: v\r\n"));
+    }
+    header_flood.push_str("\r\n");
+    let flood_resp = http_raw_request(&http_addr, &header_flood);
+    assert!(flood_resp.is_empty());
+
+    // Connect SSE listener using Authorization: Bearer header before proposing a block over HTTP RPC.
     let mut sse_stream = TcpStream::connect(&http_addr).expect("connect sse");
     sse_stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .expect("sse timeout");
     sse_stream
         .write_all(
-            b"GET /api/v1/events?token=enterprise-secret-42 HTTP/1.1\r\nHost: localhost\r\n\r\n",
+            b"GET /api/v1/events HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer enterprise-secret-42\r\n\r\n",
         )
         .expect("write sse req");
     sse_stream.flush().expect("flush sse");
@@ -2548,4 +2568,163 @@ fn assistant_engine_nl_routing_wrapped_llm_invocation_and_fallback() {
         }),
     );
     assert_eq!(empty_res["mode"], "local-nl-fallback");
+}
+
+#[test]
+fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
+    // 1. Assistant timeout kills hung process and returns sanitized error without leaking stderr.
+    let (sleep_cmd, sleep_args, secret_err_cmd, secret_err_args) = if cfg!(windows) {
+        (
+            "ping".to_string(),
+            vec!["-n".to_string(), "4".to_string(), "127.0.0.1".to_string()],
+            "cmd".to_string(),
+            vec![
+                "/C".to_string(),
+                "echo TOP_SECRET_LEAK 1>&2 && exit 1".to_string(),
+            ],
+        )
+    } else {
+        (
+            "sleep".to_string(),
+            vec!["3".to_string()],
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo TOP_SECRET_LEAK >&2; exit 1".to_string(),
+            ],
+        )
+    };
+    let timeout_err = crate::assistant::invoke_wrapped_llm_with_timeout(
+        &crate::AssistantConfig {
+            cmd: sleep_cmd,
+            args: sleep_args,
+        },
+        "hello",
+        Duration::from_millis(60),
+    )
+    .expect_err("hung assistant must time out");
+    assert!(timeout_err.contains("timed out"));
+
+    let sanitized_err = crate::assistant::invoke_wrapped_llm_with_timeout(
+        &crate::AssistantConfig {
+            cmd: secret_err_cmd,
+            args: secret_err_args,
+        },
+        "hello",
+        Duration::from_secs(5),
+    )
+    .expect_err("failing assistant must return sanitized error");
+    assert!(!sanitized_err.contains("TOP_SECRET_LEAK"));
+    assert!(sanitized_err.contains("exited with status"));
+
+    // 2. EventHub enforces MAX_SSE_SUBSCRIBERS cap cleanly and stream_sse returns 503 when full.
+    let hub = std::sync::Arc::new(crate::http::EventHub::default());
+    let mut live_subs = Vec::new();
+    for _ in 0..64 {
+        live_subs.push(hub.subscribe().expect("within subscriber cap"));
+    }
+    assert!(
+        hub.subscribe().is_none(),
+        "65th subscriber must be rejected"
+    );
+    let mut sse_503_buf = Vec::new();
+    let shutdown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    crate::http::stream_sse(&mut sse_503_buf, &hub, &shutdown_flag)
+        .expect("stream_sse returns 503 cleanly when full");
+    let sse_503_text = String::from_utf8(sse_503_buf).expect("utf8");
+    assert!(sse_503_text.starts_with("HTTP/1.1 503 Service Unavailable"));
+    assert!(sse_503_text.contains("too many concurrent SSE subscribers"));
+    drop(live_subs);
+    assert!(
+        hub.subscribe().is_some(),
+        "dropped subscribers must be pruned so new ones succeed"
+    );
+
+    // 2b. try_acquire_connection enforces concurrency cap and releases on Drop.
+    let conn_counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let g1 = crate::http::try_acquire_connection(&conn_counter, 1).expect("first conn allowed");
+    assert!(crate::http::try_acquire_connection(&conn_counter, 1).is_none());
+    drop(g1);
+    assert!(crate::http::try_acquire_connection(&conn_counter, 1).is_some());
+
+    // 3. Oversized HTTP header line (> 8192 bytes) and non-loopback 0.0.0.0 bind warning.
+    let tmp = TempDirGuard::new("sprint1-http-limits");
+    let human = key_from_seed(97);
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+        http: Some(crate::HttpServerConfig {
+            bind_addr: "0.0.0.0:0".to_string(),
+            api_token: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            assistant: None,
+        }),
+    })
+    .expect("start non-loopback server");
+    let port = server
+        .http_addr()
+        .expect("http addr")
+        .rsplit(':')
+        .next()
+        .expect("port");
+    let local_target = format!("127.0.0.1:{port}");
+    let huge_header = format!(
+        "GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Huge: {}\r\n\r\n",
+        "A".repeat(9000)
+    );
+    let huge_resp = http_raw_request(&local_target, &huge_header);
+    assert!(huge_resp.is_empty());
+
+    // Malformed request line, oversized Content-Length, and invalid postcard /api/v1/rpc body.
+    assert!(http_raw_request(&local_target, "MALFORMED\r\n\r\n").is_empty());
+    assert!(http_raw_request(
+        &local_target,
+        "POST /api/v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 99999999\r\n\r\n"
+    )
+    .is_empty());
+    let bad_rpc = http_raw_request(
+        &local_target,
+        "POST /api/v1/rpc HTTP/1.1\r\nHost: localhost\r\nContent-Length: 3\r\n\r\n\x01\x02\x03",
+    );
+    assert!(bad_rpc.starts_with("HTTP/1.1 200 OK"));
+
+    // Non-UTF8 header bytes are rejected cleanly.
+    {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(&local_target).expect("connect non-utf8");
+        s.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        s.write_all(b"GET /healthz HTTP/1.1\r\nX-Bad: \xff\xfe\r\n\r\n")
+            .expect("write");
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        assert!(buf.is_empty());
+    }
+
+    // stream_sse delivers broadcast events and exits cleanly when EventHub drops (Disconnected).
+    let sse_hub = std::sync::Arc::new(crate::http::EventHub::default());
+    let sse_hub_clone = std::sync::Arc::clone(&sse_hub);
+    let sse_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sse_stop_clone = std::sync::Arc::clone(&sse_stop);
+    let sse_thread = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        crate::http::stream_sse(&mut out, &sse_hub_clone, &sse_stop_clone).expect("sse");
+        String::from_utf8(out).expect("utf8")
+    });
+    std::thread::sleep(Duration::from_millis(30));
+    sse_hub.broadcast("{\"height\":99}");
+    std::thread::sleep(Duration::from_millis(30));
+    drop(sse_hub);
+    sse_stop.store(true, std::sync::atomic::Ordering::Release);
+    let sse_text = sse_thread.join().expect("join sse");
+    assert!(sse_text.contains("data: {\"height\":99}"));
+
+    server.shutdown().expect("shutdown");
 }

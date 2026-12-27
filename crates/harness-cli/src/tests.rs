@@ -2335,28 +2335,36 @@ fn encrypted_human_and_auditor_keys_block_plaintext_agent_forgery() {
     assert!(load_signing_key_for_role(KeyRole::Oracle, &plain_key_path, false).is_ok());
     assert!(load_signing_key_with_passphrase(&plain_key_path, None).is_ok());
 
-    // prompt_new_passphrase_with covers empty, mismatch, and matching confirmation flows.
-    let mut seq_empty = vec![String::new()].into_iter();
+    // prompt_new_passphrase_with covers short (<12 chars), mismatch, and matching confirmation flows.
+    let mut seq_short = vec!["short-11chr".to_string()].into_iter();
     assert!(
         crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
-            Ok(seq_empty.next().unwrap_or_default())
+            Ok(seq_short.next().unwrap_or_default())
         })
         .is_err()
     );
-    let mut seq_mismatch = vec!["alpha".to_string(), "beta".to_string()].into_iter();
+    let mut seq_mismatch = vec![
+        "alpha-secret-123".to_string(),
+        "beta-secret-456".to_string(),
+    ]
+    .into_iter();
     assert!(
         crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
             Ok(seq_mismatch.next().unwrap_or_default())
         })
         .is_err()
     );
-    let mut seq_ok = vec!["strong-pass".to_string(), "strong-pass".to_string()].into_iter();
+    let mut seq_ok = vec![
+        "strong-pass-1234".to_string(),
+        "strong-pass-1234".to_string(),
+    ]
+    .into_iter();
     assert_eq!(
         crate::crypto::prompt_new_passphrase_with("human", &mut |_| {
             Ok(seq_ok.next().unwrap_or_default())
         })
         .expect("matching passphrases"),
-        "strong-pass"
+        "strong-pass-1234"
     );
 
     // load_signing_key_for_role_with unlocks encrypted keys and rejects wrong passphrases.
