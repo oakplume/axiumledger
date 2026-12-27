@@ -618,6 +618,7 @@ dependencies = [
  "blake3",
  "clap",
  "crc32fast",
+ "ed25519-dalek",
  "ledger-core",
  "ledger-proto",
  "nng",

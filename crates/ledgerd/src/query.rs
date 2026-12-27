@@ -320,11 +320,57 @@ pub fn state_to_json(state: &LedgerState, blocks: &[Block], now_ns: i64) -> Valu
             "active_leases": active_leases,
             "expired_leases": expired_leases,
             "registered_agents": state.registered_agents.len(),
+            "registered_profiles": state.agent_profiles.len(),
+            "pending_proposals": state.pending_proposals().len(),
+            "action_audits": state.action_audits.len(),
+            "policy_denials": state.policy_denials.len(),
         },
         "tasks": tasks_json,
         "frozen_spec_manifest": frozen_specs,
         "swarm_board": board,
+        "proposals": proposals_to_json(state),
+        "agent_profiles": profiles_to_json(state),
     })
+}
+
+/// Projects all proposals (pending & decided) for the Control Plane Approval Queue API.
+pub fn proposals_to_json(state: &LedgerState) -> Value {
+    let items: Vec<Value> = state
+        .proposals
+        .values()
+        .map(|p| {
+            json!({
+                "proposal_id": p.proposal_id,
+                "kind": format!("{:?}", p.kind),
+                "summary": p.summary,
+                "payload_hash": encode_hex(&p.payload_hash),
+                "proposer_uuid": encode_hex(&p.proposer_uuid),
+                "submitted_height": p.submitted_height,
+                "status": format!("{:?}", p.status),
+                "decided_by": p.decided_by.map(|k| encode_hex(&k)),
+            })
+        })
+        .collect();
+    json!(items)
+}
+
+/// Projects all registered PAA spawn-policy profiles, action audits, and policy denials.
+pub fn profiles_to_json(state: &LedgerState) -> Value {
+    let items: Vec<Value> = state
+        .agent_profiles
+        .iter()
+        .map(|(uuid, m)| {
+            json!({
+                "agent_uuid": encode_hex(uuid),
+                "profile": format!("{:?}", m.profile),
+                "approval_policy": format!("{:?}", m.approval_policy),
+                "read_only": m.read_only,
+                "allowed_tools": m.allowed_tools,
+                "max_steps": m.max_steps,
+            })
+        })
+        .collect();
+    json!(items)
 }
 
 fn phase_index(phase: WorkflowPhase) -> u8 {

@@ -1,13 +1,19 @@
 //! Frozen-spec integrity check, trusted-boundary diff audit, and Verus execution.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use ledger_proto::{FileHash, Hash32};
 
 use crate::error::OracleError;
 use crate::pipeline::VerificationOutcome;
+
+const VERIFY_CMD_TIMEOUT: Duration = Duration::from_secs(300);
+const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
@@ -35,6 +41,54 @@ fn scrub_sensitive_env(cmd: &mut Command) {
     for var in SENSITIVE_ENV_VARS {
         cmd.env_remove(var);
     }
+}
+
+pub(crate) fn run_cmd_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, OracleError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| OracleError::VerusExec(format!("failed to spawn '{label}': {err}")))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(OracleError::VerusExec(format!(
+                        "verification command '{label}' timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                thread::sleep(VERIFY_POLL_INTERVAL);
+            }
+            Err(err) => {
+                return Err(OracleError::VerusExec(format!(
+                    "failed waiting for '{label}': {err}"
+                )));
+            }
+        }
+    };
+
+    let mut stdout = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout);
+    }
+    let mut stderr = Vec::new();
+    if let Some(mut err_pipe) = child.stderr.take() {
+        let _ = err_pipe.read_to_end(&mut stderr);
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Verifies every file in `manifest` exists under `checkout_dir`, is not a symlink,
@@ -206,10 +260,8 @@ pub(crate) fn run_real_verus(
     };
 
     scrub_sensitive_env(&mut cmd);
-    let output = cmd
-        .current_dir(checkout_dir)
-        .output()
-        .map_err(|err| OracleError::VerusExec(err.to_string()))?;
+    cmd.current_dir(checkout_dir);
+    let output = run_cmd_with_timeout(&mut cmd, VERIFY_CMD_TIMEOUT, "verus")?;
 
     let mut combined = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
     combined.extend_from_slice(&output.stdout);
@@ -250,9 +302,7 @@ pub(crate) fn run_custom_verify_cmd(
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(checkout_dir);
     scrub_sensitive_env(&mut cmd);
-    let output = cmd
-        .output()
-        .map_err(|err| OracleError::VerusExec(format!("failed to spawn '{program}': {err}")))?;
+    let output = run_cmd_with_timeout(&mut cmd, VERIFY_CMD_TIMEOUT, program)?;
 
     let mut combined = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
     combined.extend_from_slice(&output.stdout);

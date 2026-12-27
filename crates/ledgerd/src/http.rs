@@ -20,7 +20,8 @@ use serde_json::json;
 use crate::assistant::{run_assistant_query, AssistantConfig};
 use crate::error::LedgerdError;
 use crate::query::{
-    block_to_json, build_evidence_json, execute_query, render_prometheus_metrics, state_to_json,
+    block_to_json, build_evidence_json, execute_query, profiles_to_json, proposals_to_json,
+    render_prometheus_metrics, state_to_json,
 };
 use crate::rpc::{decode_request, encode_response, ProposeResponse};
 use crate::server::{current_unix_time_ns, SequencerEngine};
@@ -491,6 +492,14 @@ fn handle_http_request<S: Read + Write>(
             let guard = lock_engine(engine)?;
             let payload = build_evidence_json(&guard.state, &guard.blocks, slsa);
             write_json(&mut stream, 200, "OK", &payload)
+        }
+        ("GET", "/api/v1/proposals") => {
+            let guard = lock_engine(engine)?;
+            write_json(&mut stream, 200, "OK", &proposals_to_json(&guard.state))
+        }
+        ("GET", "/api/v1/profiles") => {
+            let guard = lock_engine(engine)?;
+            write_json(&mut stream, 200, "OK", &profiles_to_json(&guard.state))
         }
         ("GET", "/api/v1/events") => stream_sse(&mut stream, events, shutdown),
         ("POST", "/api/v1/assistant") => {

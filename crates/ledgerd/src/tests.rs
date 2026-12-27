@@ -2890,6 +2890,173 @@ fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
     let sse_text = sse_thread.join().expect("join sse");
     assert!(sse_text.contains("data: {\"height\":99}"));
 
+    // Stage A T1.2-T1.6: /api/v1/proposals, /api/v1/profiles, secret redaction, OIDC session tokens,
+    // --airgap endpoint enforcement, and cryptographic Read-Replica sync.
+    let props_resp = http_raw_request(
+        &local_target,
+        "GET /api/v1/proposals HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(props_resp.starts_with("HTTP/1.1 200 OK"));
+    let profs_resp = http_raw_request(
+        &local_target,
+        "GET /api/v1/profiles HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(profs_resp.starts_with("HTTP/1.1 200 OK"));
+
+    // Secret redaction in assistant context.
+    let redacted = crate::redact_sensitive_text(
+        "ok ghp_secret123 sk-openai999 github_pat_abc AIzaSyD123 AKIAIOSFODNN7 AXIOMLEDGER-ENC-KEY-V1:a:b:c safe",
+    );
+    assert!(!redacted.contains("ghp_secret123"));
+    assert!(!redacted.contains("sk-openai999"));
+    assert!(!redacted.contains("github_pat_abc"));
+    assert!(!redacted.contains("AIzaSyD123"));
+    assert!(!redacted.contains("AKIAIOSFODNN7"));
+    assert!(!redacted.contains("AXIOMLEDGER-ENC-KEY-V1"));
+    assert!(redacted.contains("ok"));
+    assert!(redacted.contains("safe"));
+
+    // OAuth 2.1 / OIDC short-lived session token signing & verification (valid, expired, wrong aud, forged).
+    let issuer = key_from_seed(88);
+    let issuer_pub = issuer.verifying_key().to_bytes();
+    let claims = crate::SessionClaims {
+        sub: "alice@oakplume.com".to_string(),
+        org_id: "org-acme".to_string(),
+        aud: "inst-prod-1".to_string(),
+        role: "org_admin".to_string(),
+        permissions: vec!["ledger:approve:gate3".to_string()],
+        iat: 1_000,
+        exp: 2_000,
+    };
+    let tok = crate::sign_session_token(&claims, &issuer).expect("sign session");
+    let verified = crate::verify_session_token(&tok, &issuer_pub, "inst-prod-1", 1_500)
+        .expect("verify session");
+    assert_eq!(verified, claims);
+    assert!(crate::verify_session_token(
+        &tok.to_ascii_uppercase().replace("AXSESS.", "axsess."),
+        &issuer_pub,
+        "inst-prod-1",
+        1_500
+    )
+    .is_ok());
+    assert!(crate::verify_session_token(&tok, &issuer_pub, "inst-other", 1_500).is_err());
+    assert!(crate::verify_session_token(&tok, &issuer_pub, "inst-prod-1", 2_001).is_err());
+    assert!(crate::verify_session_token("bad-prefix", &issuer_pub, "inst-prod-1", 1_500).is_err());
+    assert!(
+        crate::verify_session_token("axsess.nodot", &issuer_pub, "inst-prod-1", 1_500).is_err()
+    );
+    assert!(crate::verify_session_token("axsess.a.bb", &issuer_pub, "inst-prod-1", 1_500).is_err());
+    assert!(
+        crate::verify_session_token("axsess.aa.bb", &issuer_pub, "inst-prod-1", 1_500).is_err()
+    );
+    assert!(
+        crate::verify_session_token("axsess.zz.yy", &issuer_pub, "inst-prod-1", 1_500).is_err()
+    );
+    let mut bad_pub = [0u8; 32];
+    bad_pub[0] = 2;
+    assert!(crate::verify_session_token(&tok, &bad_pub, "inst-prod-1", 1_500).is_err());
+    let mut tampered = tok.clone();
+    tampered.pop();
+    tampered.push(if tok.ends_with('0') { '1' } else { '0' });
+    assert!(crate::verify_session_token(&tampered, &issuer_pub, "inst-prod-1", 1_500).is_err());
+    let mut bad_claims = claims.clone();
+    bad_claims.exp = 500;
+    assert!(crate::sign_session_token(&bad_claims, &issuer).is_err());
+
+    // --airgap endpoint validation allows local/RFC1918/allowlisted and rejects public internet hosts.
+    assert!(crate::validate_airgap_endpoint("ipc:///tmp/ledger.ipc", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("inproc://test", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("http://localhost:8443", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("http://127.0.0.1:8443", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("https://10.20.0.5:8443/api", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("https://192.168.1.50:8443", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint("http://[::1]:8443", &[]).is_ok());
+    assert!(crate::validate_airgap_endpoint(
+        "https://git.internal.corp/repo",
+        &["git.internal.corp".to_string()]
+    )
+    .is_ok());
+    assert!(crate::validate_airgap_endpoint("https://api.openai.com/v1", &[]).is_err());
+    assert!(crate::validate_airgap_endpoint("https://8.8.8.8:443", &[]).is_err());
+
+    // Commit AgentProfileRegistered + ProposalSubmitted, then verify /api/v1/proposals, /api/v1/profiles,
+    // and Read-Replica cryptographic sync from primary ledgerd.
+    let primary_client = LedgerClient::connect(server.propose_addr()).expect("connect primary");
+    let prop_blk = sign_block(
+        &human,
+        0,
+        GENESIS_PREV_HASH,
+        100,
+        Tx::AgentProfileRegistered {
+            manifest: ledger_proto::SpawnPolicyManifest {
+                agent_pubkey: key_from_seed(77).verifying_key().to_bytes(),
+                profile: ledger_proto::AgentProfile::EnterpriseAutomation,
+                approval_policy: ledger_proto::ApprovalPolicy::HitlStep,
+                allowed_tools: vec!["query_ledger".to_string()],
+                read_only: true,
+                max_steps: 10,
+            },
+        },
+    )
+    .expect("sign profile blk");
+    let tip0 = match primary_client
+        .propose_block(GENESIS_PREV_HASH, prop_blk)
+        .expect("propose")
+    {
+        ProposeResponse::Ack { block_hash, .. } => block_hash,
+        other => panic!("expected ack, got {other:?}"),
+    };
+    let sub_blk = sign_block(
+        &human,
+        1,
+        tip0,
+        200,
+        Tx::ProposalSubmitted {
+            proposal_id: "prop-ui-1".to_string(),
+            kind: ledger_proto::ProposalKind::IntentDraft,
+            summary: "Draft v0.8 intent".to_string(),
+            payload_hash: [0x55; 32],
+        },
+    )
+    .expect("sign proposal blk");
+    assert!(matches!(
+        primary_client
+            .propose_block(tip0, sub_blk)
+            .expect("propose"),
+        ProposeResponse::Ack { height: 1, .. }
+    ));
+
+    let props_filled = http_raw_request(
+        &local_target,
+        "GET /api/v1/proposals HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(props_filled.contains("prop-ui-1"));
+    let profs_filled = http_raw_request(
+        &local_target,
+        "GET /api/v1/profiles HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(profs_filled.contains("EnterpriseAutomation"));
+
+    let replica_path = tmp.dir.join("replica.ledger");
+    let synced = crate::sync_replica_from_primary(
+        &primary_client,
+        &replica_path,
+        human.verifying_key().to_bytes(),
+    )
+    .expect("sync replica");
+    assert_eq!(synced, 2);
+    let synced_again = crate::sync_replica_from_primary(
+        &primary_client,
+        &replica_path,
+        human.verifying_key().to_bytes(),
+    )
+    .expect("sync replica idempotent");
+    assert_eq!(synced_again, 0);
+    let wrong_root_replica = tmp.dir.join("wrong-root-replica.ledger");
+    assert!(
+        crate::sync_replica_from_primary(&primary_client, &wrong_root_replica, [0x99; 32]).is_err()
+    );
+
     server.shutdown().expect("shutdown");
 
     // Exercise tx_kind_name and tx_summary across all 5 ADR-0001 Tx variants.

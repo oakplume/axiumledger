@@ -7,9 +7,32 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use clap::ValueEnum;
+use ledger_proto::SpawnPolicyManifest;
 
 use crate::error::SwarmError;
 use crate::executor::resolve_program_in_path;
+
+/// Enforces Gate 0 / PAA spawn-time tool policy before any tool or MCP call executes (ADR-0001).
+pub fn enforce_paa_tool_policy(
+    manifest: &SpawnPolicyManifest,
+    tool_name: &str,
+    is_write_or_exec: bool,
+) -> Result<(), SwarmError> {
+    if is_write_or_exec && manifest.read_only {
+        return Err(SwarmError::CliArgs(format!(
+            "policy denied: read-only {:?} agent cannot invoke mutating tool '{tool_name}'",
+            manifest.profile
+        )));
+    }
+    if !manifest.allowed_tools.is_empty() && !manifest.allowed_tools.iter().any(|t| t == tool_name)
+    {
+        return Err(SwarmError::CliArgs(format!(
+            "policy denied: tool '{tool_name}' is not in {:?} allowlist",
+            manifest.profile
+        )));
+    }
+    Ok(())
+}
 
 /// Pluggable process sandboxing mode for worker execution.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
@@ -131,6 +154,16 @@ pub fn build_bwrap_args(
         args.push("--tmpfs".to_string());
         args.push(denied_str);
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        for sensitive in [".ssh", ".aws", ".gnupg", ".config/gcloud"] {
+            let candidate = home_path.join(sensitive);
+            if candidate.is_dir() && !policy.worktree_path.starts_with(&candidate) {
+                args.push("--tmpfs".to_string());
+                args.push(candidate.to_string_lossy().into_owned());
+            }
+        }
+    }
     if !policy.allow_network {
         args.push("--unshare-net".to_string());
     }
@@ -192,4 +225,25 @@ fn escape_json_str(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod paa_policy_tests {
+    use super::*;
+    use ledger_proto::{AgentProfile, ApprovalPolicy};
+
+    #[test]
+    fn enforce_paa_tool_policy_blocks_read_only_writes_and_unlisted_tools() {
+        let manifest = SpawnPolicyManifest {
+            agent_pubkey: [0x11; 32],
+            profile: AgentProfile::EnterpriseAutomation,
+            approval_policy: ApprovalPolicy::HitlStep,
+            allowed_tools: vec!["query_ledger".to_string(), "propose_intent".to_string()],
+            read_only: true,
+            max_steps: 10,
+        };
+        assert!(enforce_paa_tool_policy(&manifest, "query_ledger", false).is_ok());
+        assert!(enforce_paa_tool_policy(&manifest, "query_ledger", true).is_err());
+        assert!(enforce_paa_tool_policy(&manifest, "run_shell", false).is_err());
+    }
 }

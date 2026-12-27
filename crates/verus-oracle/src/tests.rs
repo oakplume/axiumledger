@@ -922,6 +922,21 @@ fn git_helpers_diff_error_and_default_cargo_verus_path() {
     )
     .expect_err("missing verify_cmd must fail");
     assert!(matches!(missing_cmd_err, OracleError::VerusExec(_)));
+
+    // run_cmd_with_timeout kills hung verification commands cleanly (SEC-H5).
+    let mut hung = if cfg!(windows) {
+        let mut c = Command::new("ping");
+        c.args(["-n", "4", "127.0.0.1"]);
+        c
+    } else {
+        let mut c = Command::new("sleep");
+        c.arg("3");
+        c
+    };
+    let timeout_err =
+        crate::audit::run_cmd_with_timeout(&mut hung, Duration::from_millis(60), "hung-verify")
+            .expect_err("hung verify command must time out");
+    assert!(matches!(timeout_err, OracleError::VerusExec(_)));
 }
 
 #[test]
