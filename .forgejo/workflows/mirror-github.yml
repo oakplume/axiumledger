@@ -78,15 +78,15 @@ jobs:
           install -m 0755 target/release/axiomledger "${DEB_DIR}/usr/local/bin/axiomledger"
           printf '%s\n' \
             'Package: axiomledger' \
-            'Version: 0.1.0' \
+            'Version: 0.8.0' \
             'Section: devel' \
             'Priority: optional' \
             'Architecture: amd64' \
-            'Maintainer: Oakplume <maintainers@oakplume.local>' \
+            'Maintainer: Oakplume <security@oakplume.com>' \
             'Description: Verifiable autonomous swarm development harness' \
             ' Single-binary CLI and process-isolated daemon supervisor.' \
             > "${DEB_DIR}/DEBIAN/control"
-          dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.1.0_amd64.deb
+          dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.8.0_amd64.deb
           rm -rf "${DEB_DIR}"
 
       - name: Cross-compile Linux aarch64 (.tar.gz + .deb)
@@ -112,23 +112,57 @@ jobs:
             install -m 0755 target/aarch64-unknown-linux-gnu/release/axiomledger "${DEB_DIR}/usr/local/bin/axiomledger"
             printf '%s\n' \
               'Package: axiomledger' \
-              'Version: 0.1.0' \
+              'Version: 0.8.0' \
               'Section: devel' \
               'Priority: optional' \
               'Architecture: arm64' \
-              'Maintainer: Oakplume <maintainers@oakplume.local>' \
+              'Maintainer: Oakplume <security@oakplume.com>' \
               'Description: Verifiable autonomous swarm development harness' \
               ' Single-binary CLI and process-isolated daemon supervisor.' \
               > "${DEB_DIR}/DEBIAN/control"
-            dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.1.0_arm64.deb
+            dpkg-deb --root-owner-group --build "${DEB_DIR}" dist/axiomledger_0.8.0_arm64.deb
             rm -rf "${DEB_DIR}"
           else
             echo "warning: Linux aarch64 cross-compile failed; continuing with amd64 release" >&2
           fi
 
-      - name: Package Sphinx HTML docs & checksums
+      - name: Generate CycloneDX 1.5 SBOM, package Sphinx HTML docs & checksums
         run: |
           set -eu
+          python3 - <<'PY'
+          import datetime, json, pathlib, tomllib
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          components = []
+          for pkg in lock.get("package", []):
+              name = pkg["name"]
+              ver = pkg["version"]
+              comp = {
+                  "type": "library",
+                  "name": name,
+                  "version": ver,
+                  "purl": f"pkg:cargo/{name}@{ver}",
+              }
+              if "checksum" in pkg:
+                  comp["hashes"] = [{"alg": "SHA-256", "content": pkg["checksum"]}]
+              components.append(comp)
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  "component": {
+                      "type": "application",
+                      "name": "axiomledger",
+                      "version": "0.8.0",
+                  },
+              },
+              "components": components,
+          }
+          pathlib.Path("dist/axiomledger-0.8.0.cdx.json").write_text(
+              json.dumps(sbom, indent=2) + "\n", encoding="utf-8"
+          )
+          PY
           tar -czf dist/axiomledger-docs-html.tar.gz -C docs .
           (cd dist && sha256sum axiomledger* > SHA256SUMS-linux.txt)
           ls -lh dist/
@@ -139,7 +173,7 @@ jobs:
           name: axiomledger-linux-release
           path: dist/
 
-      - name: Publish Linux & docs assets to GitHub Releases (latest)
+      - name: Publish Linux, SBOM & docs assets to GitHub Releases (latest + v0.8-lts)
         env:
           PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
         run: |
@@ -149,7 +183,6 @@ jobs:
 
           token = os.environ["PUSH_TOKEN"]
           repo = "oakplume/axiumledger"
-          tag = "latest"
           sha = os.popen("git rev-parse HEAD").read().strip()
           headers = {
               "Authorization": f"Bearer {token}",
@@ -172,44 +205,49 @@ jobs:
               except urllib.error.HTTPError as err:
                   return err.code, err.read().decode("utf-8", errors="replace")
 
-          status, rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
-          if status == 404:
-              status, rel = api(
-                  "POST",
-                  f"https://api.github.com/repos/{repo}/releases",
-                  {
-                      "tag_name": tag,
-                      "target_commitish": "master",
-                      "name": "AxiomLedger Latest Release",
-                      "body": f"Automated multi-platform release for commit `{sha[:12]}`.",
-                      "draft": False,
-                      "prerelease": False,
-                  },
-              )
-              if status not in (200, 201):
-                  raise SystemExit(f"Failed to create GitHub release: HTTP {status} {rel}")
-          elif status != 200:
-              raise SystemExit(f"Failed to query GitHub release: HTTP {status} {rel}")
-          else:
-              api(
-                  "PATCH",
-                  f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
-                  {"target_commitish": "master", "body": f"Automated multi-platform release for commit `{sha[:12]}`."},
-              )
+          channels = [
+              ("latest", "AxiomLedger Latest Release (v0.8.0)"),
+              ("v0.8-lts", "AxiomLedger v0.8 LTS Release"),
+          ]
+          for tag, title in channels:
+              status, rel = api("GET", f"https://api.github.com/repos/{repo}/releases/tags/{tag}")
+              if status == 404:
+                  status, rel = api(
+                      "POST",
+                      f"https://api.github.com/repos/{repo}/releases",
+                      {
+                          "tag_name": tag,
+                          "target_commitish": "master",
+                          "name": title,
+                          "body": f"Automated multi-platform release (`0.8.0`, SBOM included) for commit `{sha[:12]}`.",
+                          "draft": False,
+                          "prerelease": False,
+                      },
+                  )
+                  if status not in (200, 201):
+                      raise SystemExit(f"Failed to create GitHub release {tag}: HTTP {status} {rel}")
+              elif status != 200:
+                  raise SystemExit(f"Failed to query GitHub release {tag}: HTTP {status} {rel}")
+              else:
+                  api(
+                      "PATCH",
+                      f"https://api.github.com/repos/{repo}/releases/{rel['id']}",
+                      {"target_commitish": "master", "body": f"Automated multi-platform release (`0.8.0`, SBOM included) for commit `{sha[:12]}`."},
+                  )
 
-          release_id = rel["id"]
-          upload_base = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets"
-          _, assets = api("GET", f"https://api.github.com/repos/{repo}/releases/{release_id}/assets")
-          existing = {a["name"]: a["id"] for a in assets} if isinstance(assets, list) else {}
+              release_id = rel["id"]
+              upload_base = f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets"
+              _, assets = api("GET", f"https://api.github.com/repos/{repo}/releases/{release_id}/assets")
+              existing = {a["name"]: a["id"] for a in assets} if isinstance(assets, list) else {}
 
-          for path in sorted(pathlib.Path("dist").iterdir()):
-              if not path.is_file():
-                  continue
-              if path.name in existing:
-                  api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[path.name]}")
-              url = f"{upload_base}?name={urllib.parse.quote(path.name)}"
-              status, resp = api("POST", url, path.read_bytes(), content_type="application/octet-stream")
-              if status not in (200, 201):
-                  raise SystemExit(f"Failed to upload {path.name}: HTTP {status} {resp}")
-              print(f"Uploaded {path.name} to GitHub Release '{tag}'.")
+              for path in sorted(pathlib.Path("dist").iterdir()):
+                  if not path.is_file():
+                      continue
+                  if path.name in existing:
+                      api("DELETE", f"https://api.github.com/repos/{repo}/releases/assets/{existing[path.name]}")
+                  url = f"{upload_base}?name={urllib.parse.quote(path.name)}"
+                  status, resp = api("POST", url, path.read_bytes(), content_type="application/octet-stream")
+                  if status not in (200, 201):
+                      raise SystemExit(f"Failed to upload {path.name} to {tag}: HTTP {status} {resp}")
+                  print(f"Uploaded {path.name} to GitHub Release '{tag}'.")
           PY

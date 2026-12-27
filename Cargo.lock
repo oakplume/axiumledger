@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "harness-cli"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "argon2",
  "blake3",
@@ -592,7 +592,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "ledger-core"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "ledger-proto",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "ledger-proto"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "crc32fast",
@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "ledgerd"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "clap",
@@ -1048,7 +1048,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "swarm-runtime"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "clap",
@@ -1258,7 +1258,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "verus-oracle"
-version = "0.1.0"
+version = "0.8.0"
 dependencies = [
  "blake3",
  "clap",
