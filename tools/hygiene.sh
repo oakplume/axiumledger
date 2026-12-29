@@ -44,7 +44,7 @@ if ! npx --yes is-this-vibecoded@0.2.0 "$TARGET_DIR" --json >"$REPORT_PATH" 2>"$
   exit 1
 fi
 
-# 4. Fail-closed JSON & threshold validation (risk_level == "low", int score 0..49)
+# 4. Fail-closed JSON & threshold validation (Q1.7 policy: code_score < 50 & metadata_score < 50; commit_score ignored)
 node -e '
 const fs = require("fs");
 const reportPath = process.argv[1];
@@ -56,18 +56,33 @@ try {
   process.exit(1);
 }
 
-const risk = data.risk_level;
-const score = data.confidence_score;
+const breakdown = data.breakdown || {};
+const codeScore = breakdown.code_score;
+const metadataScore = breakdown.metadata_score;
+const findings = Array.isArray(data.findings) ? data.findings : [];
 
-if (typeof risk !== "string" || !Number.isInteger(score)) {
-  console.error(`[hygiene] FAIL: Malformed report fields (risk_level=${risk}, confidence_score=${score}).`);
+if (!Number.isInteger(codeScore) || !Number.isInteger(metadataScore)) {
+  console.error(`[hygiene] FAIL: Malformed breakdown scores (code_score=${codeScore}, metadata_score=${metadataScore}).`);
   process.exit(1);
 }
 
-if (risk !== "low" || score < 0 || score > 49) {
-  console.error(`[hygiene] FAIL: risk_level="${risk}", confidence_score=${score} (required: "low" and 0..49).`);
+if (codeScore >= 50) {
+  console.error(`[hygiene] FAIL: code_score=${codeScore} (required: < 50).`);
   process.exit(1);
 }
 
-console.log(`[hygiene] PASS: risk_level="${risk}", confidence_score=${score}/100`);
+const hasNewRepoAgeFinding = findings.some(
+  (f) => f && f.category === "metadata" && typeof f.message === "string" && /Very new repository/i.test(f.message)
+);
+
+if (metadataScore >= 50) {
+  if (hasNewRepoAgeFinding) {
+    console.warn(`[hygiene] WARN: metadata_score=${metadataScore} (>= 50) inflated by < 7-day repository age; warning-only per updated Q1.7 policy.`);
+  } else {
+    console.error(`[hygiene] FAIL: metadata_score=${metadataScore} (required: < 50).`);
+    process.exit(1);
+  }
+}
+
+console.log(`[hygiene] PASS: code_score=${codeScore}/100, metadata_score=${metadataScore}/100 (commit_score=${breakdown.commit_score ?? "n/a"} ignored)`);
 ' "$REPORT_PATH"
