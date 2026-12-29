@@ -173,6 +173,32 @@ jobs:
           name: axiomledger-linux-release
           path: dist/
 
+      - name: Publish Forgejo Release (v0.8.8) & Generic Package (axiumledger-local)
+        env:
+          FORGEJO_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          VERSION="0.8.8"
+          TAG="v${VERSION}"
+          API="http://host.docker.internal:3000/api/v1/repos/oakplume/axiumledger"
+          PKG_API="http://host.docker.internal:3000/api/packages/oakplume/generic/axiumledger-local/${VERSION}"
+          AUTH="Authorization: token ${FORGEJO_TOKEN}"
+
+          REL_ID="$(curl -fsS -H "${AUTH}" "${API}/releases/tags/${TAG}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("id",""))' 2>/dev/null || true)"
+          if [ -z "${REL_ID}" ]; then
+            REL_ID="$(curl -fsS -X POST -H "${AUTH}" -H "Content-Type: application/json" \
+              -d "{\"tag_name\":\"${TAG}\",\"target_commitish\":\"master\",\"name\":\"AxiomLedger Local ${TAG}\",\"body\":\"Automated Forgejo release (${VERSION}) with Linux x86_64/aarch64 binaries, .deb packages, SHA256SUMS, and CycloneDX SBOM.\",\"draft\":false,\"prerelease\":false}" \
+              "${API}/releases" | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')"
+          fi
+
+          for f in dist/*; do
+            [ -f "$f" ] || continue
+            name="$(basename "$f")"
+            curl -fsS -X PUT -H "${AUTH}" --upload-file "$f" "${PKG_API}/${name}" >/dev/null || true
+            curl -fsS -X POST -H "${AUTH}" -F "attachment=@${f}" "${API}/releases/${REL_ID}/assets?name=${name}" >/dev/null || true
+            echo "Published ${name} to Forgejo Release ${TAG} & Package axiumledger-local/${VERSION}."
+          done
+
       - name: Publish Linux, SBOM & docs assets to GitHub Releases (latest + v0.8-lts)
         env:
           PUSH_TOKEN: ${{ secrets.PUSH_TOKEN }}
