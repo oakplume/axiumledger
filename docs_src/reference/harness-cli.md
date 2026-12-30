@@ -113,3 +113,42 @@ Seal the ledger at its current tip hash and write a permanent anchor record to `
 ```console
 axiomledger seal [--key <HUMAN_KEY_PATH>] [--propose-addr <NNG_ADDR>]
 ```
+
+## `export-traces`
+
+Read-only Block-0 replay of a sealed `.ledger` file into JSONL training traces `(frozen_specs, rejected_diff, oracle_diagnostic, verified_diff, metrics)` for offline SFT/GRPO pipelines.
+
+```console
+axiomledger export-traces \
+  --ledger <SEALED_LEDGER_PATH> \
+  --out <TRACES_JSONL_PATH> \
+  [--blobs-dir <BLOBS_DIR>] \
+  [--repo <GIT_REPO_PATH>] \
+  [--include-unverified]
+```
+
+## `pre-audit`, `render-summary`, and `pregate-schema`
+
+Deterministic CPU pre-auditor, Gate 3/4 executive summary renderer, and Draft 2020-12 JSON Schema emitter for the typed pre-gate artifacts (`blueprint`, `spec`, `dag`, `audit`). Accepts JSON or `.postcard`/`.bin` inputs.
+
+```console
+axiomledger pre-audit \
+  --blueprint <BLUEPRINT_PATH> \
+  --specs <SPECS_PATH> \
+  --dag <EXTENDED_DAG_PATH> \
+  [--audit <AUDIT_PATH>] \
+  [--out <REPORT_JSON_PATH>] \
+  [--summary-out <SUMMARY_MD_PATH>] \
+  [--z3-bin <Z3_PATH>] \
+  [--z3-timeout-ms <MS>] \
+  [--require-z3]
+
+axiomledger render-summary \
+  --blueprint <BLUEPRINT_PATH> \
+  --specs <SPECS_PATH> \
+  --dag <EXTENDED_DAG_PATH> \
+  --audit <AUDIT_PATH> \
+  [--out <SUMMARY_MD_PATH>]
+
+axiomledger pregate-schema --kind <blueprint|spec|dag|audit> [--out <SCHEMA_JSON_PATH>]
+```
