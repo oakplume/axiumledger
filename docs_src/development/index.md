@@ -6,6 +6,7 @@ Architecture invariants, workspace layout, Policy Q1 engineering gates, and loca
 :maxdepth: 2
 
 architecture
+engine-blueprint
 quality-gates
 documentation
 ```
