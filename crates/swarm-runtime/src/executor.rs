@@ -309,6 +309,12 @@ impl WorkerExecutor for CommandWorkerExecutor {
             &settings_dir,
         )?;
 
+        tracing::info!(
+            task_id = %ctx.task_id,
+            program = %exec_program.display(),
+            worktree = %ctx.worktree_path.display(),
+            "spawning worker command"
+        );
         let output_res = Command::new(&exec_program)
             .args(&exec_args)
             .current_dir(&ctx.worktree_path)
@@ -334,16 +340,35 @@ impl WorkerExecutor for CommandWorkerExecutor {
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let detail = if stderr.trim().is_empty() {
+                stdout.trim()
+            } else {
+                stderr.trim()
+            };
+            tracing::error!(
+                task_id = %ctx.task_id,
+                program = %self.program,
+                status = %output.status,
+                detail = %truncate_section(detail, 1000),
+                "worker command exited non-zero"
+            );
             return Err(SwarmError::Execution {
                 task_id: ctx.task_id.clone(),
                 message: format!(
                     "command '{}' exited with {}: {}",
                     self.program,
                     output.status,
-                    stderr.trim()
+                    truncate_section(detail, 1000)
                 ),
             });
         }
+
+        tracing::info!(
+            task_id = %ctx.task_id,
+            stdout_bytes = output.stdout.len(),
+            "worker command succeeded; committing worktree"
+        );
 
         let commit_message = format!("swarm: complete {}", ctx.task_id);
         let git_commit_hash =

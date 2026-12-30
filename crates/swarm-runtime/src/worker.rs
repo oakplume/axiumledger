@@ -329,7 +329,15 @@ fn run_worker_loop(
             worktrees,
             shutdown,
         };
-        execute_claimed_task(&session, candidate)?;
+        if let Err(err) = execute_claimed_task(&session, candidate) {
+            tracing::error!(
+                worker_idx,
+                task_id = %candidate.id,
+                error = %err,
+                "worker failed while executing claimed task"
+            );
+            return Err(err);
+        }
     }
 
     Ok(())

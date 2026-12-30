@@ -423,6 +423,32 @@ fn mock_and_command_executors_work_and_report_failures() {
     let err = cmd_fail.execute(&ctx).expect_err("must fail on bad exit");
     assert!(matches!(err, SwarmError::Execution { .. }));
 
+    // CommandWorkerExecutor non-zero exit with empty stderr falls back to stdout detail.
+    let cmd_fail_stdout = if cfg!(windows) {
+        CommandWorkerExecutor::new(
+            "cmd".to_string(),
+            vec![
+                "/C".to_string(),
+                "echo stdout-fallback-detail & exit /B 1".to_string(),
+            ],
+        )
+    } else {
+        CommandWorkerExecutor::new(
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo stdout-fallback-detail; exit 1".to_string(),
+            ],
+        )
+    };
+    let err = cmd_fail_stdout
+        .execute(&ctx)
+        .expect_err("must fail on stdout-only non-zero exit");
+    assert!(
+        matches!(&err, SwarmError::Execution { message, .. } if message.contains("stdout-fallback-detail")),
+        "expected stdout fallback detail in error message, got: {err:?}"
+    );
+
     // CommandWorkerExecutor missing binary path.
     let cmd_missing = CommandWorkerExecutor::new(
         "nonexistent-binary-swarm-runtime-test".to_string(),
