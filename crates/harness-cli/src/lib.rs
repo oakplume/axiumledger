@@ -7,10 +7,14 @@ pub mod crypto;
 pub mod doctor;
 pub mod manifest;
 pub mod pregate;
+pub mod registry;
 pub mod supervisor;
 #[cfg(test)]
 mod tests;
 pub mod traces;
+pub mod tui;
+pub mod wizard;
+pub mod wrap;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -41,8 +45,18 @@ use crate::pregate::{
     load_typed_artifact, pregate_json_schema, render_summary_from_files,
     run_deterministic_pre_audit, PreAuditConfig,
 };
+use crate::registry::{
+    derive_project_name, format_projects_table, install_local_binary, load_registry,
+    resolve_axl_home, save_registry, ProjectEntry,
+};
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 use crate::traces::{extract_traces_from_ledger_file, write_traces_jsonl};
+use crate::tui::run_tui;
+use crate::wizard::run_guided_wizard;
+use crate::wrap::{
+    build_wrap_plan, detect_installed_harnesses, execute_wrap_plan, format_detected_harnesses,
+    format_sessions_table, load_sessions, stop_session, HarnessKind, WrapOptions,
+};
 
 const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
 
@@ -110,11 +124,12 @@ pub enum EvidenceFormat {
     Slsa,
 }
 
-/// Top-level CLI parser for `axiomledger`.
+/// Top-level CLI parser for `axL` (compatible with legacy `axiomledger` binary name).
 #[derive(Debug, Parser)]
 #[command(
-    name = "axiomledger",
-    about = "Unified AxiomLedger CLI, process-isolated daemon supervisor, and live swarm-board viewer"
+    name = "axL",
+    version,
+    about = "Unified axL / AxiomLedger CLI, multi-project guided wizard, wrapped agent launcher, and btm-style TUI"
 )]
 pub struct Cli {
     /// Optional explicit path to `.axiomledger/config.json` (auto-discovered by default).
@@ -125,8 +140,9 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = false)]
     pub allow_plaintext_key: bool,
 
+    /// Subcommand to execute; when omitted, launches the zero-flag interactive guided wizard.
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
 }
 
 /// Oracle hook, fuel, and benchmark CLI options boxed inside [`Command::Up`].
@@ -190,6 +206,12 @@ pub enum Command {
         /// Opt-in flag (CI/tests only) to generate unencrypted plaintext `human.key`/`auditor.key`.
         #[arg(long, default_value_t = false)]
         unsafe_plaintext_keys: bool,
+        /// Store role keys inside `<repo>/.axiomledger/keys` instead of OS app-data (for servers/CI).
+        #[arg(long, default_value_t = false)]
+        local: bool,
+        /// Skip registering this project in the global `~/.axl/projects.json` registry.
+        #[arg(long, default_value_t = false)]
+        no_register: bool,
     },
     /// Start `ledgerd`, `verus-oracle`, and `swarm-runtime` as isolated child OS processes.
     Up {
@@ -499,6 +521,122 @@ pub enum Command {
         #[arg(long)]
         key: PathBuf,
     },
+    /// List registered multi-project workspaces from `~/.axl/projects.json`.
+    Projects,
+    /// Register a project directory in `~/.axl/projects.json`.
+    Add {
+        /// Project directory path (defaults to current directory).
+        path: Option<PathBuf>,
+        /// Optional friendly project name (defaults to directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Default agent preset saved for this project (`antigravity`, `codex`, `claude`, `opencode`, `sidecar`).
+        #[arg(long)]
+        agent: Option<String>,
+        /// Default model label saved for this project.
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Switch active project in `~/.axl/projects.json` (like `firebase use`), or list when omitted.
+    Use {
+        /// Registered project name or exact path.
+        project: Option<String>,
+    },
+    /// Install a local per-repo copy of `axL` at `./.axl/bin/axL(.exe)` for servers/CI/air-gap bundles.
+    Install {
+        /// Perform a local per-repo installation inside `<dir>/.axl/bin/`.
+        #[arg(long, default_value_t = true)]
+        local: bool,
+        /// Target repository directory (defaults to current directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
+    /// Show the guided next step for the active project based on live ledger state.
+    Next {
+        /// Optional project name or path to activate first.
+        #[arg(long)]
+        project: Option<String>,
+        /// Print recommendation without prompting for stdin input.
+        #[arg(long, default_value_t = false)]
+        non_interactive: bool,
+    },
+    /// Launch a CLI or GUI agent wrapped with worktree isolation, GUI profile separation, and session tracking.
+    Wrap {
+        /// Project name override (defaults to active registered project or cwd name).
+        #[arg(long)]
+        project: Option<String>,
+        /// Known harness preset (`antigravity`, `codex`, `claude`, `cursor`, `vscode`, `opencode`, `custom`).
+        #[arg(long, value_enum, default_value_t = HarnessKind::Custom)]
+        harness: HarnessKind,
+        /// Optional model label recorded in session metadata and `AXIOMLEDGER_MODEL`.
+        #[arg(long)]
+        model: Option<String>,
+        /// Working directory / git worktree path (defaults to current directory).
+        #[arg(long)]
+        worktree: Option<PathBuf>,
+        /// Optional proxy URL injected via `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`.
+        #[arg(long)]
+        proxy_url: Option<String>,
+        /// Optional explicit `--user-data-dir` for GUI harnesses (auto-isolated under `~/.axl/profiles/` by default).
+        #[arg(long)]
+        user_data_dir: Option<PathBuf>,
+        /// Force isolated GUI `--user-data-dir` profile handling even for `custom` commands.
+        #[arg(long, default_value_t = false)]
+        gui: bool,
+        /// Launch in the background and return immediately after recording the PID.
+        #[arg(long, default_value_t = false)]
+        detach: bool,
+        /// Print the compiled launch plan without spawning the child process.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Environment variable name exempted from secret stripping (may be repeated).
+        #[arg(long = "allow-env")]
+        allow_env: Vec<String>,
+        /// Explicit command and arguments to run after `--`.
+        #[arg(last = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Launch an auto-detected installed agent harness (or list detected tools when omitted).
+    Launch {
+        /// Harness to launch (`antigravity`, `codex`, `claude`, `cursor`, `vscode`, `opencode`).
+        #[arg(value_enum)]
+        harness: Option<HarnessKind>,
+        /// Project name override.
+        #[arg(long)]
+        project: Option<String>,
+        /// Optional model label.
+        #[arg(long)]
+        model: Option<String>,
+        /// Working directory / git worktree path.
+        #[arg(long)]
+        worktree: Option<PathBuf>,
+        /// Optional proxy URL.
+        #[arg(long)]
+        proxy_url: Option<String>,
+        /// Launch detached in the background.
+        #[arg(long, default_value_t = false)]
+        detach: bool,
+        /// Print launch plan without spawning.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+    },
+    /// List active and recent wrapped agent sessions across all projects.
+    #[command(alias = "sessions")]
+    Ps,
+    /// Stop a running wrapped session by ID.
+    Stop {
+        /// Session ID printed by `axL ps`.
+        session: String,
+    },
+    /// Open the `btm`-style single-terminal dashboard combining velocity, pipeline, streams, and prompt.
+    Tui {
+        /// Render a single frame and exit (ideal for scripting/CI).
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Disable ANSI truecolor escape codes.
+        #[arg(long, default_value_t = false)]
+        plain: bool,
+    },
 }
 
 /// Entrypoint called by `src/main.rs` with a Ctrl+C shutdown flag.
@@ -566,22 +704,51 @@ where
         Err(err) => return Err(CliError::ArgParse(err.to_string())),
     };
 
-    if let Command::Daemon { kind } = cli.command {
+    let cwd = std::env::current_dir()?;
+    let command = match cli.command {
+        Some(cmd) => cmd,
+        None => {
+            let axl_home = resolve_axl_home();
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            run_guided_wizard(&axl_home, &cwd, None, false, &mut reader, out)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+    };
+
+    if let Command::Daemon { kind } = command {
         return Ok(run_daemon(kind, stop));
     }
 
-    let cwd = std::env::current_dir()?;
     let loaded_config = if matches!(
-        cli.command,
-        Command::Init { .. } | Command::Keygen { .. } | Command::ProtectKey { .. }
+        command,
+        Command::Init { .. }
+            | Command::Keygen { .. }
+            | Command::ProtectKey { .. }
+            | Command::Projects
+            | Command::Add { .. }
+            | Command::Use { .. }
+            | Command::Install { .. }
+            | Command::Ps
+            | Command::Stop { .. }
     ) {
         None
+    } else if let Some(found) = discover_config(cli.config.as_deref(), &cwd)? {
+        Some(found)
     } else {
-        discover_config(cli.config.as_deref(), &cwd)?
+        // Fall back to the active project registered in ~/.axl/projects.json (like `firebase use`).
+        let registry = load_registry(&resolve_axl_home())?;
+        match registry.active_project() {
+            Some(entry) => match entry.config_path.as_deref() {
+                Some(path) if path.is_file() => discover_config(Some(path), &entry.path)?,
+                _ => discover_config(None, &entry.path)?,
+            },
+            None => None,
+        }
     };
 
     execute_command_inner(
-        cli.command,
+        command,
         loaded_config.as_ref(),
         cli.allow_plaintext_key,
         stop,
@@ -657,6 +824,18 @@ fn execute_command_inner<W: Write>(
     stop: &AtomicBool,
     out: &mut W,
 ) -> Result<(), CliError> {
+    let axl_home = resolve_axl_home();
+    execute_command_with_home(command, cfg, allow_plaintext_key, &axl_home, stop, out)
+}
+
+pub(crate) fn execute_command_with_home<W: Write>(
+    command: Command,
+    cfg: Option<&LoadedConfig>,
+    allow_plaintext_key: bool,
+    axl_home: &std::path::Path,
+    stop: &AtomicBool,
+    out: &mut W,
+) -> Result<(), CliError> {
     match command {
         Command::Init {
             dir,
@@ -666,16 +845,25 @@ fn execute_command_inner<W: Write>(
             tip_addr,
             force,
             unsafe_plaintext_keys,
+            local,
+            no_register,
         } => {
             let root_dir = match dir {
                 Some(path) => path,
                 None => std::env::current_dir()?,
             };
             let repo_dir = repo.unwrap_or_else(|| root_dir.clone());
+            let effective_keys_dir = if keys_dir.is_some() {
+                keys_dir
+            } else if local {
+                Some(root_dir.join(".axiomledger").join("keys"))
+            } else {
+                None
+            };
             let loaded = init_workspace(&InitOptions {
-                root_dir,
+                root_dir: root_dir.clone(),
                 repo: repo_dir,
-                keys_dir,
+                keys_dir: effective_keys_dir,
                 propose_addr,
                 tip_addr,
                 force,
@@ -683,6 +871,23 @@ fn execute_command_inner<W: Write>(
                 auditor_passphrase: None,
                 unsafe_plaintext_keys,
             })?;
+            if !no_register {
+                let axl_home = resolve_axl_home();
+                let mut registry = load_registry(&axl_home)?;
+                registry.upsert(
+                    ProjectEntry {
+                        name: derive_project_name(&root_dir),
+                        path: root_dir,
+                        config_path: Some(loaded.config_path.clone()),
+                        agent_preset: None,
+                        model: None,
+                        sandbox: Some("none".to_string()),
+                        proxy_url: None,
+                    },
+                    true,
+                );
+                save_registry(&axl_home, &registry)?;
+            }
             let keys_dir_display = loaded
                 .keys_dir()
                 .map(|p| p.display().to_string())
@@ -1416,7 +1621,212 @@ fn execute_command_inner<W: Write>(
             let pass = prompt_new_passphrase_tty("signing")?;
             protect_key_and_report(&key, &pass, out)
         }
+        Command::Projects => {
+            let registry = load_registry(axl_home)?;
+            write!(out, "{}", format_projects_table(&registry))?;
+            Ok(())
+        }
+        Command::Add {
+            path,
+            name,
+            agent,
+            model,
+        } => {
+            let root_dir = match path {
+                Some(p) => p,
+                None => std::env::current_dir()?,
+            };
+            let discovered = discover_config(None, &root_dir)?;
+            let project_name = name.unwrap_or_else(|| derive_project_name(&root_dir));
+            let mut registry = load_registry(axl_home)?;
+            let saved_name = registry.upsert(
+                ProjectEntry {
+                    name: project_name,
+                    path: root_dir.clone(),
+                    config_path: discovered.map(|c| c.config_path),
+                    agent_preset: agent,
+                    model,
+                    sandbox: Some("none".to_string()),
+                    proxy_url: None,
+                },
+                true,
+            );
+            save_registry(axl_home, &registry)?;
+            write_line(
+                out,
+                &format!("registered={saved_name} path={}", root_dir.display()),
+            )
+        }
+        Command::Use { project } => {
+            let mut registry = load_registry(axl_home)?;
+            match project {
+                None => {
+                    write!(out, "{}", format_projects_table(&registry))?;
+                    Ok(())
+                }
+                Some(selector) => {
+                    let entry = registry.set_active(&selector)?.clone();
+                    save_registry(axl_home, &registry)?;
+                    write_line(
+                        out,
+                        &format!("active={} path={}", entry.name, entry.path.display()),
+                    )
+                }
+            }
+        }
+        Command::Install { local, dir } => {
+            if !local {
+                return Err(CliError::InvalidArgument(
+                    "global install uses `cargo install --path crates/harness-cli`; pass --local for per-repo install".to_string(),
+                ));
+            }
+            let target_dir = match dir {
+                Some(d) => d,
+                None => std::env::current_dir()?,
+            };
+            let exe = std::env::current_exe()?;
+            let dest = install_local_binary(&exe, &target_dir)?;
+            write_line(out, &format!("installed_local={}", dest.display()))
+        }
+        Command::Next {
+            project,
+            non_interactive,
+        } => {
+            let cwd = std::env::current_dir()?;
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            run_guided_wizard(
+                axl_home,
+                &cwd,
+                project.as_deref(),
+                non_interactive,
+                &mut reader,
+                out,
+            )
+        }
+        Command::Wrap {
+            project,
+            harness,
+            model,
+            worktree,
+            proxy_url,
+            user_data_dir,
+            gui,
+            detach,
+            dry_run,
+            allow_env,
+            command,
+        } => run_wrap_from_cli(
+            axl_home,
+            cfg,
+            WrapOptions {
+                project_name: resolve_wrap_project(project, worktree.as_deref(), axl_home)?,
+                harness,
+                model,
+                worktree: match worktree {
+                    Some(w) => w,
+                    None => std::env::current_dir()?,
+                },
+                proxy_url,
+                user_data_dir,
+                force_gui: gui,
+                detach,
+                dry_run,
+                allow_env,
+                command,
+            },
+            out,
+        ),
+        Command::Launch {
+            harness,
+            project,
+            model,
+            worktree,
+            proxy_url,
+            detach,
+            dry_run,
+        } => {
+            let Some(kind) = harness else {
+                let detected = detect_installed_harnesses(std::env::var_os("PATH").as_deref());
+                writeln!(out, "Installed harnesses:")?;
+                write!(out, "{}", format_detected_harnesses(&detected))?;
+                return Ok(());
+            };
+            run_wrap_from_cli(
+                axl_home,
+                cfg,
+                WrapOptions {
+                    project_name: resolve_wrap_project(project, worktree.as_deref(), axl_home)?,
+                    harness: kind,
+                    model,
+                    worktree: match worktree {
+                        Some(w) => w,
+                        None => std::env::current_dir()?,
+                    },
+                    proxy_url,
+                    user_data_dir: None,
+                    force_gui: kind.is_gui(),
+                    detach,
+                    dry_run,
+                    allow_env: Vec::new(),
+                    command: Vec::new(),
+                },
+                out,
+            )
+        }
+        Command::Ps => {
+            let sessions = load_sessions(axl_home)?;
+            write!(out, "{}", format_sessions_table(&sessions))?;
+            Ok(())
+        }
+        Command::Stop { session } => {
+            let stopped = stop_session(axl_home, &session)?;
+            write_line(
+                out,
+                &format!("stopped={} status={}", stopped.id, stopped.status),
+            )
+        }
+        Command::Tui { once, plain } => {
+            let stdin = io::stdin();
+            let mut reader = stdin.lock();
+            run_tui(axl_home, cfg, once, plain, &mut reader, out)
+        }
     }
+}
+
+fn resolve_wrap_project(
+    explicit: Option<String>,
+    worktree: Option<&std::path::Path>,
+    axl_home: &std::path::Path,
+) -> Result<String, CliError> {
+    if let Some(name) = explicit {
+        return Ok(name);
+    }
+    if let Some(active) = load_registry(axl_home)?.active_project() {
+        return Ok(active.name.clone());
+    }
+    let fallback_dir = match worktree {
+        Some(w) => w.to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    Ok(derive_project_name(&fallback_dir))
+}
+
+fn run_wrap_from_cli<W: Write>(
+    axl_home: &std::path::Path,
+    cfg: Option<&LoadedConfig>,
+    opts: WrapOptions,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let plan = build_wrap_plan(&opts, axl_home, cfg, std::env::var_os("PATH").as_deref())?;
+    let entry = execute_wrap_plan(&opts, &plan, axl_home)?;
+    write_line(
+        out,
+        &format!(
+            "session={} status={} harness={} project={} cmd={}",
+            entry.id, entry.status, entry.harness, entry.project, entry.command
+        ),
+    )
 }
 
 struct StateView {

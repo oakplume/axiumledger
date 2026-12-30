@@ -1149,7 +1149,6 @@ fn init_workspace_and_config_discovery_work_cross_platform() {
 #[test]
 fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     use std::path::Path;
-    use std::sync::atomic::AtomicBool;
     use swarm_runtime::WorkerPreset;
 
     use crate::config::{init_workspace, InitOptions};
@@ -1340,7 +1339,7 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     assert!(explicit_asst_specs[0].args.contains(&"claude".to_string()));
 
     // Zero workers fails fast before spawning any child process.
-    let stop = AtomicBool::new(false);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let mut out = Vec::new();
     let zero_err = run_up(
         Path::new("axiomledger"),
@@ -1431,6 +1430,7 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
         "--tip-addr",
         &tip_addr,
         "--unsafe-plaintext-keys",
+        "--no-register",
     ])
     .expect("axiomledger init");
     assert!(init_out.contains("initialized="));
@@ -2222,7 +2222,7 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
     };
 
     // 1. Missing executable returns an I/O error cleanly.
-    let stop = AtomicBool::new(false);
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let mut out = Vec::new();
     let spawn_err = run_up(
         Path::new("nonexistent-axiomledger-binary-xyz"),
@@ -3258,4 +3258,1154 @@ fn export_traces_pregate_auditor_extended_dag_and_schemas_work() {
     let unique_count: std::collections::BTreeSet<_> =
         signers.iter().filter_map(|v| v.as_str()).collect();
     assert_eq!(signers.len(), unique_count.len());
+}
+
+#[test]
+fn axl_registry_upsert_switch_table_and_local_install() {
+    use crate::registry::{
+        derive_project_name, format_projects_table, install_local_binary, is_local_install,
+        load_registry, save_registry, ProjectEntry,
+    };
+
+    let tmp = TempDir::new("axl-registry");
+    let home = tmp.path.join(".axl");
+
+    // Empty registry returns default and helpful message.
+    let empty = load_registry(&home).expect("load empty");
+    assert!(empty.projects.is_empty());
+    assert!(format_projects_table(&empty).contains("No registered projects"));
+
+    let mut reg = empty;
+    let p1 = tmp.path.join("alpha");
+    let p2 = tmp.path.join("beta");
+    fs::create_dir_all(&p1).expect("mkdir p1");
+    fs::create_dir_all(&p2).expect("mkdir p2");
+
+    reg.upsert(
+        ProjectEntry {
+            name: derive_project_name(&p1),
+            path: p1.clone(),
+            config_path: None,
+            agent_preset: Some("codex".to_string()),
+            model: Some("codex-default".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+        },
+        false,
+    );
+    assert_eq!(reg.active.as_deref(), Some("alpha"));
+    assert_eq!(reg.active_position(), Some((1, 1)));
+
+    reg.upsert(
+        ProjectEntry {
+            name: derive_project_name(&p2),
+            path: p2.clone(),
+            config_path: None,
+            agent_preset: None,
+            model: None,
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+        },
+        true,
+    );
+    assert_eq!(reg.active.as_deref(), Some("beta"));
+    assert_eq!(reg.active_position(), Some((2, 2)));
+
+    // Updating agent defaults and switching back to alpha by name and path.
+    reg.update_agent_defaults(
+        "beta",
+        Some("antigravity".to_string()),
+        Some("gemini-4-neon".to_string()),
+    )
+    .expect("update defaults");
+    assert!(reg
+        .update_agent_defaults("missing", Some("x".to_string()), None)
+        .is_err());
+    assert_eq!(reg.set_active("alpha").expect("set alpha").name, "alpha");
+    assert!(reg.set_active("nope").is_err());
+
+    // Upsert updates existing entry in-place rather than duplicating.
+    reg.upsert(
+        ProjectEntry {
+            name: "alpha".to_string(),
+            path: p1.clone(),
+            config_path: None,
+            agent_preset: Some("claude".to_string()),
+            model: Some("claude-default".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+        },
+        true,
+    );
+    assert_eq!(reg.projects.len(), 2);
+
+    // Save + reload round-trip (and strip BOM transparently).
+    let saved_path = save_registry(&home, &reg).expect("save registry");
+    let raw = fs::read_to_string(&saved_path).expect("read saved");
+    fs::write(&saved_path, format!("\u{feff}{raw}")).expect("write bom");
+    let reloaded = load_registry(&home).expect("reload");
+    assert_eq!(reloaded, reg);
+    let table = format_projects_table(&reloaded);
+    assert!(table.contains("* alpha"));
+    assert!(table.contains("beta"));
+
+    assert_eq!(derive_project_name(std::path::Path::new("")), "default");
+    assert_eq!(
+        crate::registry::ProjectRegistry::default().active_position(),
+        None
+    );
+    assert!(reg.find("missing").is_none());
+    reg.update_agent_defaults("beta", None, Some("gemini-4-hydrogen".to_string()))
+        .expect("update model only");
+
+    // Local binary install and detection.
+    let fake_src = tmp.path.join("src-axL.bin");
+    fs::write(&fake_src, b"fake-binary").expect("write src");
+    let dest = install_local_binary(&fake_src, &p1).expect("install local");
+    assert!(dest.is_file());
+    assert!(is_local_install(&dest));
+    assert!(!is_local_install(&fake_src));
+    assert!(install_local_binary(&tmp.path.join("missing.bin"), &p1).is_err());
+}
+
+#[test]
+fn axl_wrap_gui_profile_isolation_env_stripping_and_sessions() {
+    use crate::wrap::{
+        build_wrap_plan, detect_installed_harnesses, execute_wrap_plan, format_detected_harnesses,
+        format_sessions_table, load_sessions, prepare_isolated_gui_profile, save_sessions,
+        HarnessKind, WrapOptions,
+    };
+
+    let tmp = TempDir::new("axl-wrap");
+    let home = tmp.path.join(".axl");
+    let wt = tmp.path.join("wt");
+    let fake_bin_dir = tmp.path.join("bin");
+    let fake_editor_user = tmp.path.join("editor-user");
+    fs::create_dir_all(&wt).expect("mkdir wt");
+    fs::create_dir_all(&fake_bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&fake_editor_user).expect("mkdir editor user");
+
+    // Seed harmless UI prefs plus a sensitive token file that must NOT be copied.
+    fs::write(
+        fake_editor_user.join("settings.json"),
+        r#"{"theme":"dark"}"#,
+    )
+    .expect("write settings");
+    fs::write(fake_editor_user.join("keybindings.json"), "[]").expect("write keybindings");
+    fs::write(fake_editor_user.join("auth-token.txt"), "secret-never-copy")
+        .expect("write auth token");
+
+    let profile = prepare_isolated_gui_profile(
+        &home,
+        "my/proj",
+        HarnessKind::Antigravity,
+        None,
+        Some(&fake_editor_user),
+    )
+    .expect("prepare profile");
+    assert!(profile.join("User/settings.json").is_file());
+    assert!(profile.join("User/keybindings.json").is_file());
+    assert!(!profile.join("User/auth-token.txt").exists());
+
+    // Tool auto-detection finds binaries on custom PATH.
+    let bin_name = if cfg!(windows) { "codex.cmd" } else { "codex" };
+    fs::write(fake_bin_dir.join(bin_name), "@echo off\n").expect("write codex");
+    let detected = detect_installed_harnesses(Some(fake_bin_dir.as_os_str()));
+    assert_eq!(detected.len(), 1);
+    assert_eq!(detected[0].kind, HarnessKind::Codex);
+    assert!(format_detected_harnesses(&detected).contains("codex"));
+    assert!(format_detected_harnesses(&[]).contains("No known agent harnesses"));
+
+    // Custom empty command rejected cleanly.
+    let empty_opts = WrapOptions {
+        project_name: "demo".to_string(),
+        harness: HarnessKind::Custom,
+        model: None,
+        worktree: wt.clone(),
+        proxy_url: None,
+        user_data_dir: None,
+        force_gui: false,
+        detach: false,
+        dry_run: true,
+        allow_env: Vec::new(),
+        command: Vec::new(),
+    };
+    assert!(build_wrap_plan(&empty_opts, &home, None, None).is_err());
+
+    // GUI harness plan adds isolated --user-data-dir, proxy envs, and strips secrets unless allowed.
+    let gui_opts = WrapOptions {
+        project_name: "demo".to_string(),
+        harness: HarnessKind::Cursor,
+        model: Some("gemini-4-neon".to_string()),
+        worktree: wt.clone(),
+        proxy_url: Some("http://127.0.0.1:8899".to_string()),
+        user_data_dir: None,
+        force_gui: false,
+        detach: false,
+        dry_run: true,
+        allow_env: vec!["GITHUB_TOKEN".to_string()],
+        command: vec!["cursor".to_string()],
+    };
+    let plan = build_wrap_plan(&gui_opts, &home, None, None).expect("gui wrap plan");
+    assert!(plan.args.iter().any(|a| a == "--user-data-dir"));
+    assert!(plan.user_data_dir.is_some());
+    assert!(plan
+        .env_set
+        .iter()
+        .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://127.0.0.1:8899"));
+    assert!(plan
+        .env_set
+        .iter()
+        .any(|(k, v)| k == "AXIOMLEDGER_MODEL" && v == "gemini-4-neon"));
+    assert!(plan.env_remove.iter().any(|k| k == "OPENAI_API_KEY"));
+    assert!(!plan.env_remove.iter().any(|k| k == "GITHUB_TOKEN"));
+
+    let dry_entry = execute_wrap_plan(&gui_opts, &plan, &home).expect("dry run");
+    assert_eq!(dry_entry.status, "dry-run");
+
+    // Execute a real benign CLI command and verify session tracking records exit status.
+    let run_cmd = if cfg!(windows) {
+        vec!["cmd".to_string(), "/C".to_string(), "exit 0".to_string()]
+    } else {
+        vec!["sh".to_string(), "-c".to_string(), "exit 0".to_string()]
+    };
+    let cli_opts = WrapOptions {
+        project_name: "demo".to_string(),
+        harness: HarnessKind::Custom,
+        model: None,
+        worktree: wt.clone(),
+        proxy_url: None,
+        user_data_dir: None,
+        force_gui: false,
+        detach: false,
+        dry_run: false,
+        allow_env: Vec::new(),
+        command: run_cmd,
+    };
+    let cli_plan =
+        build_wrap_plan(&cli_opts, &home, None, std::env::var_os("PATH").as_deref()).expect("plan");
+    let finished = execute_wrap_plan(&cli_opts, &cli_plan, &home).expect("execute wrap");
+    assert_eq!(finished.status, "exited");
+    assert!(finished.pid.is_some());
+
+    let reg = load_sessions(&home).expect("load sessions");
+    assert_eq!(reg.sessions.len(), 1);
+    let table = format_sessions_table(&reg);
+    assert!(table.contains(&finished.id));
+    assert!(table.contains("exited"));
+    assert!(format_sessions_table(&Default::default()).contains("No wrapped sessions"));
+    save_sessions(&home, &reg).expect("save sessions");
+    assert!(crate::wrap::stop_session(&home, "missing-id").is_err());
+
+    assert!(HarnessKind::Antigravity.is_gui());
+    assert!(HarnessKind::Vscode.is_gui());
+    assert!(!HarnessKind::Opencode.is_gui());
+    assert!(!HarnessKind::Claude.is_gui());
+    assert_eq!(HarnessKind::Custom.as_str(), "custom");
+}
+
+#[test]
+fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
+    use crate::tui::{render_tui_frame, run_tui, TuiSnapshot};
+    use crate::wizard::{normalize_dragged_path, recommend_next_step, run_guided_wizard};
+    use ledger_core::WorkflowPhase;
+    use std::io::Cursor;
+
+    // Next-step recommendations cover every workflow phase.
+    for phase in [
+        None,
+        Some(WorkflowPhase::Uninitialized),
+        Some(WorkflowPhase::AwaitingBlueprintAudit),
+        Some(WorkflowPhase::AwaitingBlueprintRevision),
+        Some(WorkflowPhase::AwaitingBlueprintConfirm),
+        Some(WorkflowPhase::AwaitingDagConfirm),
+        Some(WorkflowPhase::AutonomousExecution),
+        Some(WorkflowPhase::AwaitingExternalVerification),
+        Some(WorkflowPhase::AwaitingSeal),
+        Some(WorkflowPhase::Sealed),
+    ] {
+        let rec = recommend_next_step(phase);
+        assert!(!rec.stage_label.is_empty());
+        assert!(!rec.suggested_command.is_empty());
+    }
+    assert_eq!(
+        normalize_dragged_path("  \"/tmp/my intent.md\"  "),
+        "/tmp/my intent.md"
+    );
+    assert_eq!(normalize_dragged_path("'/tmp/dag.json'"), "/tmp/dag.json");
+    assert_eq!(normalize_dragged_path("plain goal"), "plain goal");
+
+    let tmp = TempDir::new("axl-wizard-tui");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("sample-app");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    let intent_file = proj.join("intent.md");
+    fs::write(&intent_file, "# Goal\n").expect("write intent");
+
+    // First interactive run registers cwd, chooses agent [2] (codex), and accepts dragged file path.
+    let mut input = Cursor::new(format!("2\n\"{}\"\n", intent_file.display()));
+    let mut out = Vec::new();
+    run_guided_wizard(&home, &proj, None, false, &mut input, &mut out).expect("wizard run 1");
+    let text1 = String::from_utf8(out).expect("utf8");
+    assert!(text1.contains("Registered current directory"));
+    assert!(text1.contains("codex"));
+    assert!(text1.contains("Selected artifact:"));
+
+    // Second run lists existing project, selects via 'a' add flow, picks agent 1, and prints note.
+    let mut input2 = Cursor::new("a\n\n1\nmy new goal\n");
+    let mut out2 = Vec::new();
+    run_guided_wizard(&home, &proj, None, false, &mut input2, &mut out2).expect("wizard run 2");
+    let text2 = String::from_utf8(out2).expect("utf8");
+    assert!(text2.contains("Select a project"));
+    assert!(text2.contains("Captured note: my new goal"));
+
+    // Non-interactive run with explicit selector.
+    let mut input3 = Cursor::new("");
+    let mut out3 = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("sample-app"),
+        true,
+        &mut input3,
+        &mut out3,
+    )
+    .expect("wizard non-interactive");
+    assert!(String::from_utf8(out3)
+        .expect("utf8")
+        .contains("Suggested:"));
+
+    // TUI snapshot renderer (plain & ANSI color).
+    let snap = TuiSnapshot {
+        project_name: "sample-app".to_string(),
+        project_index: 1,
+        project_total: 1,
+        agent_label: "codex".to_string(),
+        sandbox_label: "none".to_string(),
+        install_label: "Global CLI",
+        phase: Some(WorkflowPhase::AutonomousExecution),
+        height: 4,
+        tasks: vec![ledger_core::TaskState {
+            id: "t1".to_string(),
+            target_module: "src/lib.rs".to_string(),
+            depends_on: Vec::new(),
+            status: ledger_core::TaskStatus::Completed,
+            locked_by: None,
+            lease_until_ns: None,
+            retry_count: 0,
+            pending_base_commit: None,
+            pending_commit: None,
+        }],
+        blocks: Vec::new(),
+        sessions: vec![crate::wrap::SessionEntry {
+            id: "sess-1".to_string(),
+            project: "sample-app".to_string(),
+            harness: "codex".to_string(),
+            model: None,
+            command: "codex".to_string(),
+            pid: Some(42),
+            worktree: proj.clone(),
+            user_data_dir: None,
+            proxy_url: None,
+            started_unix_secs: 1,
+            status: "running".to_string(),
+        }],
+    };
+    let plain_frame = render_tui_frame(&snap, false);
+    assert!(plain_frame.contains("Verification & Commit Velocity"));
+    assert!(plain_frame.contains("Pipeline & Quick Actions"));
+    assert!(plain_frame.contains("4. Build [active]"));
+    assert!(plain_frame.contains("100%"));
+    assert!(plain_frame.contains("[RUNNING]"));
+    assert!(!plain_frame.contains("\x1b["));
+
+    let color_frame = render_tui_frame(&snap, true);
+    assert!(color_frame.contains("\x1b["));
+
+    // Interactive TUI loop handles p, w, a, ?, unknown, r, and q cleanly.
+    let mut tui_in = Cursor::new("p\nw\na\n? status\nbogus\nr\nq\n");
+    let mut tui_out = Vec::new();
+    run_tui(&home, None, false, true, &mut tui_in, &mut tui_out).expect("tui loop");
+    let tui_text = String::from_utf8(tui_out).expect("utf8");
+    assert!(tui_text.contains("Suggested:"));
+    assert!(tui_text.contains("Unknown TUI action 'bogus'"));
+}
+
+#[test]
+fn axl_cli_new_subcommands_dispatch_cleanly() {
+    let tmp = TempDir::new("axl-cli-subcmds");
+    let repo = tmp.path.join("my-repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    // `install --local` copies the running test binary into .axl/bin/axL(.exe).
+    let install_out = run_cli(&[
+        "axL",
+        "install",
+        "--local",
+        "--dir",
+        repo.to_str().expect("utf8"),
+    ])
+    .expect("install --local");
+    assert!(install_out.contains("installed_local="));
+    assert!(install_out.contains(".axl"));
+
+    // `launch` with no harness lists detected tools (or prints none message).
+    let launch_list = run_cli(&["axL", "launch"]).expect("launch list");
+    assert!(launch_list.contains("Installed harnesses:"));
+
+    // `wrap --dry-run` returns a valid dry-run session summary.
+    let wrap_dry = run_cli(&[
+        "axL",
+        "wrap",
+        "--dry-run",
+        "--project",
+        "demo",
+        "--harness",
+        "custom",
+        "--worktree",
+        repo.to_str().expect("utf8"),
+        "--",
+        "echo",
+        "hi",
+    ])
+    .expect("wrap dry-run");
+    assert!(wrap_dry.contains("status=dry-run"));
+
+    // `tui --once --plain` renders a clean single-frame dashboard.
+    let tui_once = run_cli(&["axL", "tui", "--once", "--plain"]).expect("tui once");
+    assert!(tui_once.contains("axL v"));
+    assert!(tui_once.contains("Interactive Workspace & Guided Next Step"));
+}
+
+#[test]
+fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
+    use crate::tui::{render_tui_frame, run_tui, TuiSnapshot};
+    use crate::wizard::run_guided_wizard;
+    use crate::wrap::{build_wrap_plan, execute_wrap_plan, HarnessKind, WrapOptions};
+    use crate::{execute_command_with_home, Command};
+    use ledger_core::WorkflowPhase;
+    use ledger_proto::{sign_block, Block, Tx, GENESIS_PREV_HASH};
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-cov-deep");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("proj-one");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+
+    // Dispatch all new subcommands cleanly through an isolated axl_home.
+    let run_home = |cmd: Command| -> Result<String, CliError> {
+        let mut buf = Vec::new();
+        execute_command_with_home(cmd, None, false, &home, &stop, &mut buf)?;
+        Ok(String::from_utf8(buf).expect("utf8"))
+    };
+
+    assert!(run_home(Command::Projects)
+        .expect("projects empty")
+        .contains("No registered projects"));
+    assert!(run_home(Command::Add {
+        path: Some(proj.clone()),
+        name: None,
+        agent: None,
+        model: None,
+    })
+    .expect("add default name")
+    .contains("registered=proj-one"));
+    assert!(run_home(Command::Wrap {
+        project: Some("explicit-proj".to_string()),
+        harness: HarnessKind::Claude,
+        model: None,
+        worktree: None,
+        proxy_url: None,
+        user_data_dir: None,
+        gui: false,
+        detach: false,
+        dry_run: true,
+        allow_env: Vec::new(),
+        command: Vec::new(),
+    })
+    .expect("wrap claude dry")
+    .contains("harness=claude"));
+    assert!(run_home(Command::Wrap {
+        project: Some("explicit-proj".to_string()),
+        harness: HarnessKind::Opencode,
+        model: None,
+        worktree: None,
+        proxy_url: None,
+        user_data_dir: None,
+        gui: false,
+        detach: false,
+        dry_run: true,
+        allow_env: Vec::new(),
+        command: Vec::new(),
+    })
+    .expect("wrap opencode dry")
+    .contains("harness=opencode"));
+    // Check `resolve_wrap_project` with an empty registry and explicit `worktree`.
+    let empty_wrap_home = tmp.path.join(".axl-empty-wrap");
+    let mut ew_buf = Vec::new();
+    execute_command_with_home(
+        Command::Wrap {
+            project: None,
+            harness: HarnessKind::Codex,
+            model: None,
+            worktree: Some(proj.clone()),
+            proxy_url: None,
+            user_data_dir: None,
+            gui: false,
+            detach: false,
+            dry_run: true,
+            allow_env: Vec::new(),
+            command: Vec::new(),
+        },
+        None,
+        false,
+        &empty_wrap_home,
+        &stop,
+        &mut ew_buf,
+    )
+    .expect("empty registry wrap");
+    assert!(String::from_utf8(ew_buf)
+        .expect("utf8")
+        .contains("project=proj-one"));
+    // Also test `resolve_wrap_project` using `cwd` fallback (both project and worktree None).
+    let mut cw_buf = Vec::new();
+    execute_command_with_home(
+        Command::Launch {
+            harness: Some(HarnessKind::Codex),
+            project: None,
+            model: None,
+            worktree: None,
+            proxy_url: None,
+            detach: false,
+            dry_run: true,
+        },
+        None,
+        false,
+        &empty_wrap_home,
+        &stop,
+        &mut cw_buf,
+    )
+    .expect("cwd fallback launch");
+    assert!(String::from_utf8(cw_buf)
+        .expect("utf8")
+        .contains("harness=codex"));
+    assert!(run_home(Command::Add {
+        path: Some(proj.clone()),
+        name: Some("proj-one".to_string()),
+        agent: Some("codex".to_string()),
+        model: Some("codex-default".to_string()),
+    })
+    .expect("add")
+    .contains("registered=proj-one"));
+    assert!(run_home(Command::Projects)
+        .expect("projects list")
+        .contains("* proj-one"));
+    assert!(run_home(Command::Use { project: None })
+        .expect("use list")
+        .contains("proj-one"));
+    assert!(run_home(Command::Use {
+        project: Some("proj-one".to_string()),
+    })
+    .expect("use switch")
+    .contains("active=proj-one"));
+    assert!(run_home(Command::Install {
+        local: false,
+        dir: Some(proj.clone()),
+    })
+    .is_err());
+    assert!(run_home(Command::Install {
+        local: true,
+        dir: Some(proj.clone()),
+    })
+    .expect("install local")
+    .contains("installed_local="));
+    assert!(run_home(Command::Launch {
+        harness: None,
+        project: None,
+        model: None,
+        worktree: None,
+        proxy_url: None,
+        detach: false,
+        dry_run: true,
+    })
+    .expect("launch list")
+    .contains("Installed harnesses:"));
+    assert!(run_home(Command::Launch {
+        harness: Some(HarnessKind::Antigravity),
+        project: None,
+        model: Some("gemini-4-neon".to_string()),
+        worktree: Some(proj.clone()),
+        proxy_url: Some("http://127.0.0.1:8888".to_string()),
+        detach: false,
+        dry_run: true,
+    })
+    .expect("launch dry run")
+    .contains("status=dry-run"));
+    assert!(run_home(Command::Wrap {
+        project: None,
+        harness: HarnessKind::Custom,
+        model: None,
+        worktree: Some(proj.clone()),
+        proxy_url: None,
+        user_data_dir: Some(tmp.path.join("custom-profile")),
+        gui: true,
+        detach: false,
+        dry_run: true,
+        allow_env: Vec::new(),
+        command: vec!["echo".to_string(), "ok".to_string()],
+    })
+    .expect("wrap gui dry")
+    .contains("status=dry-run"));
+    assert!(run_home(Command::Ps)
+        .expect("ps empty")
+        .contains("No wrapped sessions"));
+    assert!(run_home(Command::Next {
+        project: Some("proj-one".to_string()),
+        non_interactive: true,
+    })
+    .expect("next")
+    .contains("Stage:"));
+    assert!(run_home(Command::Tui {
+        once: true,
+        plain: true,
+    })
+    .expect("tui once")
+    .contains("axL v"));
+
+    // Spawn a real detached process, verify `ps` + `stop` terminate it cleanly.
+    let sleep_cmd = if cfg!(windows) {
+        vec![
+            "powershell".to_string(),
+            "-NoProfile".to_string(),
+            "-Command".to_string(),
+            "Start-Sleep -Seconds 30".to_string(),
+        ]
+    } else {
+        vec!["sleep".to_string(), "30".to_string()]
+    };
+    let detach_opts = WrapOptions {
+        project_name: "proj-one".to_string(),
+        harness: HarnessKind::Custom,
+        model: None,
+        worktree: proj.clone(),
+        proxy_url: None,
+        user_data_dir: None,
+        force_gui: false,
+        detach: true,
+        dry_run: false,
+        allow_env: Vec::new(),
+        command: sleep_cmd,
+    };
+    let detach_plan = build_wrap_plan(
+        &detach_opts,
+        &home,
+        None,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .expect("detach plan");
+    let detached = execute_wrap_plan(&detach_opts, &detach_plan, &home).expect("spawn detached");
+    assert_eq!(detached.status, "running");
+    assert!(run_home(Command::Ps)
+        .expect("ps running")
+        .contains(&detached.id));
+    let stop_out = run_home(Command::Stop {
+        session: detached.id.clone(),
+    })
+    .expect("stop detached");
+    assert!(stop_out.contains("status=stopped"));
+
+    // Wrap non-zero exit records `failed(...)` and missing binary returns Err.
+    let fail_cmd = if cfg!(windows) {
+        vec!["cmd".to_string(), "/C".to_string(), "exit 7".to_string()]
+    } else {
+        vec!["sh".to_string(), "-c".to_string(), "exit 7".to_string()]
+    };
+    let fail_opts = WrapOptions {
+        command: fail_cmd,
+        detach: false,
+        ..detach_opts.clone()
+    };
+    let fail_plan = build_wrap_plan(&fail_opts, &home, None, std::env::var_os("PATH").as_deref())
+        .expect("fail plan");
+    let failed = execute_wrap_plan(&fail_opts, &fail_plan, &home).expect("run fail");
+    assert_eq!(failed.status, "failed(7)");
+
+    let missing_opts = WrapOptions {
+        command: vec!["nonexistent-axl-wrap-bin-9999".to_string()],
+        detach: false,
+        ..detach_opts
+    };
+    let missing_plan = build_wrap_plan(&missing_opts, &home, None, None).expect("missing plan");
+    assert!(execute_wrap_plan(&missing_opts, &missing_plan, &home).is_err());
+
+    // Render TUI frame with blocks exercising every stream badge and sparkline height.
+    let signer = ledger_proto::SigningKey::from_bytes(&[0x55; 32]);
+    let mk = |height: u64, tx: Tx| -> Block {
+        sign_block(
+            &signer,
+            height,
+            GENESIS_PREV_HASH,
+            1_000 + height as i64,
+            tx,
+        )
+        .expect("sign")
+    };
+    let blocks = vec![
+        mk(
+            0,
+            Tx::IntentSubmitted {
+                instructions_hash: [1; 32],
+                external_auditor_pubkey: [2; 32],
+                oracle_pubkey: [3; 32],
+                coordinator_pubkey: [4; 32],
+            },
+        ),
+        mk(
+            1,
+            Tx::BlueprintValidated {
+                audit_report_hash: [5; 32],
+                draft_spec_manifest_hash: [6; 32],
+            },
+        ),
+        mk(
+            2,
+            Tx::BlueprintConfirmed {
+                frozen_spec_manifest: Vec::new(),
+            },
+        ),
+        mk(3, Tx::DagConfirmed { tasks: Vec::new() }),
+        mk(
+            4,
+            Tx::LockClaim {
+                task_id: "t1".to_string(),
+                lease_until_ns: 99,
+            },
+        ),
+        mk(
+            5,
+            Tx::ProofCandidate {
+                task_id: "t1".to_string(),
+                base_commit_hash: "aaaa".to_string(),
+                git_commit_hash: "bbbb".to_string(),
+            },
+        ),
+        mk(
+            6,
+            Tx::ProofVerified {
+                task_id: "t1".to_string(),
+                git_commit_hash: "bbbb".to_string(),
+                artifact_hash: [7; 32],
+            },
+        ),
+        mk(
+            7,
+            Tx::ProofVerifiedWithMetrics {
+                task_id: "t2".to_string(),
+                git_commit_hash: "cccc".to_string(),
+                artifact_hash: [8; 32],
+                metrics: ledger_proto::OracleMetrics {
+                    cycles: 100,
+                    allocations: 2,
+                    wall_ms: 5,
+                    rlimit: Some(1000),
+                    solver_version: Some("v1".to_string()),
+                },
+            },
+        ),
+        mk(
+            8,
+            Tx::ProofRejected {
+                task_id: "t3".to_string(),
+                git_commit_hash: "dddd".to_string(),
+                error_log_hash: [10; 32],
+            },
+        ),
+        mk(
+            9,
+            Tx::WorkVerified {
+                test_report_hash: [11; 32],
+                final_commit_hash: "eeee".to_string(),
+            },
+        ),
+        mk(
+            10,
+            Tx::BlueprintSealed {
+                final_tip_hash: [12; 32],
+            },
+        ),
+        mk(
+            11,
+            Tx::AgentRegister {
+                worker_pubkey: [13; 32],
+                role: ledger_proto::AgentRole::Worker,
+                model_tier: "tier-1".to_string(),
+            },
+        ),
+    ];
+    for phase in [
+        None,
+        Some(WorkflowPhase::Uninitialized),
+        Some(WorkflowPhase::AwaitingBlueprintAudit),
+        Some(WorkflowPhase::AwaitingBlueprintConfirm),
+        Some(WorkflowPhase::AutonomousExecution),
+        Some(WorkflowPhase::AwaitingSeal),
+        Some(WorkflowPhase::Sealed),
+    ] {
+        let frame = render_tui_frame(
+            &TuiSnapshot {
+                project_name: "proj-one".to_string(),
+                project_index: 1,
+                project_total: 1,
+                agent_label: "codex".to_string(),
+                sandbox_label: "none".to_string(),
+                install_label: "Local CLI",
+                phase,
+                height: 11,
+                tasks: Vec::new(),
+                blocks: blocks.clone(),
+                sessions: Vec::new(),
+            },
+            true,
+        );
+        assert!(frame.contains("Velocity:"));
+    }
+
+    // Render earlier blocks too (IntentSubmitted..LockClaim) plus a long session path to exercise
+    // every `classify_block` variant and `truncate`.
+    let early_frame = render_tui_frame(
+        &TuiSnapshot {
+            project_name: "proj-one".to_string(),
+            project_index: 1,
+            project_total: 1,
+            agent_label: "codex".to_string(),
+            sandbox_label: "none".to_string(),
+            install_label: "Local CLI",
+            phase: Some(WorkflowPhase::AwaitingBlueprintConfirm),
+            height: 5,
+            tasks: Vec::new(),
+            blocks: blocks[..5].to_vec(),
+            sessions: vec![crate::wrap::SessionEntry {
+                id: "sess-very-long-id".to_string(),
+                project: "proj-one".to_string(),
+                harness: "antigravity".to_string(),
+                model: None,
+                command: "agy".to_string(),
+                pid: Some(99),
+                worktree: proj.join("very-long-nested-worktree-directory-name-for-truncation"),
+                user_data_dir: None,
+                proxy_url: None,
+                started_unix_secs: 1,
+                status: "exited".to_string(),
+            }],
+        },
+        false,
+    );
+    assert!(early_frame.contains("Gate 1: Intent submitted"));
+    assert!(early_frame.contains("Gate 3: Blueprint frozen"));
+    assert!(early_frame.contains("[EXITED]"));
+    assert!(early_frame.contains("..."));
+
+    // Wizard numeric selection, empty-enter selection, and live ledgerd snapshot.
+    let mut wiz_in = Cursor::new("1\n\n");
+    let mut wiz_out = Vec::new();
+    run_guided_wizard(&home, &proj, None, false, &mut wiz_in, &mut wiz_out).expect("wizard num");
+    assert!(String::from_utf8(wiz_out)
+        .expect("utf8")
+        .contains("proj-one"));
+
+    let mut wiz_in2 = Cursor::new("\n\n");
+    let mut wiz_out2 = Vec::new();
+    run_guided_wizard(&home, &proj, None, false, &mut wiz_in2, &mut wiz_out2)
+        .expect("wizard enter");
+    assert!(String::from_utf8(wiz_out2)
+        .expect("utf8")
+        .contains("proj-one"));
+
+    // Live ledgerd server exercises TUI `build_snapshot` and wizard live phase lookup.
+    let pid = std::process::id();
+    let propose_addr = format!("inproc://axl-live-tui-{pid}-p");
+    let tip_addr = format!("inproc://axl-live-tui-{pid}-t");
+    let loaded = crate::config::init_workspace(&crate::config::InitOptions {
+        root_dir: proj.clone(),
+        repo: proj.clone(),
+        keys_dir: Some(tmp.path.join("keys")),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        force: true,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
+    })
+    .expect("init live");
+    let srv = ledgerd::SequencerServer::start(ledgerd::SequencerConfig {
+        ledger_path: loaded.ledger_path(),
+        meta_ledger_path: loaded.meta_ledger_path(),
+        blobs_dir: None,
+        human_root_pubkey: decode_hex_32("human", loaded.pubkey(KeyRole::Human)).expect("pk"),
+        propose_addr,
+        tip_addr,
+        max_clock_skew_ns: None,
+        http: None,
+    })
+    .expect("start srv");
+    let mut live_in = Cursor::new("");
+    let mut live_out = Vec::new();
+    run_tui(
+        &home,
+        Some(&loaded),
+        true,
+        true,
+        &mut live_in,
+        &mut live_out,
+    )
+    .expect("live tui");
+    assert!(String::from_utf8(live_out)
+        .expect("utf8")
+        .contains("1. Plan"));
+
+    // Verify `build_wrap_plan` injects ledger endpoints when LoadedConfig is present.
+    let cfg_wrap_plan = build_wrap_plan(
+        &WrapOptions {
+            project_name: "proj-live".to_string(),
+            harness: HarnessKind::Vscode,
+            model: None,
+            worktree: proj.clone(),
+            proxy_url: None,
+            user_data_dir: None,
+            force_gui: true,
+            detach: false,
+            dry_run: true,
+            allow_env: Vec::new(),
+            command: vec!["code".to_string()],
+        },
+        &home,
+        Some(&loaded),
+        None,
+    )
+    .expect("cfg wrap plan");
+    assert!(cfg_wrap_plan
+        .env_set
+        .iter()
+        .any(|(k, _)| k == "AXIOMLEDGER_LEDGER_PROPOSE"));
+    assert!(cfg_wrap_plan
+        .env_set
+        .iter()
+        .any(|(k, _)| k == "AXIOMLEDGER_LEDGER_TIP"));
+    assert!(cfg_wrap_plan.user_data_dir.is_some());
+
+    // Live wizard hits the live `ledgerd` state branch and formats artifact command suggestions.
+    let mut wiz_live_in = Cursor::new(format!("\"{}\"\n", proj.join("intent.md").display()));
+    let mut wiz_live_out = Vec::new();
+    fs::write(proj.join("intent.md"), "# Live goal\n").expect("write intent");
+    let mut reg_live = crate::registry::load_registry(&home).expect("load reg");
+    reg_live.upsert(
+        crate::registry::ProjectEntry {
+            name: "proj-live".to_string(),
+            path: proj.clone(),
+            config_path: Some(loaded.config_path.clone()),
+            agent_preset: Some("codex".to_string()),
+            model: Some("codex-default".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+        },
+        true,
+    );
+    crate::registry::save_registry(&home, &reg_live).expect("save reg");
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("proj-live"),
+        false,
+        &mut wiz_live_in,
+        &mut wiz_live_out,
+    )
+    .expect("live wizard");
+    assert!(String::from_utf8(wiz_live_out)
+        .expect("utf8")
+        .contains("submit-intent --file"));
+
+    assert!(crate::wizard::command_for_artifact(
+        Some(WorkflowPhase::AwaitingBlueprintAudit),
+        "audit.md"
+    )
+    .contains("audit-blueprint"));
+    assert!(crate::wizard::command_for_artifact(
+        Some(WorkflowPhase::AwaitingDagConfirm),
+        "dag.json"
+    )
+    .contains("confirm-dag"));
+    assert!(crate::wizard::command_for_artifact(
+        Some(WorkflowPhase::AwaitingExternalVerification),
+        "report.md"
+    )
+    .contains("verify-work"));
+    assert!(
+        crate::wizard::command_for_artifact(Some(WorkflowPhase::Sealed), "bp.json")
+            .contains("pre-audit")
+    );
+
+    assert!(run_home(Command::Use {
+        project: Some("does-not-exist".to_string()),
+    })
+    .is_err());
+
+    // Exercise `resolve_axl_home`, `default_editor_user_dir` (source_user_dir=None),
+    // `sanitize_component("")`, `stop_session` on an already-exited PID, wizard selection by name,
+    // and TUI `build_snapshot` fallback from an empty registry using LoadedConfig.
+    let _resolved_home = crate::registry::resolve_axl_home();
+    let _iso_default =
+        crate::wrap::prepare_isolated_gui_profile(&home, "---", HarnessKind::Cursor, None, None)
+            .expect("default profile");
+    let _iso_empty_name =
+        crate::wrap::prepare_isolated_gui_profile(&home, "", HarnessKind::Vscode, None, None)
+            .expect("empty sanitized profile");
+    assert_eq!(HarnessKind::Antigravity.as_str(), "antigravity");
+    assert!(HarnessKind::Custom.candidate_binaries().is_empty());
+    // Render TUI frame containing Tx::AgentRegister (`_ => [INFO]` branch).
+    let info_frame = render_tui_frame(
+        &TuiSnapshot {
+            project_name: "proj-live".to_string(),
+            project_index: 1,
+            project_total: 1,
+            agent_label: "codex".to_string(),
+            sandbox_label: "none".to_string(),
+            install_label: "Global CLI",
+            phase: Some(WorkflowPhase::AutonomousExecution),
+            height: 12,
+            tasks: Vec::new(),
+            blocks: blocks[11..].to_vec(),
+            sessions: Vec::new(),
+        },
+        false,
+    );
+    assert!(info_frame.contains("[INFO]"));
+    // Non-interactive wizard on a fresh empty home registers cwd and returns Stage: Offline.
+    let mut wiz_empty_in = Cursor::new("");
+    let mut wiz_empty_out = Vec::new();
+    run_guided_wizard(
+        &tmp.path.join(".axl-wiz-empty"),
+        &proj,
+        None,
+        true,
+        &mut wiz_empty_in,
+        &mut wiz_empty_out,
+    )
+    .expect("wizard empty non-interactive");
+    assert!(String::from_utf8(wiz_empty_out)
+        .expect("utf8")
+        .contains("Stage:"));
+    // Wizard pressing Enter keeps plan without note/artifact when offline.
+    let mut wiz_noop_in = Cursor::new("\n\n");
+    let mut wiz_noop_out = Vec::new();
+    run_guided_wizard(
+        &tmp.path.join(".axl-wiz-empty"),
+        &proj,
+        None,
+        false,
+        &mut wiz_noop_in,
+        &mut wiz_noop_out,
+    )
+    .expect("wizard noop");
+    assert!(String::from_utf8(wiz_noop_out)
+        .expect("utf8")
+        .contains("Suggested:"));
+    // Wizard picking unknown agent defaults to choice 1 (antigravity).
+    let mut wiz_default_agent_in = Cursor::new("99\nq\n");
+    let mut wiz_default_agent_out = Vec::new();
+    run_guided_wizard(
+        &tmp.path.join(".axl-wiz-def"),
+        &proj,
+        None,
+        false,
+        &mut wiz_default_agent_in,
+        &mut wiz_default_agent_out,
+    )
+    .expect("wizard default agent");
+    assert!(String::from_utf8(wiz_default_agent_out)
+        .expect("utf8")
+        .contains("antigravity"));
+    let mut sreg = crate::wrap::load_sessions(&home).expect("load sessions");
+    sreg.sessions.push(crate::wrap::SessionEntry {
+        id: "sess-dead".to_string(),
+        project: "proj-one".to_string(),
+        harness: "custom".to_string(),
+        model: None,
+        command: "noop".to_string(),
+        pid: Some(999_999_999),
+        worktree: proj.clone(),
+        user_data_dir: None,
+        proxy_url: None,
+        started_unix_secs: 1,
+        status: "running".to_string(),
+    });
+    crate::wrap::save_sessions(&home, &sreg).expect("save dead session");
+    assert!(crate::wrap::stop_session(&home, "sess-dead").is_err());
+
+    // Wizard picking project by explicit name and adding a custom non-cwd path.
+    let mut wiz_by_name_in = Cursor::new("proj-live\n\n");
+    let mut wiz_by_name_out = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        None,
+        false,
+        &mut wiz_by_name_in,
+        &mut wiz_by_name_out,
+    )
+    .expect("wizard by name");
+    assert!(String::from_utf8(wiz_by_name_out)
+        .expect("utf8")
+        .contains("proj-live"));
+
+    let empty_home = tmp.path.join(".axl-empty");
+    let mut empty_tui_in = Cursor::new("");
+    let mut empty_tui_out = Vec::new();
+    run_tui(
+        &empty_home,
+        Some(&loaded),
+        true,
+        true,
+        &mut empty_tui_in,
+        &mut empty_tui_out,
+    )
+    .expect("tui empty registry with cfg");
+    assert!(String::from_utf8(empty_tui_out)
+        .expect("utf8")
+        .contains("proj-one"));
+
+    let mut add_path_in = Cursor::new(format!("a\n{}\n2\n\n", proj.display()));
+    let mut add_path_out = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        None,
+        false,
+        &mut add_path_in,
+        &mut add_path_out,
+    )
+    .expect("wizard add explicit path");
+    assert!(String::from_utf8(add_path_out)
+        .expect("utf8")
+        .contains("proj-one"));
+
+    srv.shutdown().expect("shutdown");
+
+    // `axL init --local` keeps keys inside <repo>/.axiomledger/keys.
+    let local_proj = tmp.path.join("local-srv");
+    fs::create_dir_all(&local_proj).expect("mkdir local");
+    let init_local_out = run_home(Command::Init {
+        dir: Some(local_proj.clone()),
+        repo: None,
+        keys_dir: None,
+        propose_addr: format!("inproc://axl-loc-{pid}-p"),
+        tip_addr: format!("inproc://axl-loc-{pid}-t"),
+        force: false,
+        unsafe_plaintext_keys: true,
+        local: true,
+        no_register: false,
+    })
+    .expect("init --local");
+    assert!(init_local_out.contains("initialized="));
+    assert!(local_proj.join(".axiomledger/keys/human.key").is_file());
 }

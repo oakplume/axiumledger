@@ -10,6 +10,10 @@ description = "Unified AxiomLedger CLI, process-isolated daemon supervisor, and 
 name = "axiomledger"
 path = "src/main.rs"
 
+[[bin]]
+name = "axL"
+path = "src/axl_main.rs"
+
 [dependencies]
 argon2 = "0.5"
 blake3 = "1.5"
