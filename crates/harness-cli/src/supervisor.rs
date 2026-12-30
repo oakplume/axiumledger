@@ -146,23 +146,10 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
         ledgerd_args.push("--tls-client-ca".to_string());
         ledgerd_args.push(ca.to_string_lossy().into_owned());
     }
-    let effective_assistant = if let Some(cmd) = &opts.assistant_cmd {
-        Some((cmd.clone(), opts.assistant_args.clone()))
-    } else if let Some(cmd) = &opts.worker_cmd {
-        Some((cmd.clone(), opts.worker_args.clone()))
-    } else {
-        match opts.worker {
-            Some(WorkerPreset::Codex) => Some((
-                "codex".to_string(),
-                vec!["exec".to_string(), "{prompt}".to_string()],
-            )),
-            Some(WorkerPreset::Opencode) => Some((
-                "opencode".to_string(),
-                vec!["run".to_string(), "{prompt}".to_string()],
-            )),
-            _ => None,
-        }
-    };
+    let effective_assistant = opts
+        .assistant_cmd
+        .as_ref()
+        .map(|cmd| (cmd.clone(), opts.assistant_args.clone()));
     if let Some((cmd, args)) = effective_assistant {
         ledgerd_args.push("--assistant-cmd".to_string());
         ledgerd_args.push(cmd);

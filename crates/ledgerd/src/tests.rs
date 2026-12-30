@@ -1781,6 +1781,8 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
         http: Some(crate::HttpServerConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             api_token: Some("enterprise-secret-42".to_string()),
+            session_issuer_pubkey: None,
+            session_aud: "axiomledger-local".to_string(),
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
@@ -2417,6 +2419,8 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
         crate::HttpServerConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             api_token: None,
+            session_issuer_pubkey: None,
+            session_aud: "axiomledger-local".to_string(),
             tls_cert: Some(srv_cert_path.clone()),
             tls_key: None,
             tls_client_ca: None,
@@ -2425,6 +2429,8 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
         crate::HttpServerConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             api_token: None,
+            session_issuer_pubkey: None,
+            session_aud: "axiomledger-local".to_string(),
             tls_cert: None,
             tls_key: None,
             tls_client_ca: Some(ca_path.clone()),
@@ -2457,6 +2463,8 @@ fn http_tls_client_and_server_error_paths_and_server_only_tls() {
         http: Some(crate::HttpServerConfig {
             bind_addr: "127.0.0.1:0".to_string(),
             api_token: None,
+            session_issuer_pubkey: None,
+            session_aud: "axiomledger-local".to_string(),
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
@@ -2873,6 +2881,8 @@ fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
         http: Some(crate::HttpServerConfig {
             bind_addr: "0.0.0.0:0".to_string(),
             api_token: None,
+            session_issuer_pubkey: None,
+            session_aud: "axiomledger-local".to_string(),
             tls_cert: None,
             tls_key: None,
             tls_client_ca: None,
@@ -3159,4 +3169,130 @@ fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());
         assert!(!crate::query::tx_summary(&tx).is_empty());
     }
+}
+
+#[test]
+fn f2_f4_f6_airgap_cli_session_auth_redaction_and_assistant_400() {
+    let issuer = SigningKey::from_bytes(&[0x51; 32]);
+    let issuer_hex = crate::query::encode_hex(&issuer.verifying_key().to_bytes());
+
+    assert!(crate::cli::parse_config_from([
+        "ledgerd",
+        "--ledger",
+        "a.ledger",
+        "--meta-ledger",
+        "m.ledger",
+        "--human-root-pubkey",
+        &issuer_hex,
+        "--propose-addr",
+        "tcp://8.8.8.8:7000",
+        "--tip-addr",
+        "ipc:///tmp/ok.ipc",
+        "--airgap",
+    ])
+    .is_err());
+
+    let parsed = crate::cli::parse_config_from([
+        "ledgerd",
+        "--ledger",
+        "a.ledger",
+        "--meta-ledger",
+        "m.ledger",
+        "--human-root-pubkey",
+        &issuer_hex,
+        "--propose-addr",
+        "ipc:///tmp/p.ipc",
+        "--tip-addr",
+        "ipc:///tmp/t.ipc",
+        "--http-addr",
+        "127.0.0.1:0",
+        "--airgap",
+        "--allow-host",
+        "internal.local",
+        "--session-issuer-pubkey",
+        &issuer_hex,
+        "--session-aud",
+        "aud-local",
+    ])
+    .expect("airgap local config ok");
+    assert!(parsed.http.expect("http").session_issuer_pubkey.is_some());
+
+    let pem_begin = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let pem_end = concat!("-----END ", "RSA PRIVATE KEY-----");
+    let sample = format!(
+        "Bearer mytok \"ghp_abc123\" token=AKIA999 sk-live999 key 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef eyJhbGciOi.payload.sig {pem_begin}\nabc\n{pem_end}"
+    );
+    let redacted = crate::assistant::redact_sensitive_text(&sample);
+    assert!(!redacted.contains("mytok"));
+    assert!(!redacted.contains("ghp_abc123"));
+    assert!(!redacted.contains("AKIA999"));
+    assert!(!redacted.contains("sk-live999"));
+    assert!(!redacted.contains("eyJhbGciOi"));
+    assert!(!redacted.contains("0123456789abcdef0123456789abcdef"));
+    assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"));
+
+    let tmp = TempDirGuard::new("f2-f6-http");
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs();
+    let token = crate::session::sign_session_token(
+        &crate::session::SessionClaims {
+            sub: "auditor@local".to_string(),
+            org_id: "org1".to_string(),
+            aud: "aud-local".to_string(),
+            role: "auditor".to_string(),
+            permissions: vec!["read".to_string()],
+            iat: now_secs.saturating_sub(10),
+            exp: now_secs.saturating_add(600),
+        },
+        &issuer,
+    )
+    .expect("sign session");
+
+    let srv = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.ledger_path(),
+        meta_ledger_path: tmp.meta_path(),
+        blobs_dir: None,
+        human_root_pubkey: issuer.verifying_key().to_bytes(),
+        propose_addr: tmp.propose_addr(),
+        tip_addr: tmp.tip_addr(),
+        max_clock_skew_ns: None,
+        http: Some(crate::HttpServerConfig {
+            bind_addr: "127.0.0.1:0".to_string(),
+            api_token: None,
+            session_issuer_pubkey: Some(issuer.verifying_key().to_bytes()),
+            session_aud: "aud-local".to_string(),
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
+            assistant: None,
+        }),
+    })
+    .expect("start server");
+    let addr = srv.http_addr().expect("http addr").to_string();
+
+    let send_raw = |req: &str| -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(&addr).expect("connect");
+        stream.write_all(req.as_bytes()).expect("write");
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).expect("read");
+        resp
+    };
+
+    assert!(
+        send_raw("GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .starts_with("HTTP/1.1 401")
+    );
+    assert!(send_raw(&format!(
+        "GET /api/v1/state HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n\r\n"
+    ))
+    .starts_with("HTTP/1.1 200"));
+    assert!(send_raw(&format!(
+        "POST /api/v1/assistant HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nContent-Length: 4\r\n\r\n{{bad"
+    ))
+    .starts_with("HTTP/1.1 400"));
+
+    srv.shutdown().expect("shutdown");
 }

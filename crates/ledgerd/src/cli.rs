@@ -74,11 +74,38 @@ pub struct CliArgs {
     /// Arguments passed to `--assistant-cmd` (may be repeated; supports `{prompt}`).
     #[arg(long = "assistant-arg", allow_hyphen_values = true)]
     pub assistant_args: Vec<String>,
+
+    /// Enforce air-gap network policy on `propose_addr`, `tip_addr`, and `http_addr`.
+    #[arg(long, default_value_t = false)]
+    pub airgap: bool,
+
+    /// Additional internal hostnames allowlisted when `--airgap` is enabled (may be repeated).
+    #[arg(long = "allow-host")]
+    pub allow_hosts: Vec<String>,
+
+    /// Optional 64-hex Ed25519 public key enabling `axsess.` OAuth 2.1 / OIDC session verification.
+    #[arg(long)]
+    pub session_issuer_pubkey: Option<String>,
+
+    /// Expected `aud` claim for `axsess.` session tokens.
+    #[arg(long, default_value = "axiomledger-local")]
+    pub session_aud: String,
 }
 
 impl CliArgs {
     /// Converts parsed CLI arguments into a validated [`SequencerConfig`].
     pub fn into_config(self) -> Result<SequencerConfig, LedgerdError> {
+        if self.airgap {
+            crate::airgap::validate_airgap_endpoint(&self.propose_addr, &self.allow_hosts)?;
+            crate::airgap::validate_airgap_endpoint(&self.tip_addr, &self.allow_hosts)?;
+            if let Some(addr) = self.http_addr.as_deref() {
+                crate::airgap::validate_airgap_endpoint(addr, &self.allow_hosts)?;
+            }
+        }
+        let session_issuer_pubkey = match self.session_issuer_pubkey.as_deref() {
+            Some(hex) => Some(parse_hex_pubkey(hex)?),
+            None => None,
+        };
         let human_root_pubkey = parse_hex_pubkey(&self.human_root_pubkey)?;
         let max_clock_skew_ns = if self.max_clock_skew_secs == 0 {
             None
@@ -99,6 +126,8 @@ impl CliArgs {
         let http = self.http_addr.map(|bind_addr| HttpServerConfig {
             bind_addr,
             api_token,
+            session_issuer_pubkey,
+            session_aud: self.session_aud,
             tls_cert: self.tls_cert,
             tls_key: self.tls_key,
             tls_client_ca: self.tls_client_ca,

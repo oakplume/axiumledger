@@ -25,6 +25,8 @@ use crate::query::{
 };
 use crate::rpc::{decode_request, encode_response, ProposeResponse};
 use crate::server::{current_unix_time_ns, SequencerEngine};
+use crate::session::verify_session_token;
+use ledger_proto::PubKey32;
 
 const CONTROL_PLANE_HTML: &str = include_str!("ui.html");
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -36,6 +38,7 @@ const ACCEPT_POLL_SLEEP: Duration = Duration::from_millis(25);
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const SSE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(250);
 const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'\r\n";
+const HSTS_HEADER: &str = "Strict-Transport-Security: max-age=31536000; includeSubDomains\r\n";
 
 /// Configuration for the optional distributed HTTP/HTTPS(+mTLS) Control Plane server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,10 @@ pub struct HttpServerConfig {
     pub bind_addr: String,
     /// Optional Bearer token required for `/api/*` and `/metrics` endpoints.
     pub api_token: Option<String>,
+    /// Optional Ed25519 issuer public key enabling short-lived `axsess.` session tokens (ADR-0002).
+    pub session_issuer_pubkey: Option<PubKey32>,
+    /// Expected `aud` claim for `axsess.` session tokens.
+    pub session_aud: String,
     /// PEM-encoded TLS server certificate chain (enables HTTPS when paired with `tls_key`).
     pub tls_cert: Option<PathBuf>,
     /// PEM-encoded TLS server private key.
@@ -166,6 +173,11 @@ pub fn build_rustls_server_config(
     Ok(Arc::new(config))
 }
 
+struct HttpAuthConfig {
+    api_token: Option<String>,
+    session_auth: Option<(PubKey32, String)>,
+}
+
 /// Starts the HTTP/HTTPS(+mTLS) server loop on a background thread and returns the bound address.
 pub(crate) fn start_http_server(
     config: HttpServerConfig,
@@ -198,15 +210,21 @@ pub(crate) fn start_http_server(
     listener.set_nonblocking(true)?;
     let local_addr = listener.local_addr()?;
     let bound_addr = local_addr.to_string();
-    let api_token = config.api_token.map(Arc::new);
+    let bearer_auth_enabled = config.api_token.is_some();
+    let auth = Arc::new(HttpAuthConfig {
+        api_token: config.api_token,
+        session_auth: config
+            .session_issuer_pubkey
+            .map(|pk| (pk, config.session_aud)),
+    });
     let assistant = config.assistant.map(Arc::new);
     let active_connections = Arc::new(AtomicUsize::new(0));
 
-    if !local_addr.ip().is_loopback() && (tls_config.is_none() || api_token.is_none()) {
+    if !local_addr.ip().is_loopback() && (tls_config.is_none() || !bearer_auth_enabled) {
         tracing::warn!(
             bind_addr = %bound_addr,
             tls_enabled = tls_config.is_some(),
-            bearer_auth_enabled = api_token.is_some(),
+            bearer_auth_enabled,
             "ledgerd HTTP bound to non-loopback address without both TLS and Bearer authentication"
         );
     }
@@ -227,15 +245,14 @@ pub(crate) fn start_http_server(
                         let events = Arc::clone(&events);
                         let shutdown = Arc::clone(&shutdown);
                         let tls_config = tls_config.clone();
-                        let api_token = api_token.clone();
+                        let auth = Arc::clone(&auth);
                         let assistant = assistant.clone();
                         if let Err(err) = thread::Builder::new()
                             .name("ledgerd-http-conn".to_string())
                             .spawn(move || {
                                 let _guard = conn_guard;
                                 handle_tcp_stream(
-                                    stream, tls_config, api_token, assistant, engine, events,
-                                    shutdown,
+                                    stream, tls_config, &auth, assistant, engine, events, shutdown,
                                 );
                             })
                         {
@@ -259,7 +276,7 @@ pub(crate) fn start_http_server(
 fn handle_tcp_stream(
     stream: TcpStream,
     tls_config: Option<Arc<ServerConfig>>,
-    api_token: Option<Arc<String>>,
+    auth: &HttpAuthConfig,
     assistant: Option<Arc<AssistantConfig>>,
     engine: Arc<Mutex<SequencerEngine>>,
     events: Arc<EventHub>,
@@ -278,7 +295,8 @@ fn handle_tcp_stream(
                 let tls_stream = StreamOwned::new(conn, stream);
                 handle_http_request(
                     tls_stream,
-                    api_token.as_deref(),
+                    auth,
+                    true,
                     assistant.as_deref(),
                     &engine,
                     &events,
@@ -289,7 +307,8 @@ fn handle_tcp_stream(
         },
         None => handle_http_request(
             stream,
-            api_token.as_deref(),
+            auth,
+            false,
             assistant.as_deref(),
             &engine,
             &events,
@@ -396,7 +415,8 @@ fn lock_engine(engine: &Mutex<SequencerEngine>) -> io::Result<MutexGuard<'_, Seq
 
 fn handle_http_request<S: Read + Write>(
     mut stream: S,
-    api_token: Option<&String>,
+    auth: &HttpAuthConfig,
+    tls_enabled: bool,
     assistant: Option<&AssistantConfig>,
     engine: &Arc<Mutex<SequencerEngine>>,
     events: &Arc<EventHub>,
@@ -413,6 +433,7 @@ fn handle_http_request<S: Read + Write>(
             "OK",
             "text/html; charset=utf-8",
             CONTROL_PLANE_HTML.as_bytes(),
+            tls_enabled,
         );
     }
 
@@ -423,16 +444,23 @@ fn handle_http_request<S: Read + Write>(
             "height": guard.state.height,
             "phase": format!("{:?}", guard.state.phase),
         });
-        return write_json(&mut stream, 200, "OK", &payload);
+        return write_json(&mut stream, 200, "OK", &payload, tls_enabled);
     }
 
-    if let Some(expected_token) = api_token {
-        if !is_authorized(&req, expected_token) {
+    if auth.api_token.is_some() || auth.session_auth.is_some() {
+        let now_secs = u64::try_from(current_unix_time_ns().max(0)).unwrap_or(0) / 1_000_000_000;
+        if !is_authorized(
+            &req,
+            auth.api_token.as_ref(),
+            auth.session_auth.as_ref(),
+            now_secs,
+        ) {
             return write_json(
                 &mut stream,
                 401,
                 "Unauthorized",
                 &json!({"error": "missing or invalid bearer token"}),
+                tls_enabled,
             );
         }
     }
@@ -448,12 +476,13 @@ fn handle_http_request<S: Read + Write>(
                 "OK",
                 "text/plain; version=0.0.4; charset=utf-8",
                 text.as_bytes(),
+                tls_enabled,
             )
         }
         ("GET", "/api/v1/state") => {
             let guard = lock_engine(engine)?;
             let payload = state_to_json(&guard.state, &guard.blocks, current_unix_time_ns());
-            write_json(&mut stream, 200, "OK", &payload)
+            write_json(&mut stream, 200, "OK", &payload, tls_enabled)
         }
         ("GET", "/api/v1/blocks") => {
             let from = req
@@ -476,13 +505,14 @@ fn handle_http_request<S: Read + Write>(
                 200,
                 "OK",
                 &json!({"from": start, "count": blocks.len(), "blocks": blocks}),
+                tls_enabled,
             )
         }
         ("GET", "/api/v1/query") => {
             let q = req.query.get("q").map(String::as_str).unwrap_or("");
             let guard = lock_engine(engine)?;
             let payload = execute_query(&guard.state, &guard.blocks, q, current_unix_time_ns());
-            write_json(&mut stream, 200, "OK", &payload)
+            write_json(&mut stream, 200, "OK", &payload, tls_enabled)
         }
         ("GET", "/api/v1/evidence") => {
             let slsa = req
@@ -491,20 +521,42 @@ fn handle_http_request<S: Read + Write>(
                 .is_some_and(|f| f.eq_ignore_ascii_case("slsa"));
             let guard = lock_engine(engine)?;
             let payload = build_evidence_json(&guard.state, &guard.blocks, slsa);
-            write_json(&mut stream, 200, "OK", &payload)
+            write_json(&mut stream, 200, "OK", &payload, tls_enabled)
         }
         ("GET", "/api/v1/proposals") => {
             let guard = lock_engine(engine)?;
-            write_json(&mut stream, 200, "OK", &proposals_to_json(&guard.state))
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &proposals_to_json(&guard.state),
+                tls_enabled,
+            )
         }
         ("GET", "/api/v1/profiles") => {
             let guard = lock_engine(engine)?;
-            write_json(&mut stream, 200, "OK", &profiles_to_json(&guard.state))
+            write_json(
+                &mut stream,
+                200,
+                "OK",
+                &profiles_to_json(&guard.state),
+                tls_enabled,
+            )
         }
         ("GET", "/api/v1/events") => stream_sse(&mut stream, events, shutdown),
         ("POST", "/api/v1/assistant") => {
-            let body_json: serde_json::Value = serde_json::from_slice(&req.body)
-                .unwrap_or_else(|_| json!({ "question": String::from_utf8_lossy(&req.body) }));
+            let body_json = match serde_json::from_slice::<serde_json::Value>(&req.body) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return write_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        &json!({"error": "request body must be a valid JSON object with 'question'"}),
+                        tls_enabled,
+                    );
+                }
+            };
             let question = body_json["question"].as_str().unwrap_or("").trim();
             let (state_clone, blocks_clone, blobs_clone) = {
                 let guard = lock_engine(engine)?;
@@ -522,7 +574,7 @@ fn handle_http_request<S: Read + Write>(
                 current_unix_time_ns(),
                 assistant,
             );
-            write_json(&mut stream, 200, "OK", &payload)
+            write_json(&mut stream, 200, "OK", &payload, tls_enabled)
         }
         ("POST", "/api/v1/rpc") => {
             let response = match decode_request(&req.body) {
@@ -533,13 +585,21 @@ fn handle_http_request<S: Read + Write>(
             };
             let encoded =
                 encode_response(&response).map_err(|err| io::Error::other(err.to_string()))?;
-            write_response(&mut stream, 200, "OK", "application/octet-stream", &encoded)
+            write_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/octet-stream",
+                &encoded,
+                tls_enabled,
+            )
         }
         _ => write_json(
             &mut stream,
             404,
             "Not Found",
             &json!({"error": "endpoint not found"}),
+            tls_enabled,
         ),
     }
 }
@@ -555,6 +615,7 @@ pub(crate) fn stream_sse<S: Write>(
             503,
             "Service Unavailable",
             &json!({"error": "too many concurrent SSE subscribers"}),
+            false,
         );
     };
     stream.write_all(
@@ -582,11 +643,26 @@ pub(crate) fn stream_sse<S: Write>(
     Ok(())
 }
 
-fn is_authorized(req: &ParsedHttpRequest, expected: &str) -> bool {
-    if let Some(auth) = req.headers.get("authorization") {
-        if let Some(provided) = auth.strip_prefix("Bearer ") {
-            return constant_time_eq(provided.as_bytes(), expected.as_bytes());
+fn is_authorized(
+    req: &ParsedHttpRequest,
+    api_token: Option<&String>,
+    session_auth: Option<&(PubKey32, String)>,
+    now_secs: u64,
+) -> bool {
+    let Some(provided) = req
+        .headers
+        .get("authorization")
+        .and_then(|auth| auth.strip_prefix("Bearer "))
+    else {
+        return false;
+    };
+    if let Some((issuer_pk, expected_aud)) = session_auth {
+        if provided.starts_with("axsess.") {
+            return verify_session_token(provided, issuer_pk, expected_aud, now_secs).is_ok();
         }
+    }
+    if let Some(expected) = api_token {
+        return constant_time_eq(provided.as_bytes(), expected.as_bytes());
     }
     false
 }
@@ -607,9 +683,17 @@ fn write_json<S: Write>(
     status: u16,
     reason: &str,
     value: &serde_json::Value,
+    tls_enabled: bool,
 ) -> io::Result<()> {
     let body = serde_json::to_vec(value).map_err(|err| io::Error::other(err.to_string()))?;
-    write_response(stream, status, reason, "application/json", &body)
+    write_response(
+        stream,
+        status,
+        reason,
+        "application/json",
+        &body,
+        tls_enabled,
+    )
 }
 
 fn write_response<S: Write>(
@@ -618,9 +702,11 @@ fn write_response<S: Write>(
     reason: &str,
     content_type: &str,
     body: &[u8],
+    tls_enabled: bool,
 ) -> io::Result<()> {
+    let hsts = if tls_enabled { HSTS_HEADER } else { "" };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{SECURITY_HEADERS}Connection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{SECURITY_HEADERS}{hsts}Connection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;

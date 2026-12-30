@@ -251,6 +251,10 @@ fn read_blob_utf8(blobs_dir: Option<&Path>, hash: &Hash32) -> Result<Option<Stri
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+fn is_valid_git_hex_ref(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn resolve_git_diff(
     repo_path: Option<&Path>,
     base_commit: Option<&str>,
@@ -259,10 +263,15 @@ fn resolve_git_diff(
     let (Some(repo), Some(base)) = (repo_path, base_commit) else {
         return Ok(None);
     };
+    if !is_valid_git_hex_ref(base) || !is_valid_git_hex_ref(commit) {
+        return Err(CliError::InvalidArgument(format!(
+            "invalid git commit reference for diff: '{base}..{commit}'"
+        )));
+    }
     let output = Command::new("git")
         .arg("-C")
         .arg(repo)
-        .args(["diff", &format!("{base}..{commit}")])
+        .args(["diff", &format!("{base}..{commit}"), "--"])
         .output()?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

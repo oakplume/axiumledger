@@ -51,7 +51,8 @@ pub fn load_typed_artifact<T: DeserializeOwned>(path: &Path) -> Result<T, CliErr
         })
     } else {
         let contents = fs::read_to_string(path)?;
-        serde_json::from_str(&contents).map_err(|err| {
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+        serde_json::from_str(contents).map_err(|err| {
             CliError::InvalidArgument(format!(
                 "failed to decode JSON artifact '{}': {err}",
                 path.display()

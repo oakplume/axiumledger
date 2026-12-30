@@ -1212,10 +1212,10 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
     assert!(preset_specs[0]
         .args
         .contains(&"--tls-client-ca".to_string()));
-    assert!(preset_specs[0]
+    assert!(!preset_specs[0]
         .args
         .contains(&"--assistant-cmd".to_string()));
-    assert!(preset_specs[0].args.contains(&"codex".to_string()));
+    assert!(!preset_specs[0].args.contains(&"codex".to_string()));
     assert_eq!(preset_specs[1].name, "oracle");
     assert!(preset_specs[1].args.contains(&"--mock-verus".to_string()));
     assert!(preset_specs[1].args.contains(&"--verus-bin".to_string()));
@@ -1297,7 +1297,12 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
         },
     );
     assert_eq!(no_swarm_specs.len(), 2);
-    assert!(no_swarm_specs[0].args.contains(&"opencode".to_string()));
+    assert!(
+        !no_swarm_specs[0]
+            .args
+            .contains(&"--assistant-cmd".to_string()),
+        "ledgerd must not inherit --worker preset as --assistant-cmd (LLM06 least privilege)"
+    );
 
     let explicit_asst_specs = build_daemon_specs(
         &loaded,
@@ -3191,4 +3196,66 @@ fn export_traces_pregate_auditor_extended_dag_and_schemas_work() {
             .expect("v1 trace export");
     assert_eq!(v1_rows.len(), 1);
     assert!(v1_rows[0].metrics.is_none());
+
+    // F5/F8: UTF-8 BOM stripped cleanly in dag.json & pregate loader, hostile git refs rejected.
+    let bom_dag = tmp.path.join("bom-dag.json");
+    fs::write(
+        &bom_dag,
+        "\u{feff}[{\"id\":\"t1\",\"target_module\":\"a.rs\",\"depends_on\":[]}]",
+    )
+    .expect("write bom dag");
+    assert_eq!(load_dag_file(&bom_dag).expect("load bom dag").len(), 1);
+    let bom_bp = tmp.path.join("bom-bp.json");
+    fs::write(
+        &bom_bp,
+        format!("\u{feff}{}", serde_json::to_string(&bp).expect("bp")),
+    )
+    .expect("write bom bp");
+    assert_eq!(
+        crate::pregate::load_typed_artifact::<BlueprintManifest>(&bom_bp)
+            .expect("load bom bp")
+            .project_id,
+        "demo"
+    );
+    let mut bad_ref_blocks = v1_blocks.clone();
+    if let Tx::ProofCandidate {
+        base_commit_hash, ..
+    } = &mut bad_ref_blocks[8].tx
+    {
+        *base_commit_hash = "--output=/tmp/pwn".to_string();
+    }
+    assert!(
+        crate::traces::extract_traces_from_blocks(&bad_ref_blocks, None, Some(&repo), false)
+            .is_err()
+    );
+
+    // F7: SLSA v1.0 provenance uses crate version and deduplicates signers.
+    let slsa_str = crate::build_slsa_provenance_json(
+        ProposeResponse::StateSnapshot {
+            phase: ledger_core::WorkflowPhase::Sealed,
+            height: 10,
+            tip_hash: [0xaa; 32],
+            genesis_block_hash: Some([0x11; 32]),
+            blueprint_manifest_hash: Some([0x22; 32]),
+            tasks: Vec::new(),
+            swarm_board: Vec::new(),
+            frozen_spec_manifest: Vec::new(),
+        },
+        &v1_blocks,
+    )
+    .expect("build slsa");
+    let slsa_val: serde_json::Value = serde_json::from_str(&slsa_str).expect("parse slsa");
+    assert_eq!(
+        slsa_val["predicate"]["runDetails"]["builder"]["id"],
+        format!(
+            "https://axiomledger.dev/axiomledger@{}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    let signers = slsa_val["predicate"]["runDetails"]["metadata"]["signerPubkeys"]
+        .as_array()
+        .expect("signers array");
+    let unique_count: std::collections::BTreeSet<_> =
+        signers.iter().filter_map(|v| v.as_str()).collect();
+    assert_eq!(signers.len(), unique_count.len());
 }

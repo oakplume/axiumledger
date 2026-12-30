@@ -504,7 +504,9 @@ pub enum Command {
 /// Entrypoint called by `src/main.rs` with a Ctrl+C shutdown flag.
 pub fn run_from_args_with_stop(stop: &AtomicBool) -> ExitCode {
     init_tracing();
-    let mut stdout = io::stdout().lock();
+    // Never hold `io::stdout().lock()` across daemon/worker execution: background threads
+    // writing via `tracing_subscriber` would deadlock against the main thread's reentrant lock.
+    let mut stdout = io::stdout();
     match run_with_args_and_stop(std::env::args_os(), &mut stdout, stop) {
         Ok(code) => code,
         Err(err) => {
@@ -517,7 +519,7 @@ pub fn run_from_args_with_stop(stop: &AtomicBool) -> ExitCode {
 /// Entrypoint using `std::env::args_os()` without a custom stop signal.
 pub fn run_from_args() -> Result<(), CliError> {
     init_tracing();
-    let mut stdout = io::stdout().lock();
+    let mut stdout = io::stdout();
     run_with_args(std::env::args_os(), &mut stdout)
 }
 
@@ -1650,7 +1652,15 @@ fn build_slsa_provenance_json(
         return Err(CliError::UnexpectedResponse(format!("{state_resp:?}")));
     };
 
-    let subjects: Vec<serde_json::Value> = frozen_spec_manifest
+    let signers: Vec<String> = {
+        let mut unique = std::collections::BTreeSet::new();
+        for b in blocks {
+            unique.insert(encode_hex(&b.header.signer_pubkey));
+        }
+        unique.into_iter().collect()
+    };
+
+    let mut subjects: Vec<serde_json::Value> = frozen_spec_manifest
         .iter()
         .map(|f| {
             serde_json::json!({
@@ -1659,11 +1669,17 @@ fn build_slsa_provenance_json(
             })
         })
         .collect();
-
-    let signers: Vec<String> = blocks
-        .iter()
-        .map(|b| encode_hex(&b.header.signer_pubkey))
-        .collect();
+    for b in blocks {
+        if let Tx::WorkVerified {
+            final_commit_hash, ..
+        } = &b.tx
+        {
+            subjects.push(serde_json::json!({
+                "name": format!("git:commit:{final_commit_hash}"),
+                "digest": { "sha1": final_commit_hash }
+            }));
+        }
+    }
 
     let statement = serde_json::json!({
         "_type": "https://in-toto.io/Statement/v1",
@@ -1681,7 +1697,9 @@ fn build_slsa_provenance_json(
                 }
             },
             "runDetails": {
-                "builder": { "id": "https://axiomledger.dev/axiomledger@0.1.0" },
+                "builder": {
+                    "id": format!("https://axiomledger.dev/axiomledger@{}", env!("CARGO_PKG_VERSION"))
+                },
                 "metadata": {
                     "invocationId": encode_hex(&tip_hash),
                     "blockCount": blocks.len(),

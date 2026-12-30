@@ -1,8 +1,11 @@
 //! Task execution abstraction (`WorkerExecutor`), command runner, and deterministic mock executor.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 use ledger_core::BoardEntry;
@@ -227,6 +230,83 @@ impl WorkerExecutor for MockWorkerExecutor {
     }
 }
 
+fn run_worker_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    task_id: &str,
+    exec_program: &Path,
+) -> Result<Output, SwarmError> {
+    let mut child = cmd.spawn().map_err(|err| SwarmError::Execution {
+        task_id: task_id.to_string(),
+        message: format!("failed to spawn '{}': {err}", exec_program.display()),
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut out) = stdout_pipe {
+            if let Err(err) = out.read_to_end(&mut buf) {
+                tracing::debug!(error = %err, "worker stdout read failed");
+            }
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut err_pipe) = stderr_pipe {
+            if let Err(err) = err_pipe.read_to_end(&mut buf) {
+                tracing::debug!(error = %err, "worker stderr read failed");
+            }
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    if let Err(err) = child.kill() {
+                        tracing::debug!(error = %err, "failed to kill timed-out worker");
+                    }
+                    if let Err(err) = child.wait() {
+                        tracing::debug!(error = %err, "failed to reap timed-out worker");
+                    }
+                    return Err(SwarmError::Execution {
+                        task_id: task_id.to_string(),
+                        message: format!(
+                            "command '{}' timed out after {}s",
+                            exec_program.display(),
+                            timeout.as_secs()
+                        ),
+                    });
+                }
+                thread::sleep(WORKER_POLL_INTERVAL);
+            }
+            Err(err) => {
+                return Err(SwarmError::Execution {
+                    task_id: task_id.to_string(),
+                    message: format!("failed waiting for '{}': {err}", exec_program.display()),
+                });
+            }
+        }
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+/// Default maximum runtime for an external worker command (10 minutes).
+pub const DEFAULT_WORKER_TIMEOUT: Duration = Duration::from_secs(600);
+const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
 /// Production executor that invokes an external command inside the task's isolated worktree.
 #[derive(Debug, Clone)]
 pub struct CommandWorkerExecutor {
@@ -234,6 +314,7 @@ pub struct CommandWorkerExecutor {
     args: Vec<String>,
     sandbox: SandboxMode,
     deny_read_paths: Vec<PathBuf>,
+    timeout: Duration,
 }
 
 impl CommandWorkerExecutor {
@@ -244,7 +325,14 @@ impl CommandWorkerExecutor {
             args,
             sandbox: SandboxMode::None,
             deny_read_paths: Vec::new(),
+            timeout: DEFAULT_WORKER_TIMEOUT,
         }
+    }
+
+    /// Overrides the maximum runtime before the worker subprocess is terminated.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Configures an OS sandbox wrapper and denied read paths for this executor.
@@ -313,19 +401,24 @@ impl WorkerExecutor for CommandWorkerExecutor {
             task_id = %ctx.task_id,
             program = %exec_program.display(),
             worktree = %ctx.worktree_path.display(),
+            timeout_secs = self.timeout.as_secs(),
             "spawning worker command"
         );
-        let output_res = Command::new(&exec_program)
-            .args(&exec_args)
+        let mut cmd = Command::new(&exec_program);
+        cmd.args(&exec_args)
             .current_dir(&ctx.worktree_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .env("SWARM_TASK_ID", &ctx.task_id)
             .env("SWARM_TARGET_MODULE", &ctx.target_module)
             .env("SWARM_WORKTREE_PATH", &ctx.worktree_path)
             .env(
                 "SWARM_PARENT_HANDOFF_COUNT",
                 ctx.parent_handoffs.len().to_string(),
-            )
-            .output();
+            );
+        let output_res =
+            run_worker_with_timeout(&mut cmd, self.timeout, &ctx.task_id, &exec_program);
 
         if let Some(settings_file) = temp_settings {
             if let Err(err) = fs::remove_file(&settings_file) {
@@ -333,10 +426,7 @@ impl WorkerExecutor for CommandWorkerExecutor {
             }
         }
 
-        let output = output_res.map_err(|err| SwarmError::Execution {
-            task_id: ctx.task_id.clone(),
-            message: format!("failed to spawn '{}': {err}", exec_program.display()),
-        })?;
+        let output = output_res?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

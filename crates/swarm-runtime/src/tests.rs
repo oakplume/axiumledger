@@ -459,6 +459,28 @@ fn mock_and_command_executors_work_and_report_failures() {
         .expect_err("must fail on missing binary");
     assert!(matches!(err, SwarmError::Execution { .. }));
 
+    // CommandWorkerExecutor terminates runaway worker when timeout expires.
+    let cmd_timeout = if cfg!(windows) {
+        CommandWorkerExecutor::new(
+            "powershell.exe".to_string(),
+            vec![
+                "-NoProfile".to_string(),
+                "-Command".to_string(),
+                "Start-Sleep -Seconds 5".to_string(),
+            ],
+        )
+    } else {
+        CommandWorkerExecutor::new("sleep".to_string(), vec!["5".to_string()])
+    }
+    .with_timeout(Duration::from_millis(200));
+    let timeout_err = cmd_timeout
+        .execute(&ctx)
+        .expect_err("timed-out worker must fail");
+    assert!(
+        matches!(&timeout_err, SwarmError::Execution { message, .. } if message.contains("timed out")),
+        "expected timeout error, got {timeout_err:?}"
+    );
+
     wt.cleanup().expect("cleanup wt");
 }
 

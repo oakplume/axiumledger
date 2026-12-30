@@ -141,7 +141,8 @@ pub fn hash_spec_manifest(manifest: &[FileHash]) -> Hash32 {
 /// Accepts either a top-level JSON array of task nodes or an object `{"tasks": [...]}`.
 pub fn load_dag_file(path: &Path) -> Result<Vec<TaskNode>, CliError> {
     let contents = fs::read_to_string(path)?;
-    let parsed: DagFileFormat = serde_json::from_str(&contents)?;
+    let contents = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
+    let parsed: DagFileFormat = serde_json::from_str(contents)?;
     let tasks = match parsed {
         DagFileFormat::Extended(ext) => ext.tasks.into_iter().map(|n| n.to_task_node()).collect(),
         DagFileFormat::List(tasks) | DagFileFormat::Wrapped { tasks } => tasks,

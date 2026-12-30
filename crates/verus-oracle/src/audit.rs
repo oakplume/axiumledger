@@ -136,8 +136,14 @@ pub fn check_frozen_spec_manifest(
         })?;
         let actual = *blake3::hash(&bytes).as_bytes();
         if actual != entry.blake3 {
+            let lf_bytes: Vec<u8> = bytes.iter().copied().filter(|&b| b != b'\r').collect();
+            let lf_note = if lf_bytes.len() != bytes.len() {
+                " (line-ending difference detected; ensure git core.autocrlf=false and LF .gitattributes)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "frozen spec hash mismatch for '{}': expected {}, actual {}",
+                "frozen spec hash mismatch for '{}': expected {}, actual {}{lf_note}",
                 entry.path,
                 encode_hex(&entry.blake3),
                 encode_hex(&actual)

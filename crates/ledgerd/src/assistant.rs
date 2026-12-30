@@ -27,24 +27,109 @@ const SENSITIVE_ASSISTANT_ENV_VARS: &[&str] = &[
     "AXIOMLEDGER_API_TOKEN",
 ];
 
-/// Redacts common API keys, Bearer tokens, and private-key envelopes before LLM context assembly.
+/// Redacts API keys, Bearer tokens, JWTs, PEM private-key blocks, and encrypted key envelopes
+/// before LLM context assembly or API response serialization.
 pub fn redact_sensitive_text(raw: &str) -> String {
-    let mut out = Vec::new();
-    for token in raw.split_whitespace() {
-        let lower = token.to_ascii_lowercase();
-        let is_secret = lower.starts_with("github_pat_")
-            || lower.starts_with("ghp_")
-            || lower.starts_with("sk-")
-            || lower.starts_with("aiza")
-            || lower.starts_with("akia")
-            || token.starts_with("AXIOMLEDGER-ENC-KEY-V1:");
-        if is_secret {
-            out.push("[REDACTED]");
+    let mut text = raw.to_string();
+
+    // Redact multi-line PEM private key blocks.
+    while let Some(start) = text.find("-----BEGIN ") {
+        if let Some(end_rel) = text[start..].find("-----END ") {
+            let after_end = start + end_rel;
+            let end_pos = text[after_end..]
+                .find("-----")
+                .map(|p| after_end + p + 5)
+                .unwrap_or(text.len());
+            // Find closing dashes after "END <TYPE>"
+            let final_end = text[end_pos..]
+                .find("-----")
+                .map(|p| end_pos + p + 5)
+                .unwrap_or(end_pos);
+            text.replace_range(start..final_end, "[REDACTED_PRIVATE_KEY]");
         } else {
-            out.push(token);
+            text.replace_range(start..text.len(), "[REDACTED_PRIVATE_KEY]");
+            break;
+        }
+    }
+
+    // Token-by-token redaction stripping surrounding quotes/punctuation and key=value wrappers.
+    let mut out = Vec::new();
+    let mut prev_was_bearer = false;
+    let mut prev_hinted_secret = false;
+    for token in text.split_whitespace() {
+        if prev_was_bearer {
+            out.push("[REDACTED]".to_string());
+            prev_was_bearer = false;
+            prev_hinted_secret = false;
+            continue;
+        }
+        let lower_full = token.to_ascii_lowercase();
+        if lower_full == "bearer" {
+            out.push(token.to_string());
+            prev_was_bearer = true;
+            prev_hinted_secret = false;
+            continue;
+        }
+
+        if let Some((key_part, val_part)) = token.split_once('=') {
+            let val_clean = val_part.trim_matches(|c: char| {
+                matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']')
+            });
+            let key_lower = key_part.to_ascii_lowercase();
+            let key_sensitive = key_lower.contains("token")
+                || key_lower.contains("secret")
+                || key_lower.contains("password")
+                || key_lower.contains("api_key")
+                || key_lower.contains("apikey");
+            if key_sensitive || is_secret_token(val_clean) {
+                out.push(format!("{key_part}=[REDACTED]"));
+                prev_hinted_secret = false;
+                continue;
+            }
+        }
+
+        let clean = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '<' | '>'
+            )
+        });
+        let is_hex64 = clean.len() == 64 && clean.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_secret_token(clean) || (prev_hinted_secret && is_hex64) {
+            out.push("[REDACTED]".to_string());
+            prev_hinted_secret = false;
+        } else {
+            prev_hinted_secret = lower_full.contains("key")
+                || lower_full.contains("secret")
+                || lower_full.contains("seed")
+                || lower_full.contains("token");
+            out.push(token.to_string());
         }
     }
     out.join(" ")
+}
+
+fn is_secret_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if lower.starts_with("github_pat_")
+        || lower.starts_with("ghp_")
+        || lower.starts_with("glpat-")
+        || lower.starts_with("xoxb-")
+        || lower.starts_with("sk-")
+        || lower.starts_with("aiza")
+        || lower.starts_with("akia")
+        || token.starts_with("AXIOMLEDGER-ENC-KEY-V1:")
+        || token.starts_with("axsess.")
+    {
+        return true;
+    }
+    // JWT shape: three dot-separated base64url segments starting with `eyJ`.
+    token.starts_with("eyJ") && token.split('.').count() == 3
+}
+
+/// Escapes angle brackets inside untrusted blob text so closing delimiter injection is impossible.
+fn escape_untrusted_blob_text(raw: &str) -> String {
+    raw.replace('<', "&lt;").replace('>', "&gt;")
 }
 
 fn hash_hex(text: &str) -> String {
@@ -110,6 +195,7 @@ pub fn run_assistant_query(
     cfg: Option<&AssistantConfig>,
 ) -> Value {
     let trimmed = question.trim();
+    let redacted_question = escape_untrusted_blob_text(&redact_sensitive_text(trimmed));
     let executed_query = translate_nl_to_query(trimmed, state);
     let query_res = execute_query(state, blocks, &executed_query, now_ns);
     let chart = build_assistant_chart(blocks, trimmed);
@@ -121,7 +207,7 @@ pub fn run_assistant_query(
         "genesis_block_hash": state.genesis_block_hash.map(|h| encode_hex(&h)),
         "verified_blob_count": blob_snippets.len(),
     });
-    let prompt_hash = hash_hex(trimmed);
+    let prompt_hash = hash_hex(&redacted_question);
     let context_hash = hash_hex(&ledger_ctx.to_string());
 
     if let Some(assistant_cfg) = cfg {
@@ -129,15 +215,16 @@ pub fn run_assistant_query(
             state,
             blocks,
             &blob_snippets,
-            trimmed,
+            &redacted_question,
             &executed_query,
             now_ns,
         );
         match invoke_wrapped_llm(assistant_cfg, &prompt) {
             Ok(llm_text) => {
+                let llm_text = redact_sensitive_text(&llm_text);
                 let response_hash = hash_hex(&llm_text);
                 return json!({
-                    "question": trimmed,
+                    "question": redacted_question,
                     "mode": "llm",
                     "provider": assistant_cfg.cmd,
                     "executed_query": executed_query,
@@ -162,13 +249,13 @@ pub fn run_assistant_query(
                     state,
                     blocks,
                     &blob_snippets,
-                    trimmed,
+                    &redacted_question,
                     &query_res,
                     now_ns,
                 );
                 let response_hash = hash_hex(&fallback);
                 return json!({
-                    "question": trimmed,
+                    "question": redacted_question,
                     "mode": "local-nl-fallback",
                     "provider": assistant_cfg.cmd,
                     "provider_error": err,
@@ -192,11 +279,17 @@ pub fn run_assistant_query(
         }
     }
 
-    let answer =
-        synthesize_local_answer(state, blocks, &blob_snippets, trimmed, &query_res, now_ns);
+    let answer = synthesize_local_answer(
+        state,
+        blocks,
+        &blob_snippets,
+        &redacted_question,
+        &query_res,
+        now_ns,
+    );
     let response_hash = hash_hex(&answer);
     json!({
-        "question": trimmed,
+        "question": redacted_question,
         "mode": "local-nl",
         "provider": "built-in",
         "executed_query": executed_query,
@@ -231,7 +324,8 @@ fn collect_verified_blob_snippets(blocks: &[Block], blobs: Option<&BlobStore>) -
         if let Some((label, h)) = hash {
             if let Ok(bytes) = store.get(&h) {
                 let text = redact_sensitive_text(&String::from_utf8_lossy(&bytes));
-                let preview: String = text.trim().chars().take(400).collect();
+                let escaped = escape_untrusted_blob_text(text.trim());
+                let preview: String = escaped.chars().take(400).collect();
                 if !preview.is_empty() {
                     out.push(format!(
                         "<UNTRUSTED_LEDGER_BLOB height=\"{}\" kind=\"{label}\">{preview}</UNTRUSTED_LEDGER_BLOB>",
