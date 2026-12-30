@@ -209,6 +209,15 @@ fn summarize_tx(tx: &Tx) -> String {
             git_commit_hash,
             ..
         } => format!("ProofVerified(task={task_id}, commit={git_commit_hash})"),
+        Tx::ProofVerifiedWithMetrics {
+            task_id,
+            git_commit_hash,
+            metrics,
+            ..
+        } => format!(
+            "ProofVerifiedWithMetrics(task={task_id}, commit={git_commit_hash}, cycles={}, allocs={}, wall_ms={})",
+            metrics.cycles, metrics.allocations, metrics.wall_ms
+        ),
         Tx::ProofRejected {
             task_id,
             git_commit_hash,

@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use ledger_proto::{
-    AgentProfile, AgentRole, AgentUuid, BoardPostKind, FileHash, Hash32, ProposalDecision,
-    ProposalKind, PubKey32, SpawnPolicyManifest, TaskId, GENESIS_PREV_HASH,
+    AgentProfile, AgentRole, AgentUuid, BoardPostKind, FileHash, Hash32, OracleMetrics,
+    ProposalDecision, ProposalKind, PubKey32, SpawnPolicyManifest, TaskId, GENESIS_PREV_HASH,
 };
 
 /// Maximum permitted duration for a single task lock lease (1 hour in nanoseconds).
@@ -146,6 +146,8 @@ pub struct LedgerState {
     pub proposals: BTreeMap<String, ProposalRecord>,
     pub action_audits: Vec<ActionAuditEntry>,
     pub policy_denials: Vec<PolicyDenialEntry>,
+    /// Optional deterministic oracle benchmark metrics recorded per `(task_id, git_commit_hash)`.
+    pub proof_metrics: BTreeMap<(TaskId, String), OracleMetrics>,
 }
 
 impl LedgerState {
@@ -178,6 +180,7 @@ impl LedgerState {
             proposals: BTreeMap::new(),
             action_audits: Vec::new(),
             policy_denials: Vec::new(),
+            proof_metrics: BTreeMap::new(),
         }
     }
 

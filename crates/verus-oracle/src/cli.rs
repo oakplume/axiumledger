@@ -11,8 +11,10 @@ use std::time::Duration;
 use clap::Parser;
 use ledger_proto::SigningKey;
 
+use crate::audit::DEFAULT_VERIFY_TIMEOUT_SECS;
 use crate::daemon::OracleDaemon;
 use crate::error::OracleError;
+use crate::hooks::VerificationHooks;
 use crate::pipeline::OracleConfig;
 
 /// Fresh-context Verus verification oracle daemon (`@verifier`).
@@ -53,11 +55,61 @@ pub struct CliArgs {
     /// Arguments passed to `--verify-cmd` (may be repeated).
     #[arg(long = "verify-arg", allow_hyphen_values = true)]
     pub verify_args: Vec<String>,
+
+    /// Timeout in seconds applied to each verification, hook, and benchmark subprocess.
+    #[arg(long, default_value_t = DEFAULT_VERIFY_TIMEOUT_SECS)]
+    pub timeout_secs: u64,
+
+    /// Explicit solver resource limit forwarded to Verus (`--rlimit`) or exposed as `AXIOM_SOLVER_RLIMIT`.
+    #[arg(long)]
+    pub rlimit: Option<u64>,
+
+    /// Optional hidden holdout test command executed after primary verification passes.
+    #[arg(long)]
+    pub holdout_cmd: Option<String>,
+
+    /// Arguments passed to `--holdout-cmd` (may be repeated).
+    #[arg(long = "holdout-arg", allow_hyphen_values = true)]
+    pub holdout_args: Vec<String>,
+
+    /// Optional precondition vacuity check command executed after primary verification passes.
+    #[arg(long)]
+    pub vacuity_cmd: Option<String>,
+
+    /// Arguments passed to `--vacuity-cmd` (may be repeated).
+    #[arg(long = "vacuity-arg", allow_hyphen_values = true)]
+    pub vacuity_args: Vec<String>,
+
+    /// Optional mutation test command executed after primary verification passes.
+    #[arg(long)]
+    pub mutation_cmd: Option<String>,
+
+    /// Arguments passed to `--mutation-cmd` (may be repeated).
+    #[arg(long = "mutation-arg", allow_hyphen_values = true)]
+    pub mutation_args: Vec<String>,
+
+    /// Optional deterministic benchmark command emitting JSON metrics (`cycles`, `allocations`, `wall_ms`).
+    #[arg(long)]
+    pub bench_cmd: Option<String>,
+
+    /// Arguments passed to `--bench-cmd` (may be repeated).
+    #[arg(long = "bench-arg", allow_hyphen_values = true)]
+    pub bench_args: Vec<String>,
 }
 
 impl CliArgs {
     /// Converts parsed CLI arguments into a validated [`OracleConfig`].
     pub fn into_config(self) -> Result<OracleConfig, OracleError> {
+        if self.timeout_secs == 0 {
+            return Err(OracleError::CliArgs(
+                "--timeout-secs must be greater than zero".to_string(),
+            ));
+        }
+        if self.rlimit == Some(0) {
+            return Err(OracleError::CliArgs(
+                "--rlimit must be greater than zero".to_string(),
+            ));
+        }
         let oracle_signing_key = load_signing_key(&self.key)?;
         Ok(OracleConfig {
             repo_path: self.repo,
@@ -68,6 +120,15 @@ impl CliArgs {
             verus_bin: self.verus_bin,
             verify_cmd: self.verify_cmd,
             verify_args: self.verify_args,
+            timeout_secs: self.timeout_secs,
+            rlimit: self.rlimit,
+            hooks: VerificationHooks {
+                holdout: self.holdout_cmd.map(|cmd| (cmd, self.holdout_args)),
+                vacuity: self.vacuity_cmd.map(|cmd| (cmd, self.vacuity_args)),
+                mutation: self.mutation_cmd.map(|cmd| (cmd, self.mutation_args)),
+            },
+            bench_cmd: self.bench_cmd,
+            bench_args: self.bench_args,
         })
     }
 }

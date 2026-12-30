@@ -448,7 +448,12 @@ fn synthesize_local_answer(
         .count();
     let verified = blocks
         .iter()
-        .filter(|b| matches!(b.tx, Tx::ProofVerified { .. }))
+        .filter(|b| {
+            matches!(
+                b.tx,
+                Tx::ProofVerified { .. } | Tx::ProofVerifiedWithMetrics { .. }
+            )
+        })
         .count();
 
     let lower = question.to_ascii_lowercase();

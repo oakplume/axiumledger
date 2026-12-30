@@ -343,6 +343,7 @@ fn mock_verus_scan_accepts_clean_and_rejects_proof_escapes() {
         VerificationOutcome::Verified {
             artifact_hash,
             log_bytes,
+            ..
         } => {
             assert_eq!(*artifact_hash, *blake3::hash(log_bytes).as_bytes());
             assert!(String::from_utf8_lossy(log_bytes).contains("0 files"));
@@ -768,6 +769,11 @@ fn verify_and_submit_and_daemon_catchup() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: crate::hooks::VerificationHooks::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     };
 
     let daemon = OracleDaemon::start(config.clone()).expect("start oracle daemon");
@@ -999,6 +1005,11 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: crate::hooks::VerificationHooks::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     })
     .expect("start live daemon");
     thread::sleep(Duration::from_millis(100));
@@ -1133,6 +1144,11 @@ fn daemon_live_pub0_verifies_and_rejects_and_drops_cleanly() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: crate::hooks::VerificationHooks::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     })
     .expect("start daemon with invalid propose_addr");
     thread::sleep(Duration::from_millis(80));
@@ -1219,6 +1235,11 @@ fn daemon_survives_verification_errors_in_catchup_and_pub0() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: crate::hooks::VerificationHooks::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     })
     .expect("start daemon with missing repo");
     thread::sleep(Duration::from_millis(500));
@@ -1259,6 +1280,7 @@ fn cas_retry_and_unexpected_response_handling() {
     let outcome = VerificationOutcome::Verified {
         artifact_hash: [0x55; 32],
         log_bytes: b"verified".to_vec(),
+        metrics: None,
     };
 
     let make_snapshot = |height: u64, tip: [u8; 32]| ProposeResponse::StateSnapshot {
@@ -1449,6 +1471,11 @@ fn hardened_manifest_wiring_mutation_rejected_and_stored_in_blob_store() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: crate::hooks::VerificationHooks::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     };
 
     let outcome = verify_and_submit(&config, "task-wiring", &wired_base, &bad_cargo_commit)
@@ -1576,4 +1603,378 @@ fn custom_verify_cmd_verifies_and_rejects_and_parses_cli_args() {
     .expect("parse verify-cmd");
     assert_eq!(parsed.verify_cmd.as_deref(), Some("pytest"));
     assert_eq!(parsed.verify_args, vec!["-q".to_string()]);
+}
+
+#[test]
+fn cli_rejects_zero_timeout_and_zero_rlimit_and_parses_hooks_and_bench() {
+    let tmp = TempDir::new("hooks-cli");
+    let key_path = tmp.path.join("oracle.key");
+    fs::write(&key_path, "07".repeat(32)).expect("write key");
+    let base_args = [
+        "verus-oracle",
+        "--repo",
+        tmp.path.to_str().expect("repo"),
+        "--propose-addr",
+        "tcp://127.0.0.1:7100",
+        "--tip-addr",
+        "tcp://127.0.0.1:7101",
+        "--key",
+        key_path.to_str().expect("key"),
+    ];
+
+    let mut zero_to = base_args.to_vec();
+    zero_to.extend(["--timeout-secs", "0"]);
+    assert!(matches!(
+        parse_config_from(zero_to),
+        Err(OracleError::CliArgs(_))
+    ));
+
+    let mut zero_rl = base_args.to_vec();
+    zero_rl.extend(["--rlimit", "0"]);
+    assert!(matches!(
+        parse_config_from(zero_rl),
+        Err(OracleError::CliArgs(_))
+    ));
+
+    let mut full = base_args.to_vec();
+    full.extend([
+        "--timeout-secs",
+        "45",
+        "--rlimit",
+        "250000",
+        "--holdout-cmd",
+        "h-cmd",
+        "--holdout-arg",
+        "-x",
+        "--vacuity-cmd",
+        "v-cmd",
+        "--vacuity-arg",
+        "-y",
+        "--mutation-cmd",
+        "m-cmd",
+        "--mutation-arg",
+        "-z",
+        "--bench-cmd",
+        "b-cmd",
+        "--bench-arg",
+        "--json",
+    ]);
+    let cfg = parse_config_from(full).expect("parse full config");
+    assert_eq!(cfg.timeout_secs, 45);
+    assert_eq!(cfg.rlimit, Some(250_000));
+    assert_eq!(cfg.hooks.configured_hooks().len(), 3);
+    assert_eq!(cfg.bench_cmd.as_deref(), Some("b-cmd"));
+    assert_eq!(cfg.bench_args, vec!["--json".to_string()]);
+}
+
+#[test]
+fn hooks_bench_and_verify_commit_with_options_cover_pass_and_fail_paths() {
+    let tmp = TempDir::new("hooks-bench");
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    let (commit, manifest) = init_test_repo(&repo_dir);
+
+    let make_script = |name: &str, body_win: &str, body_unix: &str| -> (String, Vec<String>) {
+        if cfg!(windows) {
+            let p = tmp.path.join(format!("{name}.cmd"));
+            fs::write(&p, format!("@echo off\r\n{body_win}\r\n")).expect("write cmd");
+            (
+                "cmd".to_string(),
+                vec!["/C".to_string(), p.to_string_lossy().into_owned()],
+            )
+        } else {
+            let p = tmp.path.join(format!("{name}.sh"));
+            fs::write(&p, format!("#!/bin/sh\n{body_unix}\n")).expect("write sh");
+            ("sh".to_string(), vec![p.to_string_lossy().into_owned()])
+        }
+    };
+
+    let ok_hook = make_script(
+        "ok",
+        "echo hook-ok-%AXIOM_SOLVER_RLIMIT%",
+        "echo hook-ok-$AXIOM_SOLVER_RLIMIT",
+    );
+    let fail_hook = make_script(
+        "fail",
+        "echo hook-err 1>&2\r\nexit /B 1",
+        "echo hook-err >&2; exit 1",
+    );
+    let fail_quiet = make_script("fail_quiet", "exit /B 2", "exit 2");
+    let bench_ok = make_script(
+        "bench_ok",
+        "echo {\"cycles\":1234,\"allocations\":2,\"wall_ms\":9,\"rlimit\":777,\"solver_version\":\"z3\"}",
+        "echo '{\"cycles\":1234,\"allocations\":2,\"wall_ms\":9,\"rlimit\":777,\"solver_version\":\"z3\"}'",
+    );
+    let bench_bad = make_script("bench_bad", "echo not-json", "echo not-json");
+
+    let verified = crate::pipeline::verify_commit_with_options(
+        &repo_dir,
+        &commit,
+        &commit,
+        &manifest,
+        true,
+        &crate::pipeline::VerifyOptions {
+            timeout_secs: Some(30),
+            rlimit: Some(500),
+            hooks: crate::hooks::VerificationHooks {
+                holdout: Some(ok_hook.clone()),
+                vacuity: Some(ok_hook.clone()),
+                mutation: Some(ok_hook.clone()),
+            },
+            bench_cmd: Some(bench_ok.0.clone()),
+            bench_args: bench_ok.1.clone(),
+            ..Default::default()
+        },
+    )
+    .expect("verify with hooks and bench");
+    match verified {
+        VerificationOutcome::Verified {
+            metrics: Some(m),
+            log_bytes,
+            ..
+        } => {
+            assert_eq!(m.cycles, 1234);
+            assert_eq!(m.allocations, 2);
+            assert_eq!(m.wall_ms, 9);
+            assert_eq!(m.rlimit, Some(777));
+            assert_eq!(m.solver_version.as_deref(), Some("z3"));
+            assert!(String::from_utf8_lossy(&log_bytes).contains("hook-ok-500"));
+        }
+        other => panic!("expected Verified with metrics, got {other:?}"),
+    }
+
+    // Hook failure rejects commit cleanly.
+    let hook_rej = crate::pipeline::verify_commit_with_options(
+        &repo_dir,
+        &commit,
+        &commit,
+        &manifest,
+        true,
+        &crate::pipeline::VerifyOptions {
+            hooks: crate::hooks::VerificationHooks {
+                holdout: Some(fail_hook),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("hook failure");
+    assert!(matches!(hook_rej, VerificationOutcome::Rejected { .. }));
+
+    let quiet_rej = crate::hooks::run_verification_hooks(
+        &repo_dir,
+        &crate::hooks::VerificationHooks {
+            vacuity: Some(fail_quiet.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(10),
+        None,
+    )
+    .expect("quiet hook fail");
+    assert!(matches!(
+        quiet_rej,
+        crate::hooks::HooksOutcome::Failed { .. }
+    ));
+
+    // Benchmark failure rejects commit cleanly.
+    let bench_rej = crate::pipeline::verify_commit_with_options(
+        &repo_dir,
+        &commit,
+        &commit,
+        &manifest,
+        true,
+        &crate::pipeline::VerifyOptions {
+            bench_cmd: Some(bench_bad.0),
+            bench_args: bench_bad.1,
+            ..Default::default()
+        },
+    )
+    .expect("bench failure");
+    assert!(matches!(bench_rej, VerificationOutcome::Rejected { .. }));
+
+    // Bench command non-zero exit returns OracleError.
+    assert!(crate::bench::run_benchmark_cmd(
+        &repo_dir,
+        &fail_quiet.0,
+        &fail_quiet.1,
+        Duration::from_secs(10),
+        None,
+    )
+    .is_err());
+
+    // Zero timeout_secs rejected.
+    assert!(matches!(
+        crate::pipeline::verify_commit_with_options(
+            &repo_dir,
+            &commit,
+            &commit,
+            &manifest,
+            true,
+            &crate::pipeline::VerifyOptions {
+                timeout_secs: Some(0),
+                ..Default::default()
+            },
+        ),
+        Err(OracleError::CliArgs(_))
+    ));
+
+    // Metrics JSON parser edge cases.
+    assert!(crate::bench::parse_oracle_metrics_json("[]", None).is_err());
+    assert!(crate::bench::parse_oracle_metrics_json("{\"bad\"}", None).is_err());
+    assert!(crate::bench::parse_oracle_metrics_json("{\"unknown\":1}", None).is_err());
+    assert!(
+        crate::bench::parse_oracle_metrics_json("{\"cycles\":1,\"allocations\":2}", None).is_err()
+    );
+    assert!(crate::bench::parse_oracle_metrics_json(
+        "{\"cycles\":\"x\",\"allocations\":2,\"wall_ms\":1}",
+        None
+    )
+    .is_err());
+    assert!(crate::bench::parse_oracle_metrics_json(
+        "{\"cycles\":1,\"allocations\":2,\"wall_ms\":3,\"rlimit\":null,\"solver_version\":null}",
+        Some(9)
+    )
+    .expect("nulls")
+    .rlimit
+    .is_none());
+    assert!(crate::bench::parse_oracle_metrics_json("{\"cycles\":1,\"unterminated", None).is_err());
+    assert!(crate::bench::parse_oracle_metrics_json("{cycles:1}", None).is_err());
+    assert!(crate::bench::parse_oracle_metrics_json("{\"cycles\":1,\"wall_ms\":3}", None).is_err());
+    assert!(
+        crate::bench::parse_oracle_metrics_json("{\"allocations\":2,\"wall_ms\":3}", None).is_err()
+    );
+    let escaped = crate::bench::parse_oracle_metrics_json(
+        "{\"cycles\":1,\"allocations\":2,\"wall_ms\":3,\"solver_version\":\"z3 \\\"4\\\"\"}",
+        Some(9),
+    )
+    .expect("escaped");
+    assert_eq!(escaped.rlimit, Some(9));
+    assert!(escaped.solver_version.is_some());
+    let bench_err_stderr = make_script(
+        "bench_err",
+        "echo bad-bench 1>&2\r\nexit /B 1",
+        "echo bad-bench >&2; exit 1",
+    );
+    assert!(crate::bench::run_benchmark_cmd(
+        &repo_dir,
+        &bench_err_stderr.0,
+        &bench_err_stderr.1,
+        Duration::from_secs(10),
+        Some(500),
+    )
+    .is_err());
+
+    // Also exercise build_verdict_tx via pipeline with metrics present.
+    let propose_addr = tmp.propose_addr();
+    let tip_addr = tmp.tip_addr();
+    let human = key_from_seed(11);
+    let auditor = key_from_seed(12);
+    let oracle = key_from_seed(13);
+    let coord = key_from_seed(14);
+    let server = SequencerServer::start(SequencerConfig {
+        ledger_path: tmp.path.join("metrics.ledger"),
+        meta_ledger_path: tmp.path.join("metrics-meta.ledger"),
+        blobs_dir: Some(tmp.path.join("metrics-blobs")),
+        human_root_pubkey: human.verifying_key().to_bytes(),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        max_clock_skew_ns: None,
+        http: None,
+    })
+    .expect("start server");
+    let client = LedgerClient::connect(&propose_addr).expect("connect");
+    let submit = |key: &SigningKey, tx: Tx| {
+        let (h, tip) = match client.get_state().expect("state") {
+            ProposeResponse::StateSnapshot {
+                height, tip_hash, ..
+            } => (height, tip_hash),
+            other => panic!("unexpected {other:?}"),
+        };
+        let blk = sign_block(key, h, tip, 1_000 + h as i64, tx).expect("sign");
+        assert!(matches!(
+            client.propose_block(tip, blk).expect("propose"),
+            ProposeResponse::Ack { .. }
+        ));
+    };
+    submit(
+        &human,
+        Tx::IntentSubmitted {
+            instructions_hash: [1u8; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coord.verifying_key().to_bytes(),
+        },
+    );
+    submit(
+        &auditor,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: ledger_core::compute_blueprint_manifest_hash(&manifest),
+            audit_report_hash: [2u8; 32],
+        },
+    );
+    submit(
+        &human,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: manifest.clone(),
+        },
+    );
+    submit(
+        &human,
+        Tx::DagConfirmed {
+            tasks: vec![ledger_proto::TaskNode {
+                id: "t-bench".to_string(),
+                target_module: "src/lib.rs".to_string(),
+                depends_on: Vec::new(),
+            }],
+        },
+    );
+    submit(
+        &key_from_seed(15),
+        Tx::LockClaim {
+            task_id: "t-bench".to_string(),
+            lease_until_ns: 1_000_000_000,
+        },
+    );
+    submit(
+        &key_from_seed(15),
+        Tx::ProofCandidate {
+            task_id: "t-bench".to_string(),
+            base_commit_hash: commit.clone(),
+            git_commit_hash: commit.clone(),
+        },
+    );
+    let metrics_cfg = OracleConfig {
+        repo_path: repo_dir.clone(),
+        propose_addr,
+        tip_addr,
+        oracle_signing_key: oracle,
+        mock_verus: true,
+        verus_bin: None,
+        verify_cmd: None,
+        verify_args: Vec::new(),
+        timeout_secs: 30,
+        rlimit: Some(500),
+        hooks: crate::hooks::VerificationHooks {
+            holdout: Some(ok_hook),
+            ..Default::default()
+        },
+        bench_cmd: Some(bench_ok.0),
+        bench_args: bench_ok.1,
+    };
+    let submit_outcome = verify_and_submit(&metrics_cfg, "t-bench", &commit, &commit)
+        .expect("verify_and_submit with metrics");
+    assert!(matches!(
+        submit_outcome,
+        VerificationOutcome::Verified {
+            metrics: Some(_),
+            ..
+        }
+    ));
+    let blocks = client.get_blocks(0).expect("get blocks");
+    assert!(blocks.iter().any(|b| matches!(
+        &b.tx,
+        Tx::ProofVerifiedWithMetrics { task_id, metrics, .. }
+            if task_id == "t-bench" && metrics.cycles == 1234
+    )));
+    server.shutdown().expect("shutdown server");
 }

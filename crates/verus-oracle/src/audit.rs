@@ -12,7 +12,8 @@ use ledger_proto::{FileHash, Hash32};
 use crate::error::OracleError;
 use crate::pipeline::VerificationOutcome;
 
-const VERIFY_CMD_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default timeout in seconds for verification and hook subprocesses.
+pub const DEFAULT_VERIFY_TIMEOUT_SECS: u64 = 300;
 const VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -37,10 +38,20 @@ const SENSITIVE_ENV_VARS: &[&str] = &[
     "AZURE_CLIENT_SECRET",
 ];
 
-fn scrub_sensitive_env(cmd: &mut Command) {
+pub(crate) fn scrub_sensitive_env(cmd: &mut Command) {
     for var in SENSITIVE_ENV_VARS {
         cmd.env_remove(var);
     }
+}
+
+pub(crate) fn combine_output(stdout: &[u8], stderr: &[u8]) -> Vec<u8> {
+    let mut combined = Vec::with_capacity(stdout.len() + stderr.len() + 1);
+    combined.extend_from_slice(stdout);
+    if !stdout.is_empty() && !stderr.is_empty() {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(stderr);
+    combined
 }
 
 pub(crate) fn run_cmd_with_timeout(
@@ -216,6 +227,7 @@ pub fn run_mock_verus_scan(checkout_dir: &Path) -> Result<VerificationOutcome, O
         Ok(VerificationOutcome::Verified {
             artifact_hash,
             log_bytes,
+            metrics: None,
         })
     } else {
         let log = violations.join("\n");
@@ -233,10 +245,12 @@ pub fn run_mock_verus_scan(checkout_dir: &Path) -> Result<VerificationOutcome, O
 }
 
 /// Executes the real Verus verifier (`cargo verus verify -- --no-cheating` or custom `--verus-bin`)
-/// inside `checkout_dir`.
+/// inside `checkout_dir` with explicit timeout and optional Z3 `--rlimit`.
 pub(crate) fn run_real_verus(
     checkout_dir: &Path,
     verus_bin: Option<&Path>,
+    timeout: Duration,
+    rlimit: Option<u64>,
 ) -> Result<VerificationOutcome, OracleError> {
     let mut cmd = match verus_bin {
         Some(bin) => {
@@ -259,22 +273,21 @@ pub(crate) fn run_real_verus(
         }
     };
 
+    if let Some(limit) = rlimit {
+        cmd.args(["--rlimit", &limit.to_string()]);
+    }
     scrub_sensitive_env(&mut cmd);
     cmd.current_dir(checkout_dir);
-    let output = run_cmd_with_timeout(&mut cmd, VERIFY_CMD_TIMEOUT, "verus")?;
+    let output = run_cmd_with_timeout(&mut cmd, timeout, "verus")?;
 
-    let mut combined = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
-    combined.extend_from_slice(&output.stdout);
-    if !output.stdout.is_empty() && !output.stderr.is_empty() {
-        combined.push(b'\n');
-    }
-    combined.extend_from_slice(&output.stderr);
+    let combined = combine_output(&output.stdout, &output.stderr);
     let log_hash = *blake3::hash(&combined).as_bytes();
 
     if output.status.success() {
         Ok(VerificationOutcome::Verified {
             artifact_hash: log_hash,
             log_bytes: combined,
+            metrics: None,
         })
     } else {
         let stderr_preview = String::from_utf8_lossy(&output.stderr);
@@ -293,29 +306,31 @@ pub(crate) fn run_real_verus(
 }
 
 /// Executes a pluggable compliance/test/security command (`--verify-cmd` + `--verify-arg`)
-/// inside the fresh temporary `checkout_dir`.
+/// inside the fresh temporary `checkout_dir` with explicit timeout and optional solver rlimit.
 pub(crate) fn run_custom_verify_cmd(
     checkout_dir: &Path,
     program: &str,
     args: &[String],
+    timeout: Duration,
+    rlimit: Option<u64>,
 ) -> Result<VerificationOutcome, OracleError> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(checkout_dir);
     scrub_sensitive_env(&mut cmd);
-    let output = run_cmd_with_timeout(&mut cmd, VERIFY_CMD_TIMEOUT, program)?;
-
-    let mut combined = Vec::with_capacity(output.stdout.len() + output.stderr.len() + 1);
-    combined.extend_from_slice(&output.stdout);
-    if !output.stdout.is_empty() && !output.stderr.is_empty() {
-        combined.push(b'\n');
+    cmd.env("AXIOM_VERIFY_TIMEOUT_SECS", timeout.as_secs().to_string());
+    if let Some(limit) = rlimit {
+        cmd.env("AXIOM_SOLVER_RLIMIT", limit.to_string());
     }
-    combined.extend_from_slice(&output.stderr);
+    let output = run_cmd_with_timeout(&mut cmd, timeout, program)?;
+
+    let combined = combine_output(&output.stdout, &output.stderr);
     let log_hash = *blake3::hash(&combined).as_bytes();
 
     if output.status.success() {
         Ok(VerificationOutcome::Verified {
             artifact_hash: log_hash,
             log_bytes: combined,
+            metrics: None,
         })
     } else {
         let stderr_preview = String::from_utf8_lossy(&output.stderr);

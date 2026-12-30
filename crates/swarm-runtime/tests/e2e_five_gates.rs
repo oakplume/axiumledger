@@ -194,6 +194,11 @@ async fn e2e_five_gates_diamond_dag_with_four_parallel_workers() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: Default::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     })
     .expect("start verus-oracle");
 

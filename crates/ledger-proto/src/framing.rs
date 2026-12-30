@@ -67,7 +67,15 @@ impl FrameReader {
     /// append-only files), `truncation_deferred` is set to `true` and all preceding valid blocks are returned.
     /// Any CRC32 mismatch on a complete frame returns [`ProtoError::CorruptedFrame`].
     pub fn read_all_with_report(path: impl AsRef<Path>) -> Result<RecoveryReport, ProtoError> {
-        let path = path.as_ref();
+        Self::read_frames(path.as_ref(), true)
+    }
+
+    /// Reads all valid blocks strictly read-only without truncating or opening for write.
+    pub fn read_all_readonly(path: impl AsRef<Path>) -> Result<Vec<Block>, ProtoError> {
+        Ok(Self::read_frames(path.as_ref(), false)?.blocks)
+    }
+
+    fn read_frames(path: &Path, allow_truncate: bool) -> Result<RecoveryReport, ProtoError> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
 
@@ -80,7 +88,11 @@ impl FrameReader {
             let remaining = file_len - offset;
             if remaining < FRAME_HEADER_LEN as u64 {
                 truncated_tail_bytes = remaining;
-                truncation_deferred = try_truncate_tail(path, offset)?;
+                truncation_deferred = if allow_truncate {
+                    try_truncate_tail(path, offset)?
+                } else {
+                    true
+                };
                 break;
             }
 
@@ -93,7 +105,11 @@ impl FrameReader {
             let frame_total_len = FRAME_HEADER_LEN as u64 + u64::from(payload_len);
             if remaining < frame_total_len {
                 truncated_tail_bytes = remaining;
-                truncation_deferred = try_truncate_tail(path, offset)?;
+                truncation_deferred = if allow_truncate {
+                    try_truncate_tail(path, offset)?
+                } else {
+                    true
+                };
                 break;
             }
 

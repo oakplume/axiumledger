@@ -183,6 +183,11 @@ pub(crate) fn collect_verified_parent_commits(
             task_id,
             git_commit_hash,
             ..
+        }
+        | Tx::ProofVerifiedWithMetrics {
+            task_id,
+            git_commit_hash,
+            ..
         } = &block.tx
         {
             latest_by_task.insert(task_id.as_str(), git_commit_hash.as_str());

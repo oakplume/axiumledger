@@ -305,6 +305,11 @@ fn oracle_rejects_cheating_and_verifies_valid_commits_unlocking_dag() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        timeout_secs: 300,
+        rlimit: None,
+        hooks: Default::default(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
     })
     .expect("start oracle daemon");
 

@@ -163,6 +163,13 @@ pub enum Tx {
         git_commit_hash: String,
         artifact_hash: Hash32,
     },
+    /// Backward-compatible extension of [`Tx::ProofVerified`] carrying deterministic benchmark metadata.
+    ProofVerifiedWithMetrics {
+        task_id: TaskId,
+        git_commit_hash: String,
+        artifact_hash: Hash32,
+        metrics: crate::pregate::OracleMetrics,
+    },
     ProofRejected {
         task_id: TaskId,
         git_commit_hash: String,

@@ -6,9 +6,11 @@ pub mod config;
 pub mod crypto;
 pub mod doctor;
 pub mod manifest;
+pub mod pregate;
 pub mod supervisor;
 #[cfg(test)]
 mod tests;
+pub mod traces;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -35,7 +37,12 @@ use crate::crypto::{
 };
 use crate::doctor::{run_doctor, run_new_run};
 use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
+use crate::pregate::{
+    load_typed_artifact, pregate_json_schema, render_summary_from_files,
+    run_deterministic_pre_audit, PreAuditConfig,
+};
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
+use crate::traces::{extract_traces_from_ledger_file, write_traces_jsonl};
 
 const DEFAULT_FOLLOW_POLL_MS: u64 = 250;
 
@@ -122,6 +129,41 @@ pub struct Cli {
     pub command: Command,
 }
 
+/// Oracle hook, fuel, and benchmark CLI options boxed inside [`Command::Up`].
+#[derive(Debug, clap::Args)]
+pub struct UpOracleArgs {
+    /// Timeout in seconds for each oracle verification, hook, and benchmark subprocess.
+    #[arg(long)]
+    pub oracle_timeout_secs: Option<u64>,
+    /// Explicit solver resource limit passed to `verus-oracle --rlimit`.
+    #[arg(long)]
+    pub oracle_rlimit: Option<u64>,
+    /// Optional hidden holdout test command forwarded to `verus-oracle --holdout-cmd`.
+    #[arg(long)]
+    pub holdout_cmd: Option<String>,
+    /// Arguments passed to `--holdout-cmd` (may be repeated).
+    #[arg(long = "holdout-arg", allow_hyphen_values = true)]
+    pub holdout_args: Vec<String>,
+    /// Optional vacuity check command forwarded to `verus-oracle --vacuity-cmd`.
+    #[arg(long)]
+    pub vacuity_cmd: Option<String>,
+    /// Arguments passed to `--vacuity-arg` (may be repeated).
+    #[arg(long = "vacuity-arg", allow_hyphen_values = true)]
+    pub vacuity_args: Vec<String>,
+    /// Optional mutation test command forwarded to `verus-oracle --mutation-cmd`.
+    #[arg(long)]
+    pub mutation_cmd: Option<String>,
+    /// Arguments passed to `--mutation-arg` (may be repeated).
+    #[arg(long = "mutation-arg", allow_hyphen_values = true)]
+    pub mutation_args: Vec<String>,
+    /// Optional benchmark command emitting JSON metrics forwarded to `verus-oracle --bench-cmd`.
+    #[arg(long)]
+    pub bench_cmd: Option<String>,
+    /// Arguments passed to `--bench-cmd` (may be repeated).
+    #[arg(long = "bench-arg", allow_hyphen_values = true)]
+    pub bench_args: Vec<String>,
+}
+
 /// Supported subcommands for workspace setup, daemon supervision, 5-gate transitions, and live inspection.
 #[derive(Debug, Subcommand)]
 pub enum Command {
@@ -181,6 +223,8 @@ pub enum Command {
         /// Arguments passed to `--verify-cmd` (may be repeated).
         #[arg(long = "verify-arg", allow_hyphen_values = true)]
         verify_args: Vec<String>,
+        #[command(flatten)]
+        oracle: Box<UpOracleArgs>,
         /// Start only `ledgerd` and `verus-oracle` without spawning `swarm-runtime`.
         #[arg(long, default_value_t = false)]
         no_swarm: bool,
@@ -338,6 +382,60 @@ pub enum Command {
         format: EvidenceFormat,
         #[arg(long)]
         propose_addr: Option<String>,
+    },
+    /// Read-only Block-0 replay of a sealed `.ledger` file into JSONL training traces.
+    ExportTraces {
+        #[arg(long)]
+        ledger: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        blobs_dir: Option<PathBuf>,
+        #[arg(long)]
+        repo: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        include_unverified: bool,
+    },
+    /// Run deterministic CPU pre-audit checks across typed blueprint, specs, DAG, and optional audit files.
+    PreAudit {
+        #[arg(long)]
+        blueprint: PathBuf,
+        #[arg(long)]
+        specs: PathBuf,
+        #[arg(long)]
+        dag: PathBuf,
+        #[arg(long)]
+        audit: Option<PathBuf>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        summary_out: Option<PathBuf>,
+        #[arg(long, default_value = "z3")]
+        z3_bin: String,
+        #[arg(long, default_value_t = 5000)]
+        z3_timeout_ms: u64,
+        #[arg(long, default_value_t = false)]
+        require_z3: bool,
+    },
+    /// Render a one-page Markdown executive summary from typed pre-gate JSON/postcard artifacts.
+    RenderSummary {
+        #[arg(long)]
+        blueprint: PathBuf,
+        #[arg(long)]
+        specs: PathBuf,
+        #[arg(long)]
+        dag: PathBuf,
+        #[arg(long)]
+        audit: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Emit JSON Schema (Draft 2020-12) for a pre-gate artifact (`blueprint`, `spec`, `dag`, or `audit`).
+    PregateSchema {
+        #[arg(long)]
+        kind: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Diagnose key isolation, frozen-spec drift, intent drift, stalled locks, and sealed status.
     Doctor {
@@ -610,6 +708,7 @@ fn execute_command_inner<W: Write>(
             verus_bin,
             verify_cmd,
             verify_args,
+            oracle,
             no_swarm,
             http_addr,
             api_token,
@@ -625,6 +724,7 @@ fn execute_command_inner<W: Write>(
                 )
             })?;
             let exe = std::env::current_exe()?;
+            let oracle = *oracle;
             let opts = UpOptions {
                 worker,
                 workers,
@@ -636,6 +736,16 @@ fn execute_command_inner<W: Write>(
                 verus_bin,
                 verify_cmd,
                 verify_args,
+                oracle_timeout_secs: oracle.oracle_timeout_secs,
+                oracle_rlimit: oracle.oracle_rlimit,
+                holdout_cmd: oracle.holdout_cmd,
+                holdout_args: oracle.holdout_args,
+                vacuity_cmd: oracle.vacuity_cmd,
+                vacuity_args: oracle.vacuity_args,
+                mutation_cmd: oracle.mutation_cmd,
+                mutation_args: oracle.mutation_args,
+                bench_cmd: oracle.bench_cmd,
+                bench_args: oracle.bench_args,
                 no_swarm,
                 http_addr,
                 api_token,
@@ -1042,6 +1152,130 @@ fn execute_command_inner<W: Write>(
                     blocks.len()
                 ),
             )
+        }
+        Command::ExportTraces {
+            ledger,
+            out: trace_path,
+            blobs_dir,
+            repo,
+            include_unverified,
+        } => {
+            let rows = extract_traces_from_ledger_file(
+                &ledger,
+                blobs_dir.as_deref(),
+                repo.as_deref(),
+                include_unverified,
+            )?;
+            if let Some(parent) = trace_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)?;
+                }
+            }
+            let mut buf = Vec::new();
+            write_traces_jsonl(&rows, &mut buf)?;
+            fs::write(&trace_path, buf)?;
+            write_line(
+                out,
+                &format!(
+                    "exported_traces={} rows={}",
+                    trace_path.display(),
+                    rows.len()
+                ),
+            )
+        }
+        Command::PreAudit {
+            blueprint,
+            specs,
+            dag,
+            audit,
+            out: report_out,
+            summary_out,
+            z3_bin,
+            z3_timeout_ms,
+            require_z3,
+        } => {
+            let bp = load_typed_artifact(&blueprint)?;
+            let mod_specs: Vec<ledger_proto::ModuleSpec> = load_typed_artifact(&specs)?;
+            let ext_dag = load_typed_artifact(&dag)?;
+            let existing_audit: Option<ledger_proto::AuditReport> = match audit.as_deref() {
+                Some(path) => Some(load_typed_artifact(path)?),
+                None => None,
+            };
+            let report = run_deterministic_pre_audit(
+                &bp,
+                &mod_specs,
+                &ext_dag,
+                existing_audit.as_ref(),
+                &PreAuditConfig {
+                    z3_bin,
+                    z3_timeout_ms,
+                    require_z3,
+                },
+            )?;
+            let report_json = serde_json::to_string_pretty(&report)?;
+            if let Some(path) = report_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, format!("{report_json}\n"))?;
+            }
+            if let Some(path) = summary_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let md = ledger_core::render_executive_summary(&bp, &mod_specs, &ext_dag, &report);
+                fs::write(&path, md)?;
+            }
+            write_line(out, &format!("pre_audit_verdict={:?}", report.verdict))?;
+            if report.verdict == ledger_proto::AuditVerdict::Reject {
+                return Err(CliError::InvalidArgument(format!(
+                    "pre-audit rejected: {}",
+                    report.deterministic_checks.messages.join("; ")
+                )));
+            }
+            Ok(())
+        }
+        Command::RenderSummary {
+            blueprint,
+            specs,
+            dag,
+            audit,
+            out: summary_out,
+        } => {
+            let md = render_summary_from_files(&blueprint, &specs, &dag, &audit)?;
+            if let Some(path) = summary_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, &md)?;
+                write_line(out, &format!("rendered_summary={}", path.display()))
+            } else {
+                write_line(out, md.trim_end())
+            }
+        }
+        Command::PregateSchema {
+            kind,
+            out: schema_out,
+        } => {
+            let schema = pregate_json_schema(&kind)?;
+            let json = serde_json::to_string_pretty(&schema)?;
+            if let Some(path) = schema_out {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                fs::write(&path, format!("{json}\n"))?;
+                write_line(out, &format!("wrote_schema={} kind={kind}", path.display()))
+            } else {
+                write_line(out, &json)
+            }
         }
         Command::Doctor { intent } => {
             let loaded = cfg.ok_or_else(|| {

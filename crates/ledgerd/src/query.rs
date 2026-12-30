@@ -35,6 +35,7 @@ pub fn tx_kind_name(tx: &Tx) -> &'static str {
         Tx::TaskSplit { .. } => "TaskSplit",
         Tx::ProofCandidate { .. } => "ProofCandidate",
         Tx::ProofVerified { .. } => "ProofVerified",
+        Tx::ProofVerifiedWithMetrics { .. } => "ProofVerifiedWithMetrics",
         Tx::ProofRejected { .. } => "ProofRejected",
         Tx::LeaseExpire { .. } => "LeaseExpire",
         Tx::IntentUpdated { .. } => "IntentUpdated",
@@ -56,6 +57,7 @@ pub fn tx_task_id(tx: &Tx) -> Option<&str> {
         | Tx::BoardPost { task_id, .. }
         | Tx::ProofCandidate { task_id, .. }
         | Tx::ProofVerified { task_id, .. }
+        | Tx::ProofVerifiedWithMetrics { task_id, .. }
         | Tx::ProofRejected { task_id, .. }
         | Tx::LeaseExpire { task_id } => Some(task_id.as_str()),
         Tx::TaskSplit { parent_task_id, .. } => Some(parent_task_id.as_str()),
@@ -70,6 +72,9 @@ pub fn tx_commit_hash(tx: &Tx) -> Option<&str> {
             git_commit_hash, ..
         }
         | Tx::ProofVerified {
+            git_commit_hash, ..
+        }
+        | Tx::ProofVerifiedWithMetrics {
             git_commit_hash, ..
         }
         | Tx::ProofRejected {
@@ -124,6 +129,15 @@ pub fn tx_summary(tx: &Tx) -> String {
             git_commit_hash,
             ..
         } => format!("Proof verified task={task_id} commit={git_commit_hash}"),
+        Tx::ProofVerifiedWithMetrics {
+            task_id,
+            git_commit_hash,
+            metrics,
+            ..
+        } => format!(
+            "Proof verified task={task_id} commit={git_commit_hash} cycles={} allocs={} wall_ms={}",
+            metrics.cycles, metrics.allocations, metrics.wall_ms
+        ),
         Tx::ProofRejected {
             task_id,
             git_commit_hash,
@@ -204,6 +218,11 @@ pub fn state_to_json(state: &LedgerState, blocks: &[Block], now_ns: i64) -> Valu
     let mut verified_commits: BTreeMap<&str, &str> = BTreeMap::new();
     for blk in blocks {
         if let Tx::ProofVerified {
+            task_id,
+            git_commit_hash,
+            ..
+        }
+        | Tx::ProofVerifiedWithMetrics {
             task_id,
             git_commit_hash,
             ..
@@ -516,6 +535,11 @@ pub fn execute_query(state: &LedgerState, blocks: &[Block], raw_query: &str, now
     let mut verified_commits: BTreeMap<&str, &str> = BTreeMap::new();
     for blk in blocks {
         if let Tx::ProofVerified {
+            task_id,
+            git_commit_hash,
+            ..
+        }
+        | Tx::ProofVerifiedWithMetrics {
             task_id,
             git_commit_hash,
             ..

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use ledger_proto::{FileHash, Hash32, TaskNode};
+use ledger_proto::{ExtendedDag, FileHash, Hash32, TaskNode};
 use serde::Deserialize;
 
 use crate::CliError;
@@ -14,6 +14,7 @@ const HARDENED_ROOT_FILES: &[&str] = &["Cargo.toml", "Cargo.lock", "build.rs", "
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum DagFileFormat {
+    Extended(ExtendedDag),
     List(Vec<TaskNode>),
     Wrapped { tasks: Vec<TaskNode> },
 }
@@ -142,6 +143,7 @@ pub fn load_dag_file(path: &Path) -> Result<Vec<TaskNode>, CliError> {
     let contents = fs::read_to_string(path)?;
     let parsed: DagFileFormat = serde_json::from_str(&contents)?;
     let tasks = match parsed {
+        DagFileFormat::Extended(ext) => ext.tasks.into_iter().map(|n| n.to_task_node()).collect(),
         DagFileFormat::List(tasks) | DagFileFormat::Wrapped { tasks } => tasks,
     };
     if tasks.is_empty() {

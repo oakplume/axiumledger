@@ -1,18 +1,20 @@
 //! Core verification pipeline and CAS-retried verdict submission to `ledgerd`.
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ledger_core::TaskStatus;
-use ledger_proto::{sign_block, FileHash, Hash32, SigningKey, Tx};
+use ledger_proto::{sign_block, FileHash, Hash32, OracleMetrics, SigningKey, Tx};
 use ledgerd::{LedgerClient, ProposeResponse};
 
 use crate::audit::{
     audit_diff_added_lines, check_frozen_spec_manifest, hash_str, run_custom_verify_cmd,
-    run_mock_verus_scan, run_real_verus,
+    run_mock_verus_scan, run_real_verus, DEFAULT_VERIFY_TIMEOUT_SECS,
 };
+use crate::bench::run_benchmark_cmd;
 use crate::error::OracleError;
 use crate::git::{CheckoutOutcome, TempCheckout};
+use crate::hooks::{run_verification_hooks, HooksOutcome, VerificationHooks};
 
 const MAX_CAS_RETRIES: usize = 16;
 
@@ -27,6 +29,24 @@ pub struct OracleConfig {
     pub verus_bin: Option<PathBuf>,
     pub verify_cmd: Option<String>,
     pub verify_args: Vec<String>,
+    pub timeout_secs: u64,
+    pub rlimit: Option<u64>,
+    pub hooks: VerificationHooks,
+    pub bench_cmd: Option<String>,
+    pub bench_args: Vec<String>,
+}
+
+/// Optional execution controls for [`verify_commit_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct VerifyOptions {
+    pub verus_bin: Option<PathBuf>,
+    pub verify_cmd: Option<String>,
+    pub verify_args: Vec<String>,
+    pub timeout_secs: Option<u64>,
+    pub rlimit: Option<u64>,
+    pub hooks: VerificationHooks,
+    pub bench_cmd: Option<String>,
+    pub bench_args: Vec<String>,
 }
 
 /// Deterministic outcome produced by verifying a candidate git commit.
@@ -35,6 +55,7 @@ pub enum VerificationOutcome {
     Verified {
         artifact_hash: Hash32,
         log_bytes: Vec<u8>,
+        metrics: Option<OracleMetrics>,
     },
     Rejected {
         reason: String,
@@ -90,6 +111,31 @@ pub fn verify_commit_with_cmd(
     verify_cmd: Option<&str>,
     verify_args: &[String],
 ) -> Result<VerificationOutcome, OracleError> {
+    verify_commit_with_options(
+        repo_path,
+        base_commit_hash,
+        commit_hash,
+        frozen_spec_manifest,
+        mock_verus,
+        &VerifyOptions {
+            verus_bin: verus_bin.map(Path::to_path_buf),
+            verify_cmd: verify_cmd.map(str::to_string),
+            verify_args: verify_args.to_vec(),
+            ..VerifyOptions::default()
+        },
+    )
+}
+
+/// Executes the full fresh-context verification pipeline with solver fuel limits, optional
+/// holdout/vacuity/mutation hooks, and optional deterministic benchmark metrics collection.
+pub fn verify_commit_with_options(
+    repo_path: &Path,
+    base_commit_hash: &str,
+    commit_hash: &str,
+    frozen_spec_manifest: &[FileHash],
+    mock_verus: bool,
+    options: &VerifyOptions,
+) -> Result<VerificationOutcome, OracleError> {
     let checkout = match TempCheckout::create(repo_path, commit_hash)? {
         CheckoutOutcome::Ready(checkout) => checkout,
         CheckoutOutcome::InvalidCommit(reason) => {
@@ -128,13 +174,100 @@ pub fn verify_commit_with_cmd(
         });
     }
 
-    if let Some(cmd) = verify_cmd {
-        run_custom_verify_cmd(checkout.path(), cmd, verify_args)
+    let timeout_secs = options.timeout_secs.unwrap_or(DEFAULT_VERIFY_TIMEOUT_SECS);
+    if timeout_secs == 0 {
+        return Err(OracleError::CliArgs(
+            "timeout_secs must be greater than zero".to_string(),
+        ));
+    }
+    let timeout = Duration::from_secs(timeout_secs);
+
+    let primary = if let Some(cmd) = options.verify_cmd.as_deref() {
+        run_custom_verify_cmd(
+            checkout.path(),
+            cmd,
+            &options.verify_args,
+            timeout,
+            options.rlimit,
+        )
     } else if mock_verus {
         run_mock_verus_scan(checkout.path())
     } else {
-        run_real_verus(checkout.path(), verus_bin)
+        run_real_verus(
+            checkout.path(),
+            options.verus_bin.as_deref(),
+            timeout,
+            options.rlimit,
+        )
+    }?;
+
+    let (mut log_bytes, _primary_hash) = match primary {
+        VerificationOutcome::Verified {
+            artifact_hash,
+            log_bytes,
+            ..
+        } => (log_bytes, artifact_hash),
+        rejected => return Ok(rejected),
+    };
+
+    match run_verification_hooks(checkout.path(), &options.hooks, timeout, options.rlimit)? {
+        HooksOutcome::Passed(hook_logs) => {
+            if !hook_logs.is_empty() {
+                if !log_bytes.is_empty() {
+                    log_bytes.push(b'\n');
+                }
+                log_bytes.extend_from_slice(&hook_logs);
+            }
+        }
+        HooksOutcome::Failed {
+            reason,
+            log_bytes: hook_logs,
+        } => {
+            if !log_bytes.is_empty() {
+                log_bytes.push(b'\n');
+            }
+            log_bytes.extend_from_slice(&hook_logs);
+            let error_log_hash = *blake3::hash(&log_bytes).as_bytes();
+            return Ok(VerificationOutcome::Rejected {
+                reason,
+                error_log_hash,
+                log_bytes,
+            });
+        }
     }
+
+    let metrics = match options.bench_cmd.as_deref() {
+        Some(bench_cmd) => match run_benchmark_cmd(
+            checkout.path(),
+            bench_cmd,
+            &options.bench_args,
+            timeout,
+            options.rlimit,
+        ) {
+            Ok(parsed) => Some(parsed),
+            Err(err) => {
+                let reason = format!("benchmark command failed: {err}");
+                if !log_bytes.is_empty() {
+                    log_bytes.push(b'\n');
+                }
+                log_bytes.extend_from_slice(reason.as_bytes());
+                let error_log_hash = *blake3::hash(&log_bytes).as_bytes();
+                return Ok(VerificationOutcome::Rejected {
+                    reason,
+                    error_log_hash,
+                    log_bytes,
+                });
+            }
+        },
+        None => None,
+    };
+
+    let artifact_hash = *blake3::hash(&log_bytes).as_bytes();
+    Ok(VerificationOutcome::Verified {
+        artifact_hash,
+        log_bytes,
+        metrics,
+    })
 }
 
 /// Fetches the frozen spec manifest from `ledgerd`, verifies `git_commit_hash` against
@@ -149,15 +282,22 @@ pub fn verify_and_submit(
     let client = LedgerClient::connect(&config.propose_addr)?;
     let initial = fetch_state_snapshot(&client)?;
 
-    let outcome = verify_commit_with_cmd(
+    let outcome = verify_commit_with_options(
         &config.repo_path,
         base_commit_hash,
         git_commit_hash,
         &initial.frozen_spec_manifest,
         config.mock_verus,
-        config.verus_bin.as_deref(),
-        config.verify_cmd.as_deref(),
-        &config.verify_args,
+        &VerifyOptions {
+            verus_bin: config.verus_bin.clone(),
+            verify_cmd: config.verify_cmd.clone(),
+            verify_args: config.verify_args.clone(),
+            timeout_secs: Some(config.timeout_secs),
+            rlimit: config.rlimit,
+            hooks: config.hooks.clone(),
+            bench_cmd: config.bench_cmd.clone(),
+            bench_args: config.bench_args.clone(),
+        },
     )?;
 
     let _stored_hash = client.put_blob(outcome.log_bytes())?;
@@ -297,7 +437,21 @@ where
 
 fn build_verdict_tx(task_id: &str, git_commit_hash: &str, outcome: &VerificationOutcome) -> Tx {
     match outcome {
-        VerificationOutcome::Verified { artifact_hash, .. } => Tx::ProofVerified {
+        VerificationOutcome::Verified {
+            artifact_hash,
+            metrics: Some(metrics),
+            ..
+        } => Tx::ProofVerifiedWithMetrics {
+            task_id: task_id.to_string(),
+            git_commit_hash: git_commit_hash.to_string(),
+            artifact_hash: *artifact_hash,
+            metrics: metrics.clone(),
+        },
+        VerificationOutcome::Verified {
+            artifact_hash,
+            metrics: None,
+            ..
+        } => Tx::ProofVerified {
             task_id: task_id.to_string(),
             git_commit_hash: git_commit_hash.to_string(),
             artifact_hash: *artifact_hash,

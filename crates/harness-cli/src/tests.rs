@@ -1182,6 +1182,16 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verus_bin: Some(PathBuf::from("cargo-verus")),
             verify_cmd: Some("pytest".to_string()),
             verify_args: vec!["-q".to_string()],
+            oracle_timeout_secs: Some(120),
+            oracle_rlimit: Some(500),
+            holdout_cmd: Some("holdout-check".to_string()),
+            holdout_args: vec!["--strict".to_string()],
+            vacuity_cmd: Some("vacuity-check".to_string()),
+            vacuity_args: vec!["--sat".to_string()],
+            mutation_cmd: Some("mutation-check".to_string()),
+            mutation_args: vec!["--quick".to_string()],
+            bench_cmd: Some("bench-check".to_string()),
+            bench_args: vec!["--json".to_string()],
             no_swarm: false,
             http_addr: Some("127.0.0.1:8443".to_string()),
             api_token: Some("secret-token".to_string()),
@@ -1229,6 +1239,16 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verus_bin: None,
             verify_cmd: None,
             verify_args: Vec::new(),
+            oracle_timeout_secs: None,
+            oracle_rlimit: None,
+            holdout_cmd: None,
+            holdout_args: Vec::new(),
+            vacuity_cmd: None,
+            vacuity_args: Vec::new(),
+            mutation_cmd: None,
+            mutation_args: Vec::new(),
+            bench_cmd: None,
+            bench_args: Vec::new(),
             no_swarm: false,
             http_addr: None,
             api_token: None,
@@ -1256,6 +1276,16 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verus_bin: None,
             verify_cmd: None,
             verify_args: Vec::new(),
+            oracle_timeout_secs: None,
+            oracle_rlimit: None,
+            holdout_cmd: None,
+            holdout_args: Vec::new(),
+            vacuity_cmd: None,
+            vacuity_args: Vec::new(),
+            mutation_cmd: None,
+            mutation_args: Vec::new(),
+            bench_cmd: None,
+            bench_args: Vec::new(),
             no_swarm: true,
             http_addr: None,
             api_token: None,
@@ -1282,6 +1312,16 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verus_bin: None,
             verify_cmd: None,
             verify_args: Vec::new(),
+            oracle_timeout_secs: None,
+            oracle_rlimit: None,
+            holdout_cmd: None,
+            holdout_args: Vec::new(),
+            vacuity_cmd: None,
+            vacuity_args: Vec::new(),
+            mutation_cmd: None,
+            mutation_args: Vec::new(),
+            bench_cmd: None,
+            bench_args: Vec::new(),
             no_swarm: true,
             http_addr: None,
             api_token: None,
@@ -1311,6 +1351,16 @@ fn supervisor_builds_isolated_daemon_specs_and_dispatches_help() {
             verus_bin: None,
             verify_cmd: None,
             verify_args: Vec::new(),
+            oracle_timeout_secs: None,
+            oracle_rlimit: None,
+            holdout_cmd: None,
+            holdout_args: Vec::new(),
+            vacuity_cmd: None,
+            vacuity_args: Vec::new(),
+            mutation_cmd: None,
+            mutation_args: Vec::new(),
+            bench_cmd: None,
+            bench_args: Vec::new(),
             no_swarm: false,
             http_addr: None,
             api_token: None,
@@ -1999,6 +2049,18 @@ fn cli_init_and_config_auto_fill_simplified_gate_commands() {
             verus_bin: None,
             verify_cmd: None,
             verify_args: Vec::new(),
+            oracle: Box::new(crate::UpOracleArgs {
+                oracle_timeout_secs: None,
+                oracle_rlimit: None,
+                holdout_cmd: None,
+                holdout_args: Vec::new(),
+                vacuity_cmd: None,
+                vacuity_args: Vec::new(),
+                mutation_cmd: None,
+                mutation_args: Vec::new(),
+                bench_cmd: None,
+                bench_args: Vec::new(),
+            }),
             no_swarm: true,
             http_addr: None,
             api_token: None,
@@ -2134,6 +2196,16 @@ fn supervisor_run_up_lifecycle_handles_ready_stop_and_child_failures() {
         verus_bin: None,
         verify_cmd: None,
         verify_args: Vec::new(),
+        oracle_timeout_secs: None,
+        oracle_rlimit: None,
+        holdout_cmd: None,
+        holdout_args: Vec::new(),
+        vacuity_cmd: None,
+        vacuity_args: Vec::new(),
+        mutation_cmd: None,
+        mutation_args: Vec::new(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
         no_swarm: false,
         http_addr: None,
         api_token: None,
@@ -2550,4 +2622,573 @@ fn encrypted_human_and_auditor_keys_block_plaintext_agent_forgery() {
         &mut Vec::new()
     )
     .is_err());
+}
+
+#[test]
+fn export_traces_pregate_auditor_extended_dag_and_schemas_work() {
+    use ledger_proto::*;
+    let tmp = TempDir::new("step1-cli");
+
+    // Build a sealed ledger containing ProofRejected followed by ProofVerifiedWithMetrics.
+    let human = SigningKey::from_bytes(&[21; 32]);
+    let auditor = SigningKey::from_bytes(&[22; 32]);
+    let oracle = SigningKey::from_bytes(&[23; 32]);
+    let coord = SigningKey::from_bytes(&[24; 32]);
+    let worker = SigningKey::from_bytes(&[25; 32]);
+    let frozen = vec![FileHash {
+        path: "specs/core.rs".to_string(),
+        blake3: [0x11; 32],
+    }];
+    let diag_bytes = b"error[E0308]: mismatched types";
+    let diag_hash = *blake3::hash(diag_bytes).as_bytes();
+    let blobs_dir = tmp.path.join("blobs");
+    fs::create_dir_all(&blobs_dir).expect("mkdir blobs");
+    fs::write(blobs_dir.join(encode_hex(&diag_hash)), diag_bytes).expect("write blob");
+
+    let repo = tmp.path.join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let git_ok = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.name", "t"]);
+    git_ok(&["config", "user.email", "t@example.com"]);
+    fs::write(repo.join("a.rs"), "pub fn f() -> u32 { 0 }\n").expect("write base");
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "base"]);
+    let base_commit = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse base")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+    fs::write(repo.join("a.rs"), "pub fn f() -> u32 { \"bad\" }\n").expect("write bad");
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "bad"]);
+    let bad_commit = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse bad")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+    fs::write(repo.join("a.rs"), "pub fn f() -> u32 { 42 }\n").expect("write good");
+    git_ok(&["add", "-A"]);
+    git_ok(&["commit", "-m", "good"]);
+    let good_commit = String::from_utf8(
+        std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse good")
+            .stdout,
+    )
+    .expect("utf8")
+    .trim()
+    .to_string();
+
+    let ledger_path = tmp.path.join("sealed.ledger");
+    let mut writer = FrameWriter::open(&ledger_path).expect("open ledger");
+    let mut prev = GENESIS_PREV_HASH;
+    let mut h = 0u64;
+    let mut push = |key: &SigningKey, tx: Tx| {
+        let blk = sign_block(key, h, prev, 1_000 + h as i64, tx).expect("sign");
+        prev = block_hash(&blk).expect("hash");
+        h += 1;
+        writer.append_block(&blk).expect("append");
+    };
+    push(
+        &human,
+        Tx::IntentSubmitted {
+            instructions_hash: [0x01; 32],
+            external_auditor_pubkey: auditor.verifying_key().to_bytes(),
+            oracle_pubkey: oracle.verifying_key().to_bytes(),
+            coordinator_pubkey: coord.verifying_key().to_bytes(),
+        },
+    );
+    push(
+        &auditor,
+        Tx::BlueprintValidated {
+            draft_spec_manifest_hash: ledger_core::compute_blueprint_manifest_hash(&frozen),
+            audit_report_hash: [0x02; 32],
+        },
+    );
+    push(
+        &human,
+        Tx::BlueprintConfirmed {
+            frozen_spec_manifest: frozen,
+        },
+    );
+    push(
+        &human,
+        Tx::DagConfirmed {
+            tasks: vec![TaskNode {
+                id: "t1".to_string(),
+                target_module: "a.rs".to_string(),
+                depends_on: Vec::new(),
+            }],
+        },
+    );
+    push(
+        &worker,
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 1_000_000,
+        },
+    );
+    push(
+        &worker,
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: base_commit.clone(),
+            git_commit_hash: bad_commit.clone(),
+        },
+    );
+    push(
+        &oracle,
+        Tx::ProofRejected {
+            task_id: "t1".to_string(),
+            git_commit_hash: bad_commit,
+            error_log_hash: diag_hash,
+        },
+    );
+    push(
+        &worker,
+        Tx::LockClaim {
+            task_id: "t1".to_string(),
+            lease_until_ns: 2_000_000,
+        },
+    );
+    push(
+        &worker,
+        Tx::ProofCandidate {
+            task_id: "t1".to_string(),
+            base_commit_hash: base_commit,
+            git_commit_hash: good_commit.clone(),
+        },
+    );
+    push(
+        &oracle,
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "t1".to_string(),
+            git_commit_hash: good_commit,
+            artifact_hash: [0x99; 32],
+            metrics: OracleMetrics {
+                cycles: 999,
+                allocations: 0,
+                wall_ms: 3,
+                rlimit: Some(1000),
+                solver_version: Some("z3".to_string()),
+            },
+        },
+    );
+    drop(writer);
+
+    let traces_out = tmp.path.join("traces/out.jsonl");
+    let mut out = Vec::new();
+    run_with_args(
+        [
+            "axiomledger",
+            "export-traces",
+            "--ledger",
+            ledger_path.to_str().expect("ledger"),
+            "--out",
+            traces_out.to_str().expect("out"),
+            "--blobs-dir",
+            blobs_dir.to_str().expect("blobs"),
+            "--repo",
+            repo.to_str().expect("repo"),
+        ],
+        &mut out,
+    )
+    .expect("export-traces cli");
+    let jsonl = fs::read_to_string(&traces_out).expect("read jsonl");
+    assert!(jsonl.contains("mismatched types"));
+    assert!(jsonl.contains("\"cycles\":999"));
+    assert!(jsonl.contains("+pub fn f() -> u32 { 42 }"));
+
+    // Empty ledger errors cleanly.
+    assert!(crate::traces::extract_traces_from_blocks(&[], None, None, false).is_err());
+
+    // Unverified rejections exported when include_unverified=true.
+    let raw_blocks = FrameReader::read_all_readonly(&ledger_path).expect("read blocks");
+    let partial = crate::traces::extract_traces_from_blocks(&raw_blocks[..7], None, None, true)
+        .expect("include unverified");
+    assert_eq!(partial.len(), 1);
+    assert!(partial[0].verified_commit.is_none());
+
+    // Pre-gate typed artifacts (JSON & postcard), pre-audit, render-summary, schema emission, ExtendedDag loading.
+    let spec = ModuleSpec {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        spec_id: "s1".to_string(),
+        module_id: "a.rs".to_string(),
+        subsystem_id: "core".to_string(),
+        signature: ModuleSignature {
+            inputs: vec![TypedParam {
+                name: "x".to_string(),
+                ty: "u32".to_string(),
+            }],
+            output: "u32".to_string(),
+            effect_row: Vec::new(),
+        },
+        requires: vec![ContractPredicate {
+            id: "r1".to_string(),
+            expression: "x >= 0".to_string(),
+            smtlib2: Some("(declare-const x Int)(assert (>= x 0))".to_string()),
+        }],
+        ensures: Vec::new(),
+        termination_measure: None,
+        called_effects: Vec::new(),
+        holdout_properties: Vec::new(),
+    };
+    let spec_hash = compute_module_spec_hash(&spec).expect("spec hash");
+    let bp = BlueprintManifest {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        project_id: "demo".to_string(),
+        version: "0.1.0".to_string(),
+        intent_hash: [0x01; 32],
+        intent_requirements: vec!["req1".to_string()],
+        subsystems: vec![SubsystemContract {
+            subsystem_id: "core".to_string(),
+            crate_path: "crates/core".to_string(),
+            exported_interfaces: vec!["f".to_string()],
+            allowed_effects: Vec::new(),
+            depends_on: Vec::new(),
+        }],
+        global_invariants: Vec::new(),
+        frozen_manifest: Vec::new(),
+    };
+    let dag = ExtendedDag {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        tasks: vec![ExtendedDagNode {
+            id: "t1".to_string(),
+            target_module: "a.rs".to_string(),
+            depends_on: Vec::new(),
+            spec_hash,
+            isomorphism_group: None,
+            tier_hint: TierHint::Batched1p5b,
+            initial_k: 4,
+            fuel_cap: FuelCap {
+                max_repair_rounds: 2,
+                max_tokens: 256,
+                rlimit: 5000,
+                timeout_secs: 30,
+            },
+        }],
+    };
+    let audit = AuditReport {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        verdict: AuditVerdict::Pass,
+        deterministic_checks: DeterministicChecks {
+            dag_acyclic: true,
+            spec_hashes_valid: true,
+            type_effect_aligned: true,
+            z3_satisfiable: true,
+            z3_executed: false,
+            messages: Vec::new(),
+        },
+        intent_coverage: vec![IntentCoverageEntry {
+            requirement_id: "req1".to_string(),
+            covered_by_spec_ids: vec!["s1".to_string()],
+        }],
+        loophole_findings: Vec::new(),
+    };
+
+    let bp_path = tmp.path.join("bp.json");
+    let specs_path = tmp.path.join("specs.postcard");
+    let dag_path = tmp.path.join("dag.json");
+    let audit_path = tmp.path.join("audit.json");
+    let report_out = tmp.path.join("out/audit-out.json");
+    let summary_out = tmp.path.join("out/summary.md");
+    fs::write(&bp_path, serde_json::to_string(&bp).expect("bp json")).expect("write bp");
+    fs::write(
+        &specs_path,
+        encode_pregate_postcard(&vec![spec.clone()]).expect("specs pc"),
+    )
+    .expect("write specs");
+    fs::write(&dag_path, serde_json::to_string(&dag).expect("dag json")).expect("write dag");
+    fs::write(
+        &audit_path,
+        serde_json::to_string(&audit).expect("audit json"),
+    )
+    .expect("write audit");
+
+    // manifest::load_dag_file accepts ExtendedDag transparently.
+    let projected = load_dag_file(&dag_path).expect("load extended dag");
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].id, "t1");
+
+    // pre-audit passes when optional z3 binary is missing (require_z3=false).
+    let mut pa_out = Vec::new();
+    run_with_args(
+        [
+            "axiomledger",
+            "pre-audit",
+            "--blueprint",
+            bp_path.to_str().expect("bp"),
+            "--specs",
+            specs_path.to_str().expect("specs"),
+            "--dag",
+            dag_path.to_str().expect("dag"),
+            "--audit",
+            audit_path.to_str().expect("audit"),
+            "--out",
+            report_out.to_str().expect("rep"),
+            "--summary-out",
+            summary_out.to_str().expect("sum"),
+            "--z3-bin",
+            "nonexistent-z3-binary-test",
+        ],
+        &mut pa_out,
+    )
+    .expect("pre-audit ok");
+    assert!(report_out.is_file());
+    assert!(summary_out.is_file());
+
+    // require_z3 fails closed when z3 is missing.
+    assert!(crate::pregate::run_deterministic_pre_audit(
+        &bp,
+        std::slice::from_ref(&spec),
+        &dag,
+        Some(&audit),
+        &crate::pregate::PreAuditConfig {
+            z3_bin: "nonexistent-z3-binary-test".to_string(),
+            z3_timeout_ms: 1000,
+            require_z3: true,
+        },
+    )
+    .is_err());
+
+    // Mock z3 sat, unsat, inconclusive, and error scripts.
+    let make_z3 = |name: &str, body_win: &str, body_unix: &str| -> String {
+        if cfg!(windows) {
+            let p = tmp.path.join(format!("{name}.cmd"));
+            fs::write(&p, format!("@echo off\r\n{body_win}\r\n")).expect("write z3 cmd");
+            p.to_string_lossy().into_owned()
+        } else {
+            let p = tmp.path.join(format!("{name}.sh"));
+            fs::write(&p, format!("#!/bin/sh\n{body_unix}\n")).expect("write z3 sh");
+            p.to_string_lossy().into_owned()
+        }
+    };
+    let z3_sat = make_z3("z3_sat", "echo sat", "echo sat");
+    let z3_unsat = make_z3("z3_unsat", "echo unsat", "echo unsat");
+    let z3_err = make_z3(
+        "z3_err",
+        "echo boom 1>&2\r\nexit /B 1",
+        "echo boom >&2; exit 1",
+    );
+    let z3_weird = make_z3("z3_weird", "echo unknown", "echo unknown");
+
+    let sat_rep = crate::pregate::run_deterministic_pre_audit(
+        &bp,
+        std::slice::from_ref(&spec),
+        &dag,
+        Some(&audit),
+        &crate::pregate::PreAuditConfig {
+            z3_bin: z3_sat,
+            z3_timeout_ms: 1000,
+            require_z3: true,
+        },
+    )
+    .expect("z3 sat");
+    assert_eq!(sat_rep.verdict, AuditVerdict::Pass);
+    assert!(sat_rep.deterministic_checks.z3_executed);
+
+    for bad_z3 in [z3_unsat, z3_err, z3_weird] {
+        let rep = crate::pregate::run_deterministic_pre_audit(
+            &bp,
+            std::slice::from_ref(&spec),
+            &dag,
+            Some(&audit),
+            &crate::pregate::PreAuditConfig {
+                z3_bin: bad_z3,
+                z3_timeout_ms: 1000,
+                require_z3: true,
+            },
+        )
+        .expect("bad z3 report");
+        assert_eq!(rep.verdict, AuditVerdict::Reject);
+        assert!(!rep.deterministic_checks.z3_satisfiable);
+    }
+
+    // render-summary CLI (stdout and file).
+    let mut sum_buf = Vec::new();
+    run_with_args(
+        [
+            "axiomledger",
+            "render-summary",
+            "--blueprint",
+            bp_path.to_str().expect("bp"),
+            "--specs",
+            specs_path.to_str().expect("specs"),
+            "--dag",
+            dag_path.to_str().expect("dag"),
+            "--audit",
+            audit_path.to_str().expect("audit"),
+        ],
+        &mut sum_buf,
+    )
+    .expect("render-summary stdout");
+    assert!(String::from_utf8_lossy(&sum_buf).contains("Gate 3/4 Executive Summary"));
+
+    // pregate-schema CLI for all four kinds + invalid kind.
+    for kind in ["blueprint", "spec", "dag", "audit"] {
+        let mut s_out = Vec::new();
+        run_with_args(
+            ["axiomledger", "pregate-schema", "--kind", kind],
+            &mut s_out,
+        )
+        .expect("pregate-schema");
+        assert!(String::from_utf8_lossy(&s_out).contains("json-schema.org"));
+    }
+    assert!(run_with_args(
+        ["axiomledger", "pregate-schema", "--kind", "bogus"],
+        &mut Vec::new()
+    )
+    .is_err());
+
+    let schema_file = tmp.path.join("s/bp.schema.json");
+    run_with_args(
+        [
+            "axiomledger",
+            "pregate-schema",
+            "--kind",
+            "blueprint",
+            "--out",
+            schema_file.to_str().expect("sf"),
+        ],
+        &mut Vec::new(),
+    )
+    .expect("write schema file");
+    assert!(schema_file.is_file());
+
+    // Render summary to file + PreAuditConfig::default + decode errors + empty SMT queries.
+    let rendered_file = tmp.path.join("sum/exec.md");
+    run_with_args(
+        [
+            "axiomledger",
+            "render-summary",
+            "--blueprint",
+            bp_path.to_str().expect("bp"),
+            "--specs",
+            specs_path.to_str().expect("specs"),
+            "--dag",
+            dag_path.to_str().expect("dag"),
+            "--audit",
+            audit_path.to_str().expect("audit"),
+            "--out",
+            rendered_file.to_str().expect("rf"),
+        ],
+        &mut Vec::new(),
+    )
+    .expect("render-summary file");
+    assert!(rendered_file.is_file());
+
+    let bad_pc = tmp.path.join("bad.postcard");
+    fs::write(&bad_pc, [0xff, 0xff]).expect("write bad pc");
+    assert!(crate::pregate::load_typed_artifact::<BlueprintManifest>(&bad_pc).is_err());
+    let bad_json = tmp.path.join("bad.json");
+    fs::write(&bad_json, "{oops").expect("write bad json");
+    assert!(crate::pregate::load_typed_artifact::<BlueprintManifest>(&bad_json).is_err());
+
+    let mut no_smt_spec = spec.clone();
+    no_smt_spec.requires.clear();
+    let default_cfg = crate::pregate::PreAuditConfig::default();
+    let mut msgs = Vec::new();
+    let (ran, sat) = crate::pregate::run_z3_satisfiability_checks(
+        std::slice::from_ref(&no_smt_spec),
+        &default_cfg,
+        &mut msgs,
+    )
+    .expect("no smt");
+    assert!(!ran && sat);
+
+    // Pre-audit CLI returns error on rejected audit.
+    let mut rej_audit = audit;
+    rej_audit.verdict = AuditVerdict::Reject;
+    let rej_audit_path = tmp.path.join("rej-audit.json");
+    fs::write(
+        &rej_audit_path,
+        serde_json::to_string(&rej_audit).expect("rej json"),
+    )
+    .expect("write rej audit");
+    assert!(run_with_args(
+        [
+            "axiomledger",
+            "pre-audit",
+            "--blueprint",
+            bp_path.to_str().expect("bp"),
+            "--specs",
+            specs_path.to_str().expect("specs"),
+            "--dag",
+            dag_path.to_str().expect("dag"),
+            "--audit",
+            rej_audit_path.to_str().expect("rej"),
+        ],
+        &mut Vec::new(),
+    )
+    .is_err());
+
+    // Traces error paths: invalid block replay, missing blob, bad git diff, and V1 ProofVerified.
+    let mut tampered = raw_blocks.clone();
+    tampered[0].header.height = 99;
+    assert!(crate::traces::extract_traces_from_blocks(&tampered, None, None, false).is_err());
+    let v1_no_blob =
+        crate::traces::extract_traces_from_blocks(&raw_blocks, Some(&tmp.path), None, false)
+            .expect("missing blob returns None");
+    assert!(v1_no_blob[0].oracle_diagnostic.is_none());
+    assert!(crate::traces::extract_traces_from_blocks(
+        &raw_blocks,
+        None,
+        Some(&tmp.path.join("not-a-repo")),
+        false
+    )
+    .is_err());
+    // Replace final ProofVerifiedWithMetrics with V1 ProofVerified and replay.
+    let mut v1_blocks = raw_blocks[..9].to_vec();
+    let prev_tip = block_hash(&v1_blocks[8]).expect("prev tip");
+    let v1_last_commit = match &v1_blocks[8].tx {
+        Tx::ProofCandidate {
+            git_commit_hash, ..
+        } => git_commit_hash.clone(),
+        other => panic!("expected candidate, got {other:?}"),
+    };
+    v1_blocks.push(
+        sign_block(
+            &oracle,
+            9,
+            prev_tip,
+            1_099,
+            Tx::ProofVerified {
+                task_id: "t1".to_string(),
+                git_commit_hash: v1_last_commit,
+                artifact_hash: [0x99; 32],
+            },
+        )
+        .expect("sign v1 ver good"),
+    );
+    let v1_rows =
+        crate::traces::extract_traces_from_blocks(&v1_blocks, Some(&blobs_dir), None, false)
+            .expect("v1 trace export");
+    assert_eq!(v1_rows.len(), 1);
+    assert!(v1_rows[0].metrics.is_none());
 }

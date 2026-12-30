@@ -1171,6 +1171,18 @@ fn sealing_with_unwritable_meta_path_still_acks_and_does_not_panic() {
             reason: "blocked".to_string(),
             input_hash: [0x4a; 32],
         },
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: [0x4b; 32],
+            metrics: ledger_proto::OracleMetrics {
+                cycles: 100,
+                allocations: 1,
+                wall_ms: 2,
+                rlimit: Some(500),
+                solver_version: None,
+            },
+        },
     ] {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());
         assert!(!crate::query::tx_summary(&tx).is_empty());
@@ -1388,6 +1400,18 @@ fn blob_store_put_get_idempotency_missing_and_tampered_detection() {
             reason: "blocked".to_string(),
             input_hash: [0x4a; 32],
         },
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: [0x4b; 32],
+            metrics: ledger_proto::OracleMetrics {
+                cycles: 100,
+                allocations: 1,
+                wall_ms: 2,
+                rlimit: Some(500),
+                solver_version: None,
+            },
+        },
     ] {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());
         assert!(!crate::query::tx_summary(&tx).is_empty());
@@ -1505,6 +1529,18 @@ fn clock_skew_bounds_reject_out_of_window_blocks_and_accept_current_time() {
             action: "export_db".to_string(),
             reason: "blocked".to_string(),
             input_hash: [0x4a; 32],
+        },
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: [0x4b; 32],
+            metrics: ledger_proto::OracleMetrics {
+                cycles: 100,
+                allocations: 1,
+                wall_ms: 2,
+                rlimit: Some(500),
+                solver_version: None,
+            },
         },
     ] {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());
@@ -1974,6 +2010,18 @@ fn http_control_plane_ui_query_sse_bearer_auth_and_http_rpc_client() {
             action: "export_db".to_string(),
             reason: "blocked".to_string(),
             input_hash: [0x4a; 32],
+        },
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: [0x4b; 32],
+            metrics: ledger_proto::OracleMetrics {
+                cycles: 100,
+                allocations: 1,
+                wall_ms: 2,
+                rlimit: Some(500),
+                solver_version: None,
+            },
         },
     ] {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());
@@ -3094,6 +3142,18 @@ fn sprint1_http_dos_caps_sse_limit_and_assistant_timeout_sanitization() {
             action: "export_db".to_string(),
             reason: "blocked".to_string(),
             input_hash: [0x4a; 32],
+        },
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: [0x4b; 32],
+            metrics: ledger_proto::OracleMetrics {
+                cycles: 100,
+                allocations: 1,
+                wall_ms: 2,
+                rlimit: Some(500),
+                solver_version: None,
+            },
         },
     ] {
         assert!(!crate::query::tx_kind_name(&tx).is_empty());

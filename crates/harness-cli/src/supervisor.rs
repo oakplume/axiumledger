@@ -50,6 +50,16 @@ pub struct UpOptions {
     pub verus_bin: Option<PathBuf>,
     pub verify_cmd: Option<String>,
     pub verify_args: Vec<String>,
+    pub oracle_timeout_secs: Option<u64>,
+    pub oracle_rlimit: Option<u64>,
+    pub holdout_cmd: Option<String>,
+    pub holdout_args: Vec<String>,
+    pub vacuity_cmd: Option<String>,
+    pub vacuity_args: Vec<String>,
+    pub mutation_cmd: Option<String>,
+    pub mutation_args: Vec<String>,
+    pub bench_cmd: Option<String>,
+    pub bench_args: Vec<String>,
     pub no_swarm: bool,
     /// Optional HTTP/HTTPS Control Plane UI & remote RPC bind address (e.g. `127.0.0.1:8080`).
     pub http_addr: Option<String>,
@@ -193,6 +203,46 @@ pub fn build_daemon_specs(loaded: &LoadedConfig, opts: &UpOptions) -> Vec<Daemon
         oracle_args.push(cmd.clone());
         for arg in &opts.verify_args {
             oracle_args.push("--verify-arg".to_string());
+            oracle_args.push(arg.clone());
+        }
+    }
+    if let Some(timeout_secs) = opts.oracle_timeout_secs {
+        oracle_args.push("--timeout-secs".to_string());
+        oracle_args.push(timeout_secs.to_string());
+    }
+    if let Some(rlimit) = opts.oracle_rlimit {
+        oracle_args.push("--rlimit".to_string());
+        oracle_args.push(rlimit.to_string());
+    }
+    if let Some(cmd) = &opts.holdout_cmd {
+        oracle_args.push("--holdout-cmd".to_string());
+        oracle_args.push(cmd.clone());
+        for arg in &opts.holdout_args {
+            oracle_args.push("--holdout-arg".to_string());
+            oracle_args.push(arg.clone());
+        }
+    }
+    if let Some(cmd) = &opts.vacuity_cmd {
+        oracle_args.push("--vacuity-cmd".to_string());
+        oracle_args.push(cmd.clone());
+        for arg in &opts.vacuity_args {
+            oracle_args.push("--vacuity-arg".to_string());
+            oracle_args.push(arg.clone());
+        }
+    }
+    if let Some(cmd) = &opts.mutation_cmd {
+        oracle_args.push("--mutation-cmd".to_string());
+        oracle_args.push(cmd.clone());
+        for arg in &opts.mutation_args {
+            oracle_args.push("--mutation-arg".to_string());
+            oracle_args.push(arg.clone());
+        }
+    }
+    if let Some(cmd) = &opts.bench_cmd {
+        oracle_args.push("--bench-cmd".to_string());
+        oracle_args.push(cmd.clone());
+        for arg in &opts.bench_args {
+            oracle_args.push("--bench-arg".to_string());
             oracle_args.push(arg.clone());
         }
     }

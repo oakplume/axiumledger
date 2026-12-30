@@ -1,13 +1,19 @@
 //! Pure deterministic state machine and swarm board for `verus-harness`.
 
 mod dag;
+mod pregate;
 mod state;
 #[cfg(test)]
 mod tests;
 
 use ledger_proto::{
-    agent_uuid_from_pubkey, block_hash, verify_block_signature, Block, FileHash, Hash32, PubKey32,
-    Tx,
+    agent_uuid_from_pubkey, block_hash, verify_block_signature, Block, FileHash, Hash32,
+    OracleMetrics, PubKey32, Tx,
+};
+
+pub use pregate::{
+    compute_module_spec_hash, render_executive_summary, validate_pregate_bundle,
+    PregateValidationReport,
 };
 
 pub use state::{
@@ -304,49 +310,16 @@ pub fn apply_block(state: &mut LedgerState, block: &Block) -> Result<(), RejectR
             git_commit_hash,
             artifact_hash: _,
         } => {
-            require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
-            require_optional_signer(signer, state.oracle_pubkey)?;
+            apply_proof_verified(state, signer, task_id, git_commit_hash, None)?;
+        }
 
-            let task = state
-                .tasks
-                .get(task_id)
-                .ok_or_else(|| RejectReason::UnknownTask(task_id.clone()))?;
-
-            if task.status != TaskStatus::PendingVerification {
-                return Err(RejectReason::InvalidTaskStatus {
-                    task_id: task_id.clone(),
-                    expected: TaskStatus::PendingVerification,
-                    actual: task.status,
-                });
-            }
-
-            let expected_commit = task.pending_commit.as_deref().unwrap_or("");
-            if expected_commit != git_commit_hash.as_str() {
-                return Err(RejectReason::CommitHashMismatch {
-                    task_id: task_id.clone(),
-                    expected: expected_commit.to_string(),
-                    actual: git_commit_hash.clone(),
-                });
-            }
-
-            if let Some(task_mut) = state.tasks.get_mut(task_id) {
-                task_mut.status = TaskStatus::Completed;
-                task_mut.locked_by = None;
-                task_mut.lease_until_ns = None;
-                task_mut.pending_base_commit = None;
-                task_mut.pending_commit = None;
-            }
-
-            recompute_ready_statuses(&mut state.tasks);
-
-            let all_completed = state
-                .tasks
-                .values()
-                .filter(|t| t.status != TaskStatus::Split)
-                .all(|t| t.status == TaskStatus::Completed);
-            if all_completed {
-                state.phase = WorkflowPhase::AwaitingExternalVerification;
-            }
+        Tx::ProofVerifiedWithMetrics {
+            task_id,
+            git_commit_hash,
+            artifact_hash: _,
+            metrics,
+        } => {
+            apply_proof_verified(state, signer, task_id, git_commit_hash, Some(metrics))?;
         }
 
         Tx::ProofRejected {
@@ -747,4 +720,64 @@ fn require_coordinator_or_human(actual: PubKey32, state: &LedgerState) -> Result
     } else {
         Err(RejectReason::UnauthorizedSigner)
     }
+}
+
+fn apply_proof_verified(
+    state: &mut LedgerState,
+    signer: PubKey32,
+    task_id: &str,
+    git_commit_hash: &str,
+    metrics: Option<&OracleMetrics>,
+) -> Result<(), RejectReason> {
+    require_phase(state.phase, WorkflowPhase::AutonomousExecution)?;
+    require_optional_signer(signer, state.oracle_pubkey)?;
+
+    let task = state
+        .tasks
+        .get(task_id)
+        .ok_or_else(|| RejectReason::UnknownTask(task_id.to_string()))?;
+
+    if task.status != TaskStatus::PendingVerification {
+        return Err(RejectReason::InvalidTaskStatus {
+            task_id: task_id.to_string(),
+            expected: TaskStatus::PendingVerification,
+            actual: task.status,
+        });
+    }
+
+    let expected_commit = task.pending_commit.as_deref().unwrap_or("");
+    if expected_commit != git_commit_hash {
+        return Err(RejectReason::CommitHashMismatch {
+            task_id: task_id.to_string(),
+            expected: expected_commit.to_string(),
+            actual: git_commit_hash.to_string(),
+        });
+    }
+
+    if let Some(task_mut) = state.tasks.get_mut(task_id) {
+        task_mut.status = TaskStatus::Completed;
+        task_mut.locked_by = None;
+        task_mut.lease_until_ns = None;
+        task_mut.pending_base_commit = None;
+        task_mut.pending_commit = None;
+    }
+
+    if let Some(recorded) = metrics {
+        state.proof_metrics.insert(
+            (task_id.to_string(), git_commit_hash.to_string()),
+            recorded.clone(),
+        );
+    }
+
+    recompute_ready_statuses(&mut state.tasks);
+
+    let all_completed = state
+        .tasks
+        .values()
+        .filter(|t| t.status != TaskStatus::Split)
+        .all(|t| t.status == TaskStatus::Completed);
+    if all_completed {
+        state.phase = WorkflowPhase::AwaitingExternalVerification;
+    }
+    Ok(())
 }

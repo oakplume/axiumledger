@@ -3,6 +3,7 @@
 mod crypto;
 mod error;
 mod framing;
+mod pregate;
 mod types;
 
 /// Protocol format version.
@@ -17,6 +18,13 @@ pub use crypto::{
 };
 pub use error::ProtoError;
 pub use framing::{FrameReader, FrameWriter, RecoveryReport};
+pub use pregate::{
+    compute_module_spec_hash, decode_pregate_postcard, encode_pregate_postcard, AuditReport,
+    AuditVerdict, BlueprintManifest, ContractPredicate, DeterministicChecks, ExtendedDag,
+    ExtendedDagNode, FuelCap, GlobalInvariant, HoldoutProperty, IntentCoverageEntry,
+    LoopholeFinding, LoopholeSeverity, ModuleSignature, ModuleSpec, OracleMetrics,
+    SubsystemContract, TierHint, TypedParam, PREGATE_SCHEMA_VERSION,
+};
 pub use types::{
     AgentProfile, AgentRole, AgentUuid, ApprovalPolicy, Block, BlockHeader, BoardPostKind,
     FileHash, Hash32, ProposalDecision, ProposalKind, PubKey32, Signature64, SpawnPolicyManifest,
@@ -727,6 +735,209 @@ mod tests {
             fs::metadata(&tmp.path).expect("metadata").len(),
             pre_readonly_len,
             "deferred truncation must leave file length untouched"
+        );
+    }
+
+    #[test]
+    fn pregate_schemas_and_proof_verified_with_metrics_roundtrip() {
+        let metrics = OracleMetrics {
+            cycles: 42_000,
+            allocations: 3,
+            wall_ms: 17,
+            rlimit: Some(500_000),
+            solver_version: Some("z3-4.13".to_string()),
+        };
+        let tx_with_metrics = Tx::ProofVerifiedWithMetrics {
+            task_id: "task-m".to_string(),
+            git_commit_hash: "abc123".to_string(),
+            artifact_hash: sample_hash(0x44),
+            metrics: metrics.clone(),
+        };
+        let key = key_from_seed(55);
+        let blk = sign_block(&key, 0, GENESIS_PREV_HASH, 1_000, tx_with_metrics).expect("sign");
+        let encoded = encode_versioned_block(&VersionedBlock::V1(blk.clone())).expect("encode");
+        let decoded = decode_versioned_block(&encoded)
+            .expect("decode")
+            .into_block();
+        assert_eq!(decoded, blk);
+
+        // V1 ProofVerified block still decodes identically.
+        let v1_blk = sign_block(
+            &key,
+            0,
+            GENESIS_PREV_HASH,
+            1_000,
+            Tx::ProofVerified {
+                task_id: "task-v1".to_string(),
+                git_commit_hash: "def456".to_string(),
+                artifact_hash: sample_hash(0x45),
+            },
+        )
+        .expect("sign v1");
+        let v1_bytes = encode_versioned_block(&VersionedBlock::V1(v1_blk.clone())).expect("encode");
+        let v1_decoded = decode_versioned_block(&v1_bytes)
+            .expect("decode v1")
+            .into_block();
+        assert_eq!(v1_decoded, v1_blk);
+
+        // Read-only frame reading never truncates a trailing partial frame.
+        let tmp = TempLedgerPath::new("readonly-frames");
+        let mut writer = FrameWriter::open(&tmp.path).expect("open writer");
+        writer.append_block(&v1_blk).expect("append v1");
+        drop(writer);
+        let mut raw = OpenOptions::new()
+            .append(true)
+            .open(&tmp.path)
+            .expect("open append");
+        raw.write_all(&[0x01, 0x02, 0x03]).expect("append tail");
+        drop(raw);
+        let len_before = fs::metadata(&tmp.path).expect("meta").len();
+        let read_blocks = FrameReader::read_all_readonly(&tmp.path).expect("readonly read");
+        assert_eq!(read_blocks, vec![v1_blk]);
+        assert_eq!(fs::metadata(&tmp.path).expect("meta").len(), len_before);
+
+        // Also exercise short header truncated tail read-only (10 bytes > 8 byte header).
+        let mut raw2 = OpenOptions::new()
+            .append(true)
+            .open(&tmp.path)
+            .expect("open append 2");
+        raw2.write_all(&[100, 0, 0, 0, 0, 0, 0, 0, 1, 2])
+            .expect("append partial body");
+        drop(raw2);
+        let len_before2 = fs::metadata(&tmp.path).expect("meta").len();
+        let read_blocks2 = FrameReader::read_all_readonly(&tmp.path).expect("readonly read 2");
+        assert_eq!(read_blocks2.len(), 1);
+        assert_eq!(fs::metadata(&tmp.path).expect("meta").len(), len_before2);
+
+        // Pre-gate schema postcard roundtrip and spec hash determinism.
+        let spec = ModuleSpec {
+            schema_version: PREGATE_SCHEMA_VERSION,
+            spec_id: "spec_a".to_string(),
+            module_id: "src/a.rs".to_string(),
+            subsystem_id: "core".to_string(),
+            signature: ModuleSignature {
+                inputs: vec![TypedParam {
+                    name: "x".to_string(),
+                    ty: "u64".to_string(),
+                }],
+                output: "u64".to_string(),
+                effect_row: vec!["log".to_string()],
+            },
+            requires: vec![ContractPredicate {
+                id: "pre1".to_string(),
+                expression: "x > 0".to_string(),
+                smtlib2: Some("(declare-const x Int)(assert (> x 0))".to_string()),
+            }],
+            ensures: vec![ContractPredicate {
+                id: "post1".to_string(),
+                expression: "result >= x".to_string(),
+                smtlib2: None,
+            }],
+            termination_measure: Some("x".to_string()),
+            called_effects: vec!["log".to_string()],
+            holdout_properties: vec![HoldoutProperty {
+                id: "hp1".to_string(),
+                description: "monotonic".to_string(),
+                oracle_check: "f(x+1) >= f(x)".to_string(),
+            }],
+        };
+        let spec_bytes = encode_pregate_postcard(&spec).expect("encode spec");
+        let spec_back: ModuleSpec = decode_pregate_postcard(&spec_bytes).expect("decode spec");
+        assert_eq!(spec_back, spec);
+        let h1 = compute_module_spec_hash(&spec).expect("hash 1");
+        let h2 = compute_module_spec_hash(&spec_back).expect("hash 2");
+        assert_eq!(h1, h2);
+        assert!(decode_pregate_postcard::<ModuleSpec>(&[0xff, 0xff]).is_err());
+
+        let node = ExtendedDagNode {
+            id: "t1".to_string(),
+            target_module: "src/a.rs".to_string(),
+            depends_on: Vec::new(),
+            spec_hash: h1,
+            isomorphism_group: Some("iso_math".to_string()),
+            tier_hint: TierHint::Batched1p5b,
+            initial_k: 4,
+            fuel_cap: FuelCap {
+                max_repair_rounds: 2,
+                max_tokens: 512,
+                rlimit: 100_000,
+                timeout_secs: 60,
+            },
+        };
+        assert_eq!(
+            node.to_task_node(),
+            TaskNode {
+                id: "t1".to_string(),
+                target_module: "src/a.rs".to_string(),
+                depends_on: Vec::new(),
+            }
+        );
+
+        let bp = BlueprintManifest {
+            schema_version: PREGATE_SCHEMA_VERSION,
+            project_id: "proj".to_string(),
+            version: "0.1.0".to_string(),
+            intent_hash: sample_hash(1),
+            intent_requirements: vec!["req-1".to_string()],
+            subsystems: vec![SubsystemContract {
+                subsystem_id: "core".to_string(),
+                crate_path: "crates/core".to_string(),
+                exported_interfaces: vec!["fn f".to_string()],
+                allowed_effects: vec!["log".to_string()],
+                depends_on: Vec::new(),
+            }],
+            global_invariants: vec![GlobalInvariant {
+                id: "inv-1".to_string(),
+                rule: "no_unsafe".to_string(),
+            }],
+            frozen_manifest: vec![FileHash {
+                path: "specs/a.json".to_string(),
+                blake3: h1,
+            }],
+        };
+        let bp_bytes = encode_pregate_postcard(&bp).expect("encode bp");
+        assert_eq!(
+            decode_pregate_postcard::<BlueprintManifest>(&bp_bytes).expect("decode bp"),
+            bp
+        );
+
+        let dag = ExtendedDag {
+            schema_version: PREGATE_SCHEMA_VERSION,
+            tasks: vec![node],
+        };
+        let dag_bytes = encode_pregate_postcard(&dag).expect("encode dag");
+        assert_eq!(
+            decode_pregate_postcard::<ExtendedDag>(&dag_bytes).expect("decode dag"),
+            dag
+        );
+
+        let audit = AuditReport {
+            schema_version: PREGATE_SCHEMA_VERSION,
+            verdict: AuditVerdict::Pass,
+            deterministic_checks: DeterministicChecks {
+                dag_acyclic: true,
+                spec_hashes_valid: true,
+                type_effect_aligned: true,
+                z3_satisfiable: true,
+                z3_executed: false,
+                messages: Vec::new(),
+            },
+            intent_coverage: vec![IntentCoverageEntry {
+                requirement_id: "req-1".to_string(),
+                covered_by_spec_ids: vec!["spec_a".to_string()],
+            }],
+            loophole_findings: vec![LoopholeFinding {
+                spec_id: "spec_a".to_string(),
+                severity: LoopholeSeverity::Low,
+                code: "NOTE".to_string(),
+                cheat_example: "n/a".to_string(),
+                required_fix: "n/a".to_string(),
+            }],
+        };
+        let audit_bytes = encode_pregate_postcard(&audit).expect("encode audit");
+        assert_eq!(
+            decode_pregate_postcard::<AuditReport>(&audit_bytes).expect("decode audit"),
+            audit
         );
     }
 }

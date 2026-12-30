@@ -4,8 +4,9 @@ use ledger_proto::{
 };
 
 use crate::{
-    apply_block, compute_blueprint_manifest_hash, supported_protocol_version, LedgerState,
-    RejectReason, TaskStatus, WorkflowPhase, MAX_LEASE_DURATION_NS,
+    apply_block, compute_blueprint_manifest_hash, render_executive_summary,
+    supported_protocol_version, validate_pregate_bundle, LedgerState, RejectReason, TaskStatus,
+    WorkflowPhase, MAX_LEASE_DURATION_NS,
 };
 
 struct TestKeys {
@@ -2512,5 +2513,281 @@ fn paa_agent_profiles_proposals_and_action_audit_enforce_adr0001_invariants() {
     assert_eq!(
         ProposalStatus::from(ProposalDecision::Rejected),
         ProposalStatus::Rejected
+    );
+}
+
+fn sample_pregate_bundle() -> (
+    ledger_proto::BlueprintManifest,
+    Vec<ledger_proto::ModuleSpec>,
+    ledger_proto::ExtendedDag,
+    ledger_proto::AuditReport,
+) {
+    use ledger_proto::*;
+    let spec_a = ModuleSpec {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        spec_id: "spec_a".to_string(),
+        module_id: "src/a.rs".to_string(),
+        subsystem_id: "core".to_string(),
+        signature: ModuleSignature {
+            inputs: vec![TypedParam {
+                name: "x".to_string(),
+                ty: "u64".to_string(),
+            }],
+            output: "u64".to_string(),
+            effect_row: vec!["log".to_string()],
+        },
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        termination_measure: None,
+        called_effects: vec!["log".to_string()],
+        holdout_properties: Vec::new(),
+    };
+    let spec_b = ModuleSpec {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        spec_id: "spec_b".to_string(),
+        module_id: "src/b.rs".to_string(),
+        subsystem_id: "core".to_string(),
+        signature: ModuleSignature {
+            inputs: Vec::new(),
+            output: "bool".to_string(),
+            effect_row: Vec::new(),
+        },
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        termination_measure: None,
+        called_effects: Vec::new(),
+        holdout_properties: Vec::new(),
+    };
+    let h_a = compute_module_spec_hash(&spec_a).expect("hash a");
+    let h_b = compute_module_spec_hash(&spec_b).expect("hash b");
+    let bp = BlueprintManifest {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        project_id: "alpha".to_string(),
+        version: "1.0.0".to_string(),
+        intent_hash: hash(0x01),
+        intent_requirements: vec!["req-1".to_string()],
+        subsystems: vec![SubsystemContract {
+            subsystem_id: "core".to_string(),
+            crate_path: "crates/core".to_string(),
+            exported_interfaces: vec!["a".to_string()],
+            allowed_effects: vec!["log".to_string()],
+            depends_on: Vec::new(),
+        }],
+        global_invariants: vec![GlobalInvariant {
+            id: "inv-1".to_string(),
+            rule: "no_unsafe".to_string(),
+        }],
+        frozen_manifest: vec![FileHash {
+            path: "specs/a.json".to_string(),
+            blake3: h_a,
+        }],
+    };
+    let dag = ExtendedDag {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        tasks: vec![
+            ExtendedDagNode {
+                id: "ta".to_string(),
+                target_module: "src/a.rs".to_string(),
+                depends_on: Vec::new(),
+                spec_hash: h_a,
+                isomorphism_group: None,
+                tier_hint: TierHint::Batched1p5b,
+                initial_k: 4,
+                fuel_cap: FuelCap {
+                    max_repair_rounds: 2,
+                    max_tokens: 256,
+                    rlimit: 1000,
+                    timeout_secs: 30,
+                },
+            },
+            ExtendedDagNode {
+                id: "tb".to_string(),
+                target_module: "src/b.rs".to_string(),
+                depends_on: vec!["ta".to_string()],
+                spec_hash: h_b,
+                isomorphism_group: None,
+                tier_hint: TierHint::Local4b,
+                initial_k: 2,
+                fuel_cap: FuelCap {
+                    max_repair_rounds: 2,
+                    max_tokens: 256,
+                    rlimit: 1000,
+                    timeout_secs: 30,
+                },
+            },
+        ],
+    };
+    let audit = AuditReport {
+        schema_version: PREGATE_SCHEMA_VERSION,
+        verdict: AuditVerdict::Pass,
+        deterministic_checks: DeterministicChecks {
+            dag_acyclic: true,
+            spec_hashes_valid: true,
+            type_effect_aligned: true,
+            z3_satisfiable: true,
+            z3_executed: false,
+            messages: Vec::new(),
+        },
+        intent_coverage: vec![IntentCoverageEntry {
+            requirement_id: "req-1".to_string(),
+            covered_by_spec_ids: vec!["spec_a".to_string()],
+        }],
+        loophole_findings: Vec::new(),
+    };
+    (bp, vec![spec_a, spec_b], dag, audit)
+}
+
+#[test]
+fn pregate_validation_covers_pass_all_failure_modes_and_summary() {
+    use ledger_proto::*;
+    let (bp, specs, dag, audit) = sample_pregate_bundle();
+    let ok = validate_pregate_bundle(&bp, &specs, &dag, Some(&audit));
+    assert!(ok.all_passed(), "unexpected msgs: {:?}", ok.messages);
+
+    let summary = render_executive_summary(&bp, &specs, &dag, &audit);
+    assert!(summary.contains("alpha (1.0.0)"));
+    assert!(summary.contains("None reported."));
+
+    // Reject summary with diagnostics and every loophole severity.
+    let mut reject_audit = audit.clone();
+    reject_audit.verdict = AuditVerdict::Reject;
+    reject_audit.deterministic_checks.messages = vec!["bad spec".to_string()];
+    reject_audit.loophole_findings = vec![
+        LoopholeSeverity::Low,
+        LoopholeSeverity::Medium,
+        LoopholeSeverity::High,
+        LoopholeSeverity::Critical,
+    ]
+    .into_iter()
+    .map(|severity| LoopholeFinding {
+        spec_id: "spec_a".to_string(),
+        severity,
+        code: "WEAK_POST".to_string(),
+        cheat_example: "return 0".to_string(),
+        required_fix: "tighten ensures".to_string(),
+    })
+    .collect();
+    let rej_md = render_executive_summary(&bp, &specs, &dag, &reject_audit);
+    assert!(rej_md.contains("REJECT"));
+    assert!(rej_md.contains("[critical]"));
+    assert!(
+        validate_pregate_bundle(&bp, &specs, &dag, Some(&reject_audit))
+            .messages
+            .iter()
+            .any(|m| m.contains("REJECT"))
+    );
+
+    // Schema version mismatches, duplicates, unknown subsystem, effect violations, empty fields.
+    let mut bad_bp = bp.clone();
+    bad_bp.schema_version = 99;
+    bad_bp.subsystems.push(bad_bp.subsystems[0].clone());
+    let mut bad_dag = dag.clone();
+    bad_dag.schema_version = 99;
+    bad_dag.tasks[0].initial_k = 0;
+    bad_dag.tasks[0].fuel_cap.rlimit = 0;
+    bad_dag.tasks[0].spec_hash = hash(0xee);
+    bad_dag.tasks[1].target_module = "wrong.rs".to_string();
+    let mut bad_specs = specs.clone();
+    bad_specs[0].schema_version = 99;
+    bad_specs[0].called_effects.push("net".to_string());
+    bad_specs[0].signature.effect_row.push("fs".to_string());
+    bad_specs[0].signature.output = "   ".to_string();
+    bad_specs[0].signature.inputs[0].name = String::new();
+    let mut dup = bad_specs[0].clone();
+    dup.subsystem_id = "missing_sub".to_string();
+    bad_specs.push(dup);
+    let mut bad_audit = audit.clone();
+    bad_audit.schema_version = 99;
+    bad_audit.intent_coverage = vec![
+        IntentCoverageEntry {
+            requirement_id: "req-1".to_string(),
+            covered_by_spec_ids: Vec::new(),
+        },
+        IntentCoverageEntry {
+            requirement_id: "req-2".to_string(),
+            covered_by_spec_ids: vec!["no_such_spec".to_string()],
+        },
+    ];
+    let bad_rep = validate_pregate_bundle(&bad_bp, &bad_specs, &bad_dag, Some(&bad_audit));
+    assert!(!bad_rep.dag_acyclic);
+    assert!(!bad_rep.spec_hashes_valid);
+    assert!(!bad_rep.type_effect_aligned);
+    assert!(!bad_rep.intent_covered);
+
+    // Cycle, self-dep, missing-dep, duplicate id, empty id, empty dag.
+    let mut empty_dag = dag.clone();
+    empty_dag.tasks.clear();
+    assert!(!validate_pregate_bundle(&bp, &specs, &empty_dag, None).dag_acyclic);
+
+    let mut empty_id_dag = dag.clone();
+    empty_id_dag.tasks[0].id = String::new();
+    assert!(!validate_pregate_bundle(&bp, &specs, &empty_id_dag, None).dag_acyclic);
+
+    let mut dup_id_dag = dag.clone();
+    dup_id_dag.tasks[1].id = "ta".to_string();
+    assert!(!validate_pregate_bundle(&bp, &specs, &dup_id_dag, None).dag_acyclic);
+
+    let mut self_dep_dag = dag.clone();
+    self_dep_dag.tasks[0].depends_on = vec!["ta".to_string()];
+    assert!(!validate_pregate_bundle(&bp, &specs, &self_dep_dag, None).dag_acyclic);
+
+    let mut missing_dep_dag = dag.clone();
+    missing_dep_dag.tasks[0].depends_on = vec!["ghost".to_string()];
+    assert!(!validate_pregate_bundle(&bp, &specs, &missing_dep_dag, None).dag_acyclic);
+
+    let mut cycle_dag = dag;
+    cycle_dag.tasks[0].depends_on = vec!["tb".to_string()];
+    assert!(!validate_pregate_bundle(&bp, &specs, &cycle_dag, None).dag_acyclic);
+}
+
+#[test]
+fn proof_verified_with_metrics_updates_state_and_records_metrics() {
+    let keys = TestKeys::new();
+    let mut state = setup_autonomous_state(&keys, diamond_dag());
+
+    apply_ok(
+        &mut state,
+        &keys.worker_a,
+        1_000,
+        Tx::LockClaim {
+            task_id: "task_a".to_string(),
+            lease_until_ns: 100_000,
+        },
+    );
+    apply_ok(
+        &mut state,
+        &keys.worker_a,
+        1_001,
+        Tx::ProofCandidate {
+            task_id: "task_a".to_string(),
+            base_commit_hash: "0000".to_string(),
+            git_commit_hash: "aaaa".to_string(),
+        },
+    );
+
+    let metrics = ledger_proto::OracleMetrics {
+        cycles: 12_345,
+        allocations: 0,
+        wall_ms: 4,
+        rlimit: Some(50_000),
+        solver_version: Some("z3-4.13".to_string()),
+    };
+    apply_ok(
+        &mut state,
+        &keys.oracle,
+        1_002,
+        Tx::ProofVerifiedWithMetrics {
+            task_id: "task_a".to_string(),
+            git_commit_hash: "aaaa".to_string(),
+            artifact_hash: hash(0xab),
+            metrics: metrics.clone(),
+        },
+    );
+    assert_eq!(state.tasks["task_a"].status, TaskStatus::Completed);
+    assert_eq!(
+        state
+            .proof_metrics
+            .get(&("task_a".to_string(), "aaaa".to_string())),
+        Some(&metrics)
     );
 }
