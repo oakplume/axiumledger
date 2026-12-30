@@ -67,13 +67,19 @@ pub fn collect_hardened_spec_manifest(
         });
     }
 
+    let canonical_root =
+        repo_root.map(|root| fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf()));
+
     let mut entries: BTreeMap<String, Hash32> = BTreeMap::new();
     for (rel_to_specs, full_path) in files {
-        let rel_path = match repo_root {
-            Some(root) => match full_path.strip_prefix(root) {
-                Ok(rel) => normalize_relative_path(rel),
-                Err(_) => rel_to_specs,
-            },
+        let rel_path = match canonical_root.as_deref() {
+            Some(root) => {
+                let canon_file = fs::canonicalize(&full_path).unwrap_or_else(|_| full_path.clone());
+                match canon_file.strip_prefix(root) {
+                    Ok(rel) => normalize_relative_path(rel),
+                    Err(_) => rel_to_specs,
+                }
+            }
             None => rel_to_specs,
         };
         let digest = hash_file(&full_path)?;
