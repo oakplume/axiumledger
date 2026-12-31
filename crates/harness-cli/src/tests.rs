@@ -3663,6 +3663,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
             "Live Ledger, Oracle & Agent Streams",
         ),
         (crate::tui::TuiTab::Logs, "Daemon & Activity Logs"),
+        (crate::tui::TuiTab::Gates, "5-Gate Pipeline Flow"),
     ] {
         tab_snap.active_tab = tab;
         assert!(render_tui_frame(&tab_snap, true).contains(needle));
@@ -5457,4 +5458,126 @@ fn axl_tui_gui_init_up_stop_and_tabs_work() {
     assert!(String::from_utf8(bad_out)
         .expect("utf8")
         .contains("Init failed:"));
+}
+
+#[test]
+fn axl_tui_gates_tab_visualizes_pipeline_and_all_dag_statuses() {
+    use crate::tui::{render_tui_frame, run_tui, TuiSnapshot, TuiTab};
+    use ledger_core::{TaskState, TaskStatus, WorkflowPhase};
+    use std::io::Cursor;
+
+    let make_task = |id: &str,
+                     module: &str,
+                     deps: Vec<&str>,
+                     status: TaskStatus,
+                     owner: Option<[u8; 16]>,
+                     retries: u32| TaskState {
+        id: id.to_string(),
+        target_module: module.to_string(),
+        depends_on: deps.into_iter().map(str::to_string).collect(),
+        status,
+        locked_by: owner,
+        lease_until_ns: None,
+        pending_base_commit: None,
+        pending_commit: None,
+        retry_count: retries,
+    };
+
+    let snap = TuiSnapshot {
+        project_name: "dag-app".to_string(),
+        project_index: 1,
+        project_total: 1,
+        agent_label: "ollama".to_string(),
+        model_label: "qwen3:8b".to_string(),
+        sandbox_label: "none".to_string(),
+        install_label: "Global CLI",
+        is_initialized: true,
+        daemon_running: true,
+        phase: Some(WorkflowPhase::AutonomousExecution),
+        height: 10,
+        tasks: vec![
+            make_task("t-ir", "crates/ir", vec![], TaskStatus::Completed, None, 0),
+            make_task(
+                "t-oracle",
+                "crates/oracle",
+                vec!["t-ir"],
+                TaskStatus::Locked,
+                Some([0xab, 0xcd, 0xef, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+                0,
+            ),
+            make_task(
+                "t-check",
+                "crates/check",
+                vec!["t-ir"],
+                TaskStatus::PendingVerification,
+                None,
+                1,
+            ),
+            make_task(
+                "t-verify",
+                "crates/verify",
+                vec!["t-check"],
+                TaskStatus::Ready,
+                None,
+                0,
+            ),
+            make_task(
+                "t-cli",
+                "crates/cli",
+                vec!["t-oracle", "t-verify"],
+                TaskStatus::Blocked,
+                None,
+                0,
+            ),
+            make_task("t-old", "crates/old", vec![], TaskStatus::Split, None, 2),
+        ],
+        blocks: Vec::new(),
+        sessions: Vec::new(),
+        projects: Vec::new(),
+        active_project: None,
+        installed_harnesses: Vec::new(),
+        active_tab: TuiTab::Gates,
+        status_line: None,
+        logs: Vec::new(),
+    };
+
+    let frame = render_tui_frame(&snap, false);
+    assert!(frame.contains("5-Gate Pipeline Flow"));
+    assert!(frame.contains("[x] G1:Plan"));
+    assert!(frame.contains("[x] G2:Audit"));
+    assert!(frame.contains("[x] G3:Freeze"));
+    assert!(frame.contains("[*] G4:DAG"));
+    assert!(frame.contains("[DONE]"));
+    assert!(frame.contains("[LOCKED]"));
+    assert!(frame.contains("[VERIFY]"));
+    assert!(frame.contains("[READY]"));
+    assert!(frame.contains("[BLOCK]"));
+    assert!(frame.contains("[SPLIT]"));
+    assert!(frame.contains("root"));
+    assert!(frame.contains("<- t-ir"));
+    assert!(frame.contains("by abcdef01"));
+    assert!(frame.contains("1/6"));
+
+    // Color mode and empty DAG state.
+    let mut empty = snap.clone();
+    empty.tasks.clear();
+    empty.phase = Some(WorkflowPhase::Sealed);
+    let empty_frame = render_tui_frame(&empty, true);
+    assert!(empty_frame.contains("no DAG tasks yet"));
+
+    // Pressing `6` inside the interactive loop switches to the Gates tab.
+    let tmp = TempDir::new("axl-tui-gates-key");
+    let mut out = Vec::new();
+    run_tui(
+        &tmp.path.join(".axl"),
+        None,
+        false,
+        true,
+        &mut Cursor::new("6\nq\n"),
+        &mut out,
+    )
+    .expect("tui 6 key");
+    assert!(String::from_utf8(out)
+        .expect("utf8")
+        .contains("DAG Task Graph & Live Progress"));
 }

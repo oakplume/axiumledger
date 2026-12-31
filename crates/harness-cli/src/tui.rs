@@ -55,6 +55,7 @@ pub enum TuiTab {
     Harnesses,
     Streams,
     Logs,
+    Gates,
 }
 
 impl TuiTab {
@@ -65,6 +66,7 @@ impl TuiTab {
             Self::Harnesses => 3,
             Self::Streams => 4,
             Self::Logs => 5,
+            Self::Gates => 6,
         }
     }
 }
@@ -185,9 +187,10 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
     let tab_labels = [
         (1, "Dash"),
         (2, "Proj"),
-        (3, "Harness"),
-        (4, "Streams"),
+        (3, "Harn"),
+        (4, "Strm"),
         (5, "Logs"),
+        (6, "Gates"),
     ];
     let mut tabs = String::new();
     for (idx, name) in tab_labels {
@@ -222,6 +225,7 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         TuiTab::Harnesses => render_harnesses_tab(snap, &c, &mut out),
         TuiTab::Streams => render_streams_tab(snap, &c, &mut out),
         TuiTab::Logs => render_logs_tab(snap, &c, &mut out),
+        TuiTab::Gates => render_gates_tab(snap, &c, &mut out),
     }
 
     // Bottom command / action dock (everything accessible inside the GUI).
@@ -256,12 +260,12 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
     }
     let controls = if snap.is_initialized {
         if snap.daemon_running {
-            "[i] Init [x] Stop [p] Proj [h] Model [a] Next [w] Sess [1-5] Tabs [r] Ref [q] Quit"
+            "[i] Init [x] Stop [p] Proj [h] Model [a] Next [w] Sess [1-6] Tabs [r] Ref [q] Quit"
         } else {
-            "[i] Init [u] Up   [p] Proj [h] Model [a] Next [w] Sess [1-5] Tabs [r] Ref [q] Quit"
+            "[i] Init [u] Up   [p] Proj [h] Model [a] Next [w] Sess [1-6] Tabs [r] Ref [q] Quit"
         }
     } else {
-        "[i] INIT PROJECT  [p] Proj  [h] Model  [1-5] Tabs  [?] Help  [q] Quit"
+        "[i] INIT PROJECT  [p] Proj  [h] Model  [1-6] Tabs  [?] Help  [q] Quit"
     };
     out.push_str(&format!(
         "{}\n",
@@ -362,12 +366,17 @@ fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, 
     ];
 
     let stage_idx = phase_to_stage_index(snap.phase);
+    let dag_hint = if total_tasks > 0 {
+        format!("{done_tasks}/{total_tasks} ({pct}%)")
+    } else {
+        "dag/seal".to_string()
+    };
     let right_mid_lines = vec![
         format!("{:<20} {:<10} {}", "Gate / Stage", "Status", "Next"),
         format_gate_row(1, "Plan", stage_idx, "intent.md", c),
         format_gate_row(2, "Review", stage_idx, "audit.md", c),
         format_gate_row(3, "Freeze", stage_idx, "specs/", c),
-        format_gate_row(4, "Build / Ship", stage_idx, "dag/seal", c),
+        format_gate_row(4, "Build / Ship", stage_idx, &dag_hint, c),
     ];
 
     push_side_by_side(
@@ -649,6 +658,135 @@ fn render_logs_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &m
     out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
 }
 
+fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
+    let stage_idx = phase_to_stage_index(snap.phase);
+    let gate_node = |num: usize, label: &str| {
+        if stage_idx > num {
+            c(ANSI_GREEN, &format!("[x] {label}"))
+        } else if stage_idx == num {
+            c(ANSI_CYAN, &format!("[*] {label}"))
+        } else {
+            c(ANSI_MUTED, &format!("[ ] {label}"))
+        }
+    };
+    let arrow = c(ANSI_MUTED, " -> ");
+
+    // Top box: visual horizontal 5-gate pipeline + aggregate DAG counters
+    out.push_str(&format!(
+        "{}\n",
+        box_top(" 5-Gate Pipeline Flow ", TOTAL_WIDTH, c)
+    ));
+    let flow = format!(
+        "{}{arrow}{}{arrow}{}{arrow}{}{arrow}{}{arrow}{}",
+        gate_node(1, "G1:Plan"),
+        gate_node(2, "G2:Audit"),
+        gate_node(3, "G3:Freeze"),
+        gate_node(4, "G4:DAG"),
+        gate_node(5, "G5a:Verify"),
+        gate_node(6, "G5b:Seal"),
+    );
+    out.push_str(&format!("{}\n", box_line(&flow, TOTAL_WIDTH, c)));
+
+    let total = snap.tasks.len();
+    let done = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Completed)
+        .count();
+    let locked = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Locked)
+        .count();
+    let verify = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::PendingVerification)
+        .count();
+    let ready = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Ready)
+        .count();
+    let blocked = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Blocked)
+        .count();
+    let pct = (done * 100).checked_div(total).unwrap_or(0);
+    let summary = format!(
+        "Stage: {}  |  DAG: {} {:>3}% ({done}/{total})  |  Done:{done} Lock:{locked} Ver:{verify} Rdy:{ready} Blk:{blocked}",
+        recommend_next_step(snap.phase).stage_label,
+        render_progress_bar(pct, 16),
+        pct,
+    );
+    out.push_str(&format!(
+        "{}\n",
+        box_line(&truncate(&summary, TOTAL_WIDTH - 4), TOTAL_WIDTH, c)
+    ));
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+
+    // Bottom box: DAG Task Graph & Live Progress
+    out.push_str(&format!(
+        "{}\n",
+        box_top(
+            " DAG Task Graph & Live Progress ([6:Gates]) ",
+            TOTAL_WIDTH,
+            c
+        )
+    ));
+    if snap.tasks.is_empty() {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(
+                &c(
+                    ANSI_MUTED,
+                    "(no DAG tasks yet — Gate 4 confirm-dag populates the live task graph)"
+                ),
+                TOTAL_WIDTH,
+                c
+            )
+        ));
+    } else {
+        let header = format!(
+            "{:<15} {:<22} {:<10} {:<8} {}",
+            "Task ID", "Module", "Status", "Retries", "Deps / Owner"
+        );
+        out.push_str(&format!("{}\n", box_line(&header, TOTAL_WIDTH, c)));
+        for task in &snap.tasks {
+            let (badge, badge_color) = match task.status {
+                TaskStatus::Completed => ("[DONE]", ANSI_GREEN),
+                TaskStatus::Locked => ("[LOCKED]", ANSI_AMBER),
+                TaskStatus::PendingVerification => ("[VERIFY]", ANSI_CYAN),
+                TaskStatus::Ready => ("[READY]", ANSI_CYAN),
+                TaskStatus::Blocked => ("[BLOCK]", ANSI_MUTED),
+                TaskStatus::Split => ("[SPLIT]", ANSI_PURPLE),
+            };
+            let deps = if task.depends_on.is_empty() {
+                "root".to_string()
+            } else {
+                format!("<- {}", task.depends_on.join(","))
+            };
+            let owner = task
+                .locked_by
+                .as_ref()
+                .map(|id| format!(" by {:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3]))
+                .unwrap_or_default();
+            let deps_owner = truncate(&format!("{deps}{owner}"), 33);
+            let row = format!(
+                "{:<15} {:<22} {} {:<8} {}",
+                truncate(&task.id, 15),
+                truncate(&task.target_module, 22),
+                c(badge_color, &format!("{badge:<10}")),
+                task.retry_count,
+                deps_owner
+            );
+            out.push_str(&format!("{}\n", box_line(&row, TOTAL_WIDTH, c)));
+        }
+    }
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+}
+
 /// Runs `axL tui` (single snapshot with `--once`, or interactive command loop otherwise).
 pub fn run_tui<R: BufRead, W: Write>(
     axl_home: &Path,
@@ -755,6 +893,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             "3" => active_tab = TuiTab::Harnesses,
             "4" => active_tab = TuiTab::Streams,
             "5" | "logs" => active_tab = TuiTab::Logs,
+            "6" | "gates" | "dag" => active_tab = TuiTab::Gates,
             "p" | "projects" => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let switched = prompt_for_project(&mut registry, &cwd, axl_home, reader, out)?;
@@ -924,7 +1063,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                 } else {
                     writeln!(
                         out,
-                        "Unknown TUI action '{other}'. Use i, u, x, p, h, a, w, r, 1-5, ?, or q."
+                        "Unknown TUI action '{other}'. Use i, u, x, p, h, a, w, r, 1-6, ?, or q."
                     )?;
                 }
             }
