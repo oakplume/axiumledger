@@ -5175,7 +5175,7 @@ fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
     assert!(offline_text.contains("Selected artifact:"));
     assert!(!offline_text.contains("Unknown TUI action"));
 
-    // 2) Live Uninitialized ledgerd accepts both goal text note and pasted intent.md -> Stage 2.
+    // 2) Live Uninitialized ledgerd rejects plaintext key cleanly without crashing TUI when not opted in.
     let propose_addr = format!("inproc://tui-intent-propose-{}", std::process::id());
     let tip_addr = format!("inproc://tui-intent-tip-{}", std::process::id());
     let loaded = init_workspace(&InitOptions {
@@ -5203,9 +5203,24 @@ fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
     })
     .expect("start srv");
 
+    let mut reject_out = Vec::new();
+    run_tui(
+        &home,
+        Some(&loaded),
+        false,
+        true,
+        &mut Cursor::new(format!("\"{}\"\nq\n", intent_path.display())),
+        &mut reject_out,
+    )
+    .expect("live tui rejects plaintext key cleanly");
+    assert!(String::from_utf8(reject_out)
+        .expect("utf8")
+        .contains("Failed to submit intent"));
+
+    // 3) Live Uninitialized ledgerd accepts both goal text note and pasted intent.md -> Stage 2.
     let mut live_out = Vec::new();
     let input = format!(
-        "build a fast verified engine\n\"{}\"\nq\n",
+        "p\nw\na\n?\nr\nbogus\nbuild a fast verified engine\n\"{}\"\nq\n",
         intent_path.display()
     );
     run_tui_with_key_mode(
@@ -5221,8 +5236,9 @@ fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
     drop(srv);
 
     let live_text = String::from_utf8(live_out).expect("utf8");
+    assert!(live_text.contains("Suggested:"));
+    assert!(live_text.contains("Unknown TUI action 'bogus'"));
     assert!(live_text.contains("Goal noted."));
     assert!(live_text.contains("Submitted Gate 1 intent from"));
     assert!(live_text.contains("Stage: 2. Review"));
-    assert!(!live_text.contains("Unknown TUI action"));
 }
