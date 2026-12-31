@@ -53,7 +53,7 @@ use crate::registry::{
 };
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 use crate::traces::{extract_traces_from_ledger_file, write_traces_jsonl};
-use crate::tui::run_tui;
+use crate::tui::run_tui_with_key_mode;
 use crate::wizard::run_guided_wizard;
 use crate::wrap::{
     build_wrap_plan, detect_installed_harnesses, execute_wrap_plan, format_detected_harnesses,
@@ -1824,7 +1824,15 @@ pub(crate) fn execute_command_with_home<W: Write>(
         Command::Tui { once, plain } => {
             let stdin = io::stdin();
             let mut reader = stdin.lock();
-            run_tui(axl_home, cfg, once, plain, &mut reader, out)
+            run_tui_with_key_mode(
+                axl_home,
+                cfg,
+                once,
+                plain,
+                allow_plaintext_key,
+                &mut reader,
+                out,
+            )
         }
     }
 }

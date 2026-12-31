@@ -2,7 +2,8 @@
 //! 5-stage pipeline checklist + keybinds, multiplexed ledger/oracle/agent streams, and guided prompt.
 
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use ledger_core::{TaskState, TaskStatus, WorkflowPhase};
 use ledger_proto::{Block, Tx};
@@ -10,9 +11,9 @@ use ledgerd::{LedgerClient, ProposeResponse};
 
 use crate::config::LoadedConfig;
 use crate::registry::{is_local_install, load_registry, ProjectRegistry};
-use crate::wizard::recommend_next_step;
+use crate::wizard::{command_for_artifact, normalize_dragged_path, recommend_next_step};
 use crate::wrap::{format_sessions_table, load_sessions, SessionEntry};
-use crate::CliError;
+use crate::{execute_command_with_home, CliError, Command};
 
 const ANSI_RESET: &str = "\x1b[0m";
 const ANSI_CYAN: &str = "\x1b[38;2;87;148;242m";
@@ -196,6 +197,19 @@ pub fn run_tui<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
 ) -> Result<(), CliError> {
+    run_tui_with_key_mode(axl_home, cfg, once, plain, false, reader, out)
+}
+
+/// Runs `axL tui` with explicit plaintext-key opt-in forwarding for Gate 1 drag/paste intake.
+pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
+    axl_home: &Path,
+    cfg: Option<&LoadedConfig>,
+    once: bool,
+    plain: bool,
+    allow_plaintext_key: bool,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<(), CliError> {
     let color = !plain;
     let exe_path = std::env::current_exe().unwrap_or_default();
     let install_label = if is_local_install(&exe_path) {
@@ -240,12 +254,71 @@ pub fn run_tui<R: BufRead, W: Write>(
             }
             "" | "r" | "refresh" => {}
             other => {
-                writeln!(
-                    out,
-                    "Unknown TUI action '{other}'. Use a, r, p, w, ?, or q."
-                )?;
+                let normalized = normalize_dragged_path(other);
+                let maybe_path = Path::new(&normalized);
+                if maybe_path.is_file() {
+                    if snap.phase == Some(WorkflowPhase::Uninitialized) && cfg.is_some() {
+                        submit_intent_in_tui(
+                            axl_home,
+                            cfg,
+                            maybe_path.to_path_buf(),
+                            allow_plaintext_key,
+                            out,
+                        )?;
+                    } else {
+                        writeln!(out, "Selected artifact: {normalized}")?;
+                        writeln!(
+                            out,
+                            "Run `{}` to apply it.",
+                            command_for_artifact(snap.phase, &normalized)
+                        )?;
+                    }
+                } else if snap.phase == Some(WorkflowPhase::Uninitialized)
+                    && (other.contains(' ') || other.len() > 12)
+                {
+                    writeln!(
+                        out,
+                        "Goal noted. Save it to intent.md or drag/paste a file path to submit Gate 1."
+                    )?;
+                    writeln!(out, "Suggested: axL submit-intent --file intent.md")?;
+                } else {
+                    writeln!(
+                        out,
+                        "Unknown TUI action '{other}'. Use a, r, p, w, ?, or q."
+                    )?;
+                }
             }
         }
+    }
+    Ok(())
+}
+
+fn submit_intent_in_tui<W: Write>(
+    axl_home: &Path,
+    cfg: Option<&LoadedConfig>,
+    file: PathBuf,
+    allow_plaintext_key: bool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let stop = AtomicBool::new(false);
+    let result = execute_command_with_home(
+        Command::SubmitIntent {
+            file: file.clone(),
+            key: None,
+            auditor_pubkey: None,
+            oracle_pubkey: None,
+            coordinator_pubkey: None,
+            propose_addr: None,
+        },
+        cfg,
+        allow_plaintext_key,
+        axl_home,
+        &stop,
+        out,
+    );
+    match result {
+        Ok(()) => writeln!(out, "Submitted Gate 1 intent from {}", file.display())?,
+        Err(err) => writeln!(out, "Failed to submit intent '{}': {err}", file.display())?,
     }
     Ok(())
 }

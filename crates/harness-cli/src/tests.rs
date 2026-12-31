@@ -5137,3 +5137,84 @@ fn axl_wizard_offers_and_runs_init_for_uninitialized_project() {
     let text2 = String::from_utf8(out2).expect("utf8");
     assert!(text2.contains("[i]     Re-run init (verify .axiomledger/ workspace)"));
 }
+
+#[test]
+fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
+    use crate::config::{init_workspace, InitOptions};
+    use crate::tui::{run_tui, run_tui_with_key_mode};
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-tui-intent");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("app");
+    let keys = tmp.path.join("keys");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    let intent_path = proj.join("intent.md");
+    fs::write(&intent_path, "# Goal\nBuild a verified parser.\n").expect("write intent");
+
+    // 1) Offline TUI recognizes pasted file path without "Unknown TUI action".
+    let mut offline_out = Vec::new();
+    run_tui(
+        &home,
+        None,
+        false,
+        true,
+        &mut Cursor::new(format!("\"{}\"\nq\n", intent_path.display())),
+        &mut offline_out,
+    )
+    .expect("offline tui");
+    let offline_text = String::from_utf8(offline_out).expect("utf8");
+    assert!(offline_text.contains("Selected artifact:"));
+    assert!(!offline_text.contains("Unknown TUI action"));
+
+    // 2) Live Uninitialized ledgerd accepts both goal text note and pasted intent.md -> Stage 2.
+    let propose_addr = format!("inproc://tui-intent-propose-{}", std::process::id());
+    let tip_addr = format!("inproc://tui-intent-tip-{}", std::process::id());
+    let loaded = init_workspace(&InitOptions {
+        root_dir: proj.clone(),
+        repo: proj.clone(),
+        keys_dir: Some(keys),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
+    })
+    .expect("init ws");
+
+    let srv = ledgerd::SequencerServer::start(ledgerd::SequencerConfig {
+        ledger_path: loaded.ledger_path(),
+        meta_ledger_path: loaded.meta_ledger_path(),
+        blobs_dir: None,
+        human_root_pubkey: decode_hex_32("human", loaded.pubkey(KeyRole::Human)).expect("pk"),
+        propose_addr,
+        tip_addr,
+        max_clock_skew_ns: None,
+        http: None,
+    })
+    .expect("start srv");
+
+    let mut live_out = Vec::new();
+    let input = format!(
+        "build a fast verified engine\n\"{}\"\nq\n",
+        intent_path.display()
+    );
+    run_tui_with_key_mode(
+        &home,
+        Some(&loaded),
+        false,
+        true,
+        true,
+        &mut Cursor::new(input),
+        &mut live_out,
+    )
+    .expect("live tui intent intake");
+    drop(srv);
+
+    let live_text = String::from_utf8(live_out).expect("utf8");
+    assert!(live_text.contains("Goal noted."));
+    assert!(live_text.contains("Submitted Gate 1 intent from"));
+    assert!(live_text.contains("Stage: 2. Review"));
+    assert!(!live_text.contains("Unknown TUI action"));
+}
