@@ -275,9 +275,9 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
     }
     let controls = if snap.is_initialized {
         if snap.daemon_running {
-            "[i] Init [x] Stop [p] Proj [h] Model [a] Next [w] Sess [1-6] Tabs [r] Ref [q] Quit"
+            "[i] Init [x] Stop [o] Web [p] Proj [h] Model [a] Next [w] Sess [1-6] [r] Ref [q] Quit"
         } else {
-            "[i] Init [u] Up   [p] Proj [h] Model [a] Next [w] Sess [1-6] Tabs [r] Ref [q] Quit"
+            "[i] Init [u] Up   [o] Web [p] Proj [h] Model [a] Next [w] Sess [1-6] [r] Ref [q] Quit"
         }
     } else {
         "[i] INIT PROJECT  [p] Proj  [h] Model  [1-6] Tabs  [?] Help  [q] Quit"
@@ -1320,6 +1320,11 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
                     status_line = Some("No GUI-managed daemons running.".to_string());
                 }
             }
+            "o" | "web" | "open" => {
+                let msg = open_web_dashboard(DEFAULT_DASHBOARD_URL, plain);
+                log_buf.push_event("INFO", &msg);
+                status_line = Some(msg);
+            }
             "w" | "sessions" | "ps" => {
                 let sreg = load_sessions(axl_home)?;
                 writeln!(out, "{}", format_sessions_table(&sreg))?;
@@ -1621,6 +1626,28 @@ pub(crate) fn execute_wrap_with_events<W: Write>(
     }
 }
 
+pub(crate) const DEFAULT_DASHBOARD_ADDR: &str = "127.0.0.1:8080";
+pub(crate) const DEFAULT_DASHBOARD_URL: &str = "http://127.0.0.1:8080";
+
+fn open_web_dashboard(url: &str, skip_spawn: bool) -> String {
+    if skip_spawn {
+        return format!("Web dashboard ready at {url} (press [u] if offline)");
+    }
+    #[cfg(windows)]
+    let res = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let res = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let res = std::process::Command::new("xdg-open").arg(url).spawn();
+
+    match res {
+        Ok(_) => format!("Opened web dashboard: {url} (press [u] if offline)"),
+        Err(err) => format!("Dashboard URL {url} (could not launch browser: {err})"),
+    }
+}
+
 /// Builds [`UpOptions`] for the in-GUI `[u]` supervisor from the active project's selected
 /// harness and model so `swarm-runtime` claims DAG tasks automatically instead of running `no_swarm`.
 pub(crate) fn build_tui_up_options(
@@ -1687,7 +1714,7 @@ pub(crate) fn build_tui_up_options(
         bench_cmd: None,
         bench_args: Vec::new(),
         no_swarm,
-        http_addr: None,
+        http_addr: Some(DEFAULT_DASHBOARD_ADDR.to_string()),
         api_token: None,
         tls_cert: None,
         tls_key: None,

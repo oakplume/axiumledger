@@ -6222,6 +6222,22 @@ fn axl_tui_submits_all_gates_1_through_5b_and_artifacts() {
         .worker_args
         .contains(&"gemini-helium-medium".to_string()));
     assert_eq!(agy_up.workers, 4);
+    assert_eq!(agy_up.http_addr.as_deref(), Some("127.0.0.1:8080"));
+
+    // Pressing `o` in the TUI opens/announces the web dashboard URL cleanly.
+    let mut web_out = Vec::new();
+    crate::tui::run_tui(
+        &home,
+        Some(&loaded),
+        false,
+        true,
+        &mut std::io::Cursor::new("o\nq\n"),
+        &mut web_out,
+    )
+    .expect("tui o key");
+    let web_text = String::from_utf8(web_out).expect("utf8 web_out");
+    assert!(web_text.contains("[o] Web"));
+    assert!(web_text.contains("http://127.0.0.1:8080"));
 
     let codex_up = build_tui_up_options(Some(&entry_for("codex", None)), &loaded);
     assert!(!codex_up.no_swarm);
