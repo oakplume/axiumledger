@@ -790,14 +790,22 @@ fn full_five_gate_cli_workflow_and_swarm_board_follow() {
     .expect("confirm-dag");
     assert!(out4.contains("committed=DagConfirmed height=5"));
 
-    // Missing --tip-addr when --follow is set must fail cleanly
-    let missing_tip = run_cli(&[
-        "harness-cli",
-        "swarm-board",
-        "--propose-addr",
-        &propose_addr,
-        "--follow",
-    ])
+    // Missing --tip-addr when --follow is set must fail cleanly (isolated from user ~/.axl/projects.json)
+    let mut missing_tip_out = Vec::new();
+    let stop_flag = std::sync::atomic::AtomicBool::new(false);
+    let missing_tip = crate::execute_command_with_home(
+        crate::Command::SwarmBoard {
+            propose_addr: Some(propose_addr.clone()),
+            tip_addr: None,
+            follow: true,
+            max_events: None,
+        },
+        None,
+        true,
+        &tmp.path.join(".axl-missing-tip"),
+        &stop_flag,
+        &mut missing_tip_out,
+    )
     .expect_err("follow without tip-addr must fail");
     assert!(matches!(missing_tip, CliError::MissingTipAddr));
 
