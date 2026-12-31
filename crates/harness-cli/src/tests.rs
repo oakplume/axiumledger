@@ -5065,3 +5065,75 @@ fn axl_models_discovery_parsers_and_separate_harness_wizard() {
         .expect("utf8")
         .contains("Removed project 'stale'"));
 }
+
+#[test]
+fn axl_wizard_offers_and_runs_init_for_uninitialized_project() {
+    use crate::registry::{load_registry, save_registry, ProjectEntry, ProjectRegistry};
+    use crate::wizard::run_guided_wizard_with_prompt;
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-wizard-init");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("fresh-app");
+    let ext_keys = tmp.path.join("external-keys");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+
+    let mut reg = ProjectRegistry::default();
+    reg.upsert(
+        ProjectEntry {
+            name: "fresh-app".to_string(),
+            path: proj.clone(),
+            config_path: None,
+            agent_preset: Some("antigravity".to_string()),
+            model: Some("gemini-helium-high".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    save_registry(&home, &reg).expect("save reg");
+
+    let mut out = Vec::new();
+    let mut prompt = |_label: &str| Ok("test-passphrase-123".to_string());
+    run_guided_wizard_with_prompt(
+        &home,
+        &proj,
+        Some("fresh-app"),
+        false,
+        &mut Cursor::new("i\n"),
+        &mut out,
+        Some(&ext_keys),
+        &mut prompt,
+    )
+    .expect("wizard init run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("Stage:    Not initialized"));
+    assert!(text.contains("[i]     Initialize project (.axiomledger/ with external role keys)"));
+    assert!(text.contains("Initialized .axiomledger/ at"));
+    assert!(text.contains("Keys stored at"));
+    assert!(text.contains("Stage:    Offline"));
+    assert!(proj.join(".axiomledger").join("config.json").is_file());
+    assert!(ext_keys.join("human.key").is_file());
+    assert!(ext_keys.join("auditor.key").is_file());
+
+    let updated = load_registry(&home).expect("reload reg");
+    let entry = updated.find("fresh-app").expect("find fresh-app");
+    assert!(entry.config_path.is_some());
+
+    // Re-running on an initialized project shows the verify/re-run init option.
+    let mut out2 = Vec::new();
+    run_guided_wizard_with_prompt(
+        &home,
+        &proj,
+        Some("fresh-app"),
+        false,
+        &mut Cursor::new("q\n"),
+        &mut out2,
+        Some(&ext_keys),
+        &mut prompt,
+    )
+    .expect("wizard post-init run");
+    let text2 = String::from_utf8(out2).expect("utf8");
+    assert!(text2.contains("[i]     Re-run init (verify .axiomledger/ workspace)"));
+}

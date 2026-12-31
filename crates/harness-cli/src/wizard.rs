@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 use ledger_core::WorkflowPhase;
 use ledgerd::LedgerClient;
 
-use crate::config::discover_config;
+use crate::config::{
+    discover_config, init_workspace_with_prompt, InitOptions, LoadedConfig, DEFAULT_PROPOSE_ADDR,
+    DEFAULT_TIP_ADDR,
+};
+use crate::crypto::prompt_new_passphrase_tty;
 use crate::models::{discover_models_for_harness, ModelDiscoveryResult};
 use crate::registry::{
     derive_project_name, load_registry, save_registry, ProjectEntry, ProjectRegistry,
@@ -126,6 +130,33 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
 ) -> Result<(), CliError> {
+    let mut prompt = |label: &str| prompt_new_passphrase_tty(label);
+    run_guided_wizard_with_prompt(
+        axl_home,
+        cwd,
+        project_selector,
+        non_interactive,
+        reader,
+        out,
+        None,
+        &mut prompt,
+    )
+}
+
+/// Runs the guided wizard with a pluggable keys directory override and passphrase prompter
+/// for the `[i]` init action.
+// Internal test-injection helper matching `run_guided_wizard` plus keys_dir/prompt hooks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_guided_wizard_with_prompt<R: BufRead, W: Write>(
+    axl_home: &Path,
+    cwd: &Path,
+    project_selector: Option<&str>,
+    non_interactive: bool,
+    reader: &mut R,
+    out: &mut W,
+    keys_dir_override: Option<&Path>,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+) -> Result<(), CliError> {
     let mut registry = load_registry(axl_home)?;
     writeln!(
         out,
@@ -148,28 +179,34 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
         chosen = prompt_for_harness_and_model(&mut registry, &chosen.name, axl_home, reader, out)?;
     }
 
-    let cfg = match chosen.config_path.as_deref() {
-        Some(path) if path.is_file() => discover_config(Some(path), &chosen.path)?,
-        _ => discover_config(None, &chosen.path)?,
-    };
-    let live_phase = cfg
-        .as_ref()
-        .and_then(|c| LedgerClient::connect(&c.config.propose_addr).ok())
-        .and_then(|client| client.get_state().ok())
-        .and_then(|resp| match resp {
-            ledgerd::ProposeResponse::StateSnapshot { phase, .. } => Some(phase),
-            _ => None,
-        });
+    let cfg = discover_project_config(&chosen)?;
+    let is_initialized = cfg.is_some();
+    let live_phase = query_live_phase(cfg.as_ref());
 
-    print_project_summary(&registry, &chosen, live_phase, out)?;
+    print_project_summary(&registry, &chosen, is_initialized, live_phase, out)?;
 
     if !non_interactive {
+        let suggested = if is_initialized {
+            recommend_next_step(live_phase)
+                .suggested_command
+                .to_string()
+        } else {
+            format!("axL init --dir \"{}\"", chosen.path.display())
+        };
         writeln!(out, "\nActions:")?;
-        writeln!(
-            out,
-            "  [Enter] Keep plan ({})",
-            recommend_next_step(live_phase).suggested_command
-        )?;
+        if !is_initialized {
+            writeln!(
+                out,
+                "  [i]     Initialize project (.axiomledger/ with external role keys)"
+            )?;
+        }
+        writeln!(out, "  [Enter] Keep plan ({suggested})")?;
+        if is_initialized {
+            writeln!(
+                out,
+                "  [i]     Re-run init (verify .axiomledger/ workspace)"
+            )?;
+        }
         writeln!(
             out,
             "  [h]     Change harness & model (antigravity, codex, opencode, ollama, lmstudio, vllm...)"
@@ -183,6 +220,22 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
         let response = read_line_trimmed(reader)?;
         match response.to_ascii_lowercase().as_str() {
             "" | "q" => {}
+            "i" => {
+                let loaded = init_project_from_wizard(&chosen, keys_dir_override, prompt_fn)?;
+                chosen.config_path = Some(loaded.config_path.clone());
+                registry.upsert(chosen.clone(), true);
+                save_registry(axl_home, &registry)?;
+                writeln!(
+                    out,
+                    "Initialized .axiomledger/ at {}",
+                    loaded.config_path.display()
+                )?;
+                if let Some(keys_dir) = Path::new(&loaded.config.keys.human).parent() {
+                    writeln!(out, "Keys stored at {}", keys_dir.display())?;
+                }
+                let refreshed_phase = query_live_phase(Some(&loaded));
+                print_project_summary(&registry, &chosen, true, refreshed_phase, out)?;
+            }
             "h" => {
                 let updated = prompt_for_harness_and_model(
                     &mut registry,
@@ -191,11 +244,19 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
                     reader,
                     out,
                 )?;
-                print_project_summary(&registry, &updated, live_phase, out)?;
+                print_project_summary(&registry, &updated, is_initialized, live_phase, out)?;
             }
             "p" => {
                 let switched = prompt_for_project(&mut registry, cwd, axl_home, reader, out)?;
-                print_project_summary(&registry, &switched, live_phase, out)?;
+                let switched_cfg = discover_project_config(&switched)?;
+                let switched_phase = query_live_phase(switched_cfg.as_ref());
+                print_project_summary(
+                    &registry,
+                    &switched,
+                    switched_cfg.is_some(),
+                    switched_phase,
+                    out,
+                )?;
             }
             "w" => {
                 let h = chosen.agent_preset.as_deref().unwrap_or("codex");
@@ -220,11 +281,7 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
                     )?;
                 } else {
                     writeln!(out, "Captured note: {normalized}")?;
-                    writeln!(
-                        out,
-                        "Run `{}` when ready.",
-                        recommend_next_step(live_phase).suggested_command
-                    )?;
+                    writeln!(out, "Run `{suggested}` when ready.")?;
                 }
             }
         }
@@ -233,9 +290,47 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
     Ok(())
 }
 
+fn discover_project_config(chosen: &ProjectEntry) -> Result<Option<LoadedConfig>, CliError> {
+    match chosen.config_path.as_deref() {
+        Some(path) if path.is_file() => discover_config(Some(path), &chosen.path),
+        _ => discover_config(None, &chosen.path),
+    }
+}
+
+fn query_live_phase(cfg: Option<&LoadedConfig>) -> Option<WorkflowPhase> {
+    cfg.and_then(|c| LedgerClient::connect(&c.config.propose_addr).ok())
+        .and_then(|client| client.get_state().ok())
+        .and_then(|resp| match resp {
+            ledgerd::ProposeResponse::StateSnapshot { phase, .. } => Some(phase),
+            _ => None,
+        })
+}
+
+fn init_project_from_wizard(
+    chosen: &ProjectEntry,
+    keys_dir_override: Option<&Path>,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+) -> Result<LoadedConfig, CliError> {
+    init_workspace_with_prompt(
+        &InitOptions {
+            root_dir: chosen.path.clone(),
+            repo: chosen.path.clone(),
+            keys_dir: keys_dir_override.map(Path::to_path_buf),
+            propose_addr: DEFAULT_PROPOSE_ADDR.to_string(),
+            tip_addr: DEFAULT_TIP_ADDR.to_string(),
+            force: false,
+            human_passphrase: None,
+            auditor_passphrase: None,
+            unsafe_plaintext_keys: false,
+        },
+        prompt_fn,
+    )
+}
+
 fn print_project_summary<W: Write>(
     registry: &ProjectRegistry,
     chosen: &ProjectEntry,
+    is_initialized: bool,
     live_phase: Option<WorkflowPhase>,
     out: &mut W,
 ) -> Result<(), CliError> {
@@ -264,10 +359,27 @@ fn print_project_summary<W: Write>(
     if let Some(ep) = &chosen.endpoint_url {
         writeln!(out, "Endpoint: {ep}")?;
     }
-    writeln!(out, "Stage:    {}", rec.stage_label)?;
-    writeln!(out, "Status:   {}", rec.summary)?;
-    writeln!(out, "\nNext Step: {}", rec.prompt)?;
-    writeln!(out, "  Suggested: {}", rec.suggested_command)?;
+    if is_initialized {
+        writeln!(out, "Stage:    {}", rec.stage_label)?;
+        writeln!(out, "Status:   {}", rec.summary)?;
+        writeln!(out, "\nNext Step: {}", rec.prompt)?;
+        writeln!(out, "  Suggested: {}", rec.suggested_command)?;
+    } else {
+        writeln!(out, "Stage:    Not initialized")?;
+        writeln!(
+            out,
+            "Status:   No .axiomledger/config.json found in this project."
+        )?;
+        writeln!(
+            out,
+            "\nNext Step: Initialize .axiomledger/ before starting ledgerd."
+        )?;
+        writeln!(
+            out,
+            "  Suggested: axL init --dir \"{}\"",
+            chosen.path.display()
+        )?;
+    }
 
     let detected = detect_installed_harnesses(std::env::var_os("PATH").as_deref());
     if !detected.is_empty() {
