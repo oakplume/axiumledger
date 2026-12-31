@@ -5976,4 +5976,84 @@ fn axl_tui_submits_all_gates_1_through_5b_and_artifacts() {
     )
     .expect("artifact fallback");
     assert!(af.contains("Selected"));
+
+    // Dynamic recommendation honors selected harness & model (never hardcodes codex).
+    use crate::wizard::recommended_command_for_project;
+    assert_eq!(
+        recommended_command_for_project(
+            Some(WorkflowPhase::AutonomousExecution),
+            "antigravity",
+            "gemini-helium-medium"
+        ),
+        "axL wrap --harness antigravity --model gemini-helium-medium"
+    );
+    assert_eq!(
+        recommended_command_for_project(Some(WorkflowPhase::AutonomousExecution), "unset", "unset"),
+        "axL wrap --harness antigravity"
+    );
+    assert_eq!(
+        recommended_command_for_project(Some(WorkflowPhase::AwaitingSeal), "ollama", "qwen3:8b"),
+        "axL seal"
+    );
+
+    // AutonomousExecution [a] action dispatches wrap using selected project harness & model.
+    let mut reg = crate::registry::ProjectRegistry::default();
+    reg.upsert(
+        crate::registry::ProjectEntry {
+            name: "app".to_string(),
+            path: proj.clone(),
+            config_path: Some(loaded.config_path.clone()),
+            agent_preset: Some("sidecar".to_string()),
+            model: Some("none".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    crate::registry::save_registry(&home, &reg).expect("save reg");
+    let g4_exec = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AutonomousExecution),
+        true,
+        &log_buf,
+        &mut Cursor::new(""),
+        &mut out,
+    )
+    .expect("autonomous wrap dispatch");
+    assert!(g4_exec.contains("Failed to launch sidecar") || g4_exec.contains("Launched sidecar"));
+
+    // Explicit command exercises the Ok(entry) event-logging path cleanly on both Windows & Unix.
+    let ok_cmd = if cfg!(windows) {
+        vec![
+            "cmd".to_string(),
+            "/C".to_string(),
+            "exit".to_string(),
+            "0".to_string(),
+        ]
+    } else {
+        vec!["true".to_string()]
+    };
+    let ok_wrap = crate::tui::execute_wrap_with_events(
+        &home,
+        &loaded,
+        &crate::wrap::WrapOptions {
+            project_name: "app".to_string(),
+            harness: crate::wrap::HarnessKind::Custom,
+            model: Some("test-model".to_string()),
+            worktree: proj.clone(),
+            proxy_url: None,
+            user_data_dir: None,
+            force_gui: false,
+            detach: true,
+            dry_run: true,
+            allow_env: Vec::new(),
+            command: ok_cmd,
+        },
+        &log_buf,
+        &mut out,
+    )
+    .expect("ok wrap");
+    assert!(ok_wrap.contains("Launched custom (test-model)"));
 }

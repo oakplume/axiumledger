@@ -108,6 +108,29 @@ pub fn recommend_next_step(phase: Option<WorkflowPhase>) -> NextStepRecommendati
     }
 }
 
+/// Computes the recommended command using the project's actual selected harness and model
+/// (avoiding hardcoded defaults such as `codex` during `AutonomousExecution`).
+pub(crate) fn recommended_command_for_project(
+    phase: Option<WorkflowPhase>,
+    harness: &str,
+    model: &str,
+) -> String {
+    if phase == Some(WorkflowPhase::AutonomousExecution) {
+        let h = if harness.trim().is_empty() || harness.eq_ignore_ascii_case("unset") {
+            "antigravity"
+        } else {
+            harness
+        };
+        let model_arg = if model.trim().is_empty() || model.eq_ignore_ascii_case("unset") {
+            String::new()
+        } else {
+            format!(" --model {model}")
+        };
+        return format!("axL wrap --harness {h}{model_arg}");
+    }
+    recommend_next_step(phase).suggested_command.to_string()
+}
+
 /// Strips surrounding quotes/whitespace left by drag-and-drop into a terminal prompt.
 pub fn normalize_dragged_path(input: &str) -> String {
     let trimmed = input.trim();

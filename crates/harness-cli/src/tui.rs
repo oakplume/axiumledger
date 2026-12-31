@@ -26,9 +26,12 @@ use crate::supervisor::{run_up, UpOptions};
 use crate::wizard::{
     command_for_artifact, discover_project_config, init_project_from_wizard,
     normalize_dragged_path, prompt_for_harness_and_model, prompt_for_project, recommend_next_step,
-    HARNESS_CHOICES,
+    recommended_command_for_project, HARNESS_CHOICES,
 };
-use crate::wrap::{detect_installed_harnesses, format_sessions_table, load_sessions, SessionEntry};
+use crate::wrap::{
+    build_wrap_plan, detect_installed_harnesses, execute_wrap_plan, format_sessions_table,
+    load_sessions, HarnessKind, SessionEntry, WrapOptions,
+};
 use crate::{execute_command_with_home, CliError, Command};
 
 const ANSI_RESET: &str = "\x1b[0m";
@@ -260,7 +263,10 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         } else if let Some(active) = &snap.active_event {
             format!("* RUNNING: {active}")
         } else {
-            format!("* Next: {}", rec.suggested_command)
+            format!(
+                "* Next: {}",
+                recommended_command_for_project(snap.phase, &snap.agent_label, &snap.model_label)
+            )
         };
         out.push_str(&format!(
             "{}\n",
@@ -742,7 +748,11 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
             &truncate(
                 &format!(
                     "IDLE (waiting for input) — run: {}",
-                    recommend_next_step(snap.phase).suggested_command
+                    recommended_command_for_project(
+                        snap.phase,
+                        &snap.agent_label,
+                        &snap.model_label
+                    )
                 ),
                 TOTAL_WIDTH - 4,
             ),
@@ -1387,10 +1397,112 @@ pub(crate) fn run_gate_prompt_in_tui<R: BufRead, W: Write>(
             log_buf,
             out,
         ),
+        Some(WorkflowPhase::AutonomousExecution) => {
+            let registry = load_registry(axl_home)?;
+            let active = registry.active_project();
+            let harness_name = active
+                .and_then(|p| p.agent_preset.as_deref())
+                .unwrap_or("antigravity");
+            let harness = HarnessKind::from_label(harness_name).unwrap_or(HarnessKind::Antigravity);
+            let model = active
+                .and_then(|p| p.model.clone())
+                .filter(|m| !m.trim().is_empty() && !m.eq_ignore_ascii_case("unset"));
+            let project_name = active
+                .map(|p| p.name.clone())
+                .or_else(|| {
+                    cfg.root_dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let opts = WrapOptions {
+                project_name: project_name.clone(),
+                harness,
+                model: model.clone(),
+                worktree: cfg.root_dir.clone(),
+                proxy_url: active.and_then(|p| p.proxy_url.clone()),
+                user_data_dir: None,
+                force_gui: harness.is_gui(),
+                detach: true,
+                dry_run: false,
+                allow_env: Vec::new(),
+                command: Vec::new(),
+            };
+            execute_wrap_with_events(axl_home, cfg, &opts, log_buf, out)
+        }
         _ => {
             let rec = recommend_next_step(phase);
             writeln!(out, "Suggested: {}", rec.suggested_command)?;
             Ok(format!("Suggested: {}", rec.suggested_command))
+        }
+    }
+}
+
+pub(crate) fn execute_wrap_with_events<W: Write>(
+    axl_home: &Path,
+    cfg: &LoadedConfig,
+    opts: &WrapOptions,
+    log_buf: &LogBufferWriter,
+    out: &mut W,
+) -> Result<String, CliError> {
+    record_event(
+        axl_home,
+        &EventRecord::now(
+            LogLevel::Info,
+            "agent",
+            Some(opts.project_name.clone()),
+            "wrap",
+            "start",
+            format!(
+                "launching {} ({})",
+                opts.harness.as_str(),
+                opts.model.as_deref().unwrap_or("default")
+            ),
+        ),
+    );
+    let path_env = std::env::var_os("PATH");
+    match build_wrap_plan(opts, axl_home, Some(cfg), path_env.as_deref())
+        .and_then(|plan| execute_wrap_plan(opts, &plan, axl_home))
+    {
+        Ok(entry) => {
+            let msg = format!(
+                "Launched {} ({}) session={}",
+                entry.harness,
+                entry.model.as_deref().unwrap_or("default"),
+                entry.id
+            );
+            record_event(
+                axl_home,
+                &EventRecord::now(
+                    LogLevel::Info,
+                    "agent",
+                    Some(opts.project_name.clone()),
+                    "wrap",
+                    "ok",
+                    &msg,
+                ),
+            );
+            log_buf.push_event("OK", &msg);
+            writeln!(out, "{msg}")?;
+            Ok(msg)
+        }
+        Err(err) => {
+            let msg = format!("Failed to launch {}: {err}", opts.harness.as_str());
+            record_event(
+                axl_home,
+                &EventRecord::now(
+                    LogLevel::Error,
+                    "agent",
+                    Some(opts.project_name.clone()),
+                    "wrap",
+                    "fail",
+                    &msg,
+                ),
+            );
+            log_buf.push_event("ERR", &msg);
+            writeln!(out, "{msg}")?;
+            Ok(msg)
         }
     }
 }
