@@ -700,6 +700,21 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
     );
     out.push_str(&format!("{}\n", box_line(&flow, TOTAL_WIDTH, c)));
 
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0);
+    if let Some(timing_line) = render_gate_timings_line(&snap.blocks, now_ns) {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(
+                &c(ANSI_MUTED, &truncate(&timing_line, TOTAL_WIDTH - 4)),
+                TOTAL_WIDTH,
+                c
+            )
+        ));
+    }
+
     let total = snap.tasks.len();
     let done = snap
         .tasks
@@ -788,9 +803,10 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
             )
         ));
     } else {
+        // 22 + 1 + 26 + 1 + 9 + 1 + 4 + 1 + 8 + 1 + 18 = 92 inner chars (exact 96-col box).
         let header = format!(
-            "{:<15} {:<22} {:<10} {:<8} {}",
-            "Task ID", "Module", "Status", "Retries", "Deps / Owner"
+            "{:<22} {:<26} {:<9} {:<4} {:<8} {}",
+            "Task ID", "Module", "Status", "Try", "Time", "Owner / Deps"
         );
         out.push_str(&format!("{}\n", box_line(&header, TOTAL_WIDTH, c)));
         for task in &snap.tasks {
@@ -802,29 +818,143 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
                 TaskStatus::Blocked => ("[BLOCK]", ANSI_MUTED),
                 TaskStatus::Split => ("[SPLIT]", ANSI_PURPLE),
             };
-            let deps = if task.depends_on.is_empty() {
-                "root".to_string()
-            } else {
-                format!("<- {}", task.depends_on.join(","))
-            };
+            let elapsed = compute_task_elapsed(&snap.blocks, &task.id, task.status, now_ns);
             let owner = task
                 .locked_by
                 .as_ref()
-                .map(|id| format!(" by {:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3]))
-                .unwrap_or_default();
-            let deps_owner = truncate(&format!("{deps}{owner}"), 33);
+                .map(|id| format!("by {:02x}{:02x}{:02x}{:02x}", id[0], id[1], id[2], id[3]));
+            let owner_or_deps = match (owner, task.depends_on.is_empty()) {
+                (Some(owner_id), _) => owner_id,
+                (None, true) => "root".to_string(),
+                (None, false) => format!("<- {}", task.depends_on.join(",")),
+            };
             let row = format!(
-                "{:<15} {:<22} {} {:<8} {}",
-                truncate(&task.id, 15),
-                truncate(&task.target_module, 22),
-                c(badge_color, &format!("{badge:<10}")),
+                "{:<22} {:<26} {} {:<4} {:<8} {}",
+                truncate(&task.id, 22),
+                truncate_path_tail(&task.target_module, 26),
+                c(badge_color, &format!("{badge:<9}")),
                 task.retry_count,
-                deps_owner
+                elapsed,
+                truncate(&owner_or_deps, 18),
             );
             out.push_str(&format!("{}\n", box_line(&row, TOTAL_WIDTH, c)));
         }
     }
     out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+}
+
+pub(crate) fn format_duration_secs(secs: i64) -> String {
+    let total = secs.max(0);
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3600 {
+        format!("{}m{:02}s", total / 60, total % 60)
+    } else {
+        format!("{}h{:02}m", total / 3600, (total % 3600) / 60)
+    }
+}
+
+pub(crate) fn truncate_path_tail(path: &str, max_chars: usize) -> String {
+    let count = path.chars().count();
+    if count <= max_chars {
+        return path.to_string();
+    }
+    let normalized = path.replace('\\', "/");
+    let file_name = normalized.rsplit('/').next().unwrap_or(path);
+    if file_name.chars().count() + 4 <= max_chars {
+        let prefix = ".../";
+        let suffix_len = max_chars - prefix.len();
+        let chars: Vec<char> = normalized.chars().collect();
+        let tail: String = chars[chars.len().saturating_sub(suffix_len)..]
+            .iter()
+            .collect();
+        if let Some(slash_idx) = tail.find('/') {
+            let clean = &tail[slash_idx + 1..];
+            let candidate = format!("{prefix}{clean}");
+            if candidate.chars().count() <= max_chars {
+                return candidate;
+            }
+        }
+        return format!("{prefix}{file_name}");
+    }
+    let keep = max_chars.saturating_sub(3);
+    let chars: Vec<char> = file_name.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(keep)..].iter().collect();
+    format!("...{tail}")
+}
+
+pub(crate) fn render_gate_timings_line(blocks: &[Block], now_ns: i64) -> Option<String> {
+    let g1 = blocks
+        .iter()
+        .find(|b| matches!(b.tx, Tx::IntentSubmitted { .. }))
+        .map(|b| b.header.timestamp_ns)?;
+    let find_ts = |pred: fn(&Tx) -> bool| -> Option<i64> {
+        blocks
+            .iter()
+            .rev()
+            .find(|b| pred(&b.tx))
+            .map(|b| b.header.timestamp_ns)
+    };
+    let g2 = find_ts(|tx| matches!(tx, Tx::BlueprintValidated { .. }));
+    let g3 = find_ts(|tx| matches!(tx, Tx::BlueprintConfirmed { .. }));
+    let g4 = find_ts(|tx| matches!(tx, Tx::DagConfirmed { .. }));
+    let g5a = find_ts(|tx| matches!(tx, Tx::WorkVerified { .. }));
+    let g5b = find_ts(|tx| matches!(tx, Tx::BlueprintSealed { .. }));
+    let fmt_delta = |ts: Option<i64>| match ts {
+        Some(t) => format_duration_secs(t.saturating_sub(g1) / 1_000_000_000),
+        None => "-".to_string(),
+    };
+    let end_ns = g5b.unwrap_or_else(|| {
+        let last_block_ns = blocks.last().map(|b| b.header.timestamp_ns).unwrap_or(g1);
+        now_ns.max(last_block_ns)
+    });
+    let elapsed = format_duration_secs(end_ns.saturating_sub(g1) / 1_000_000_000);
+    Some(format!(
+        "Elapsed: {elapsed}  |  G1:0s  G2:{}  G3:{}  G4:{}  G5a:{}  G5b:{}",
+        fmt_delta(g2),
+        fmt_delta(g3),
+        fmt_delta(g4),
+        fmt_delta(g5a),
+        fmt_delta(g5b),
+    ))
+}
+
+pub(crate) fn compute_task_elapsed(
+    blocks: &[Block],
+    task_id: &str,
+    status: TaskStatus,
+    now_ns: i64,
+) -> String {
+    let start_ns = blocks
+        .iter()
+        .find(|b| matches!(&b.tx, Tx::LockClaim { task_id: id, .. } if id == task_id))
+        .map(|b| b.header.timestamp_ns);
+    let Some(start) = start_ns else {
+        return "-".to_string();
+    };
+    let end_ns = blocks
+        .iter()
+        .rev()
+        .find(|b| {
+            matches!(
+                &b.tx,
+                Tx::ProofVerified { task_id: id, .. }
+                    | Tx::ProofVerifiedWithMetrics { task_id: id, .. }
+                    if id == task_id
+            )
+        })
+        .map(|b| b.header.timestamp_ns);
+    match (status, end_ns) {
+        (TaskStatus::Completed, Some(end)) => {
+            format_duration_secs(end.saturating_sub(start) / 1_000_000_000)
+        }
+        (TaskStatus::Locked | TaskStatus::PendingVerification, _) => {
+            let secs = now_ns.saturating_sub(start) / 1_000_000_000;
+            format!("{}*", format_duration_secs(secs))
+        }
+        (_, Some(end)) => format_duration_secs(end.saturating_sub(start) / 1_000_000_000),
+        _ => "-".to_string(),
+    }
 }
 
 /// Runs `axL tui` (single snapshot with `--once`, or interactive command loop otherwise).

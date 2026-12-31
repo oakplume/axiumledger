@@ -5227,7 +5227,12 @@ fn axl_wizard_offers_and_runs_init_for_uninitialized_project() {
     assert!(text.contains("[i]     Initialize project (.axiomledger/ with external role keys)"));
     assert!(text.contains("Initialized .axiomledger/ at"));
     assert!(text.contains("Keys stored at"));
-    assert!(text.contains("Stage:    Offline") || text.contains("Stage:    2. Review"));
+    let after_init = text
+        .split("Initialized .axiomledger/ at")
+        .nth(1)
+        .expect("post-init output");
+    assert!(after_init.contains("Stage:"));
+    assert!(!after_init.contains("Stage:    Not initialized"));
     assert!(proj.join(".axiomledger").join("config.json").is_file());
     assert!(ext_keys.join("human.key").is_file());
     assert!(ext_keys.join("auditor.key").is_file());
@@ -5577,6 +5582,116 @@ fn axl_tui_gates_tab_visualizes_pipeline_and_all_dag_statuses() {
     assert!(frame.contains("<- t-ir"));
     assert!(frame.contains("by abcdef01"));
     assert!(frame.contains("1/6"));
+    assert!(frame.contains("Time"));
+
+    // Tail-preserving path truncation keeps filenames visible.
+    assert_eq!(
+        crate::tui::truncate_path_tail("crates/axiom-cli/tests/e2e_golden.rs", 26),
+        ".../tests/e2e_golden.rs"
+    );
+    assert_eq!(
+        crate::tui::truncate_path_tail(
+            "crates/axiom-cli/tests/very_long_security_matrix_name.rs",
+            20
+        ),
+        "...ty_matrix_name.rs"
+    );
+    assert_eq!(
+        crate::tui::truncate_path_tail("src/lib.rs", 26),
+        "src/lib.rs"
+    );
+    assert_eq!(crate::tui::format_duration_secs(42), "42s");
+    assert_eq!(crate::tui::format_duration_secs(125), "2m05s");
+    assert_eq!(crate::tui::format_duration_secs(3720), "1h02m");
+
+    // Gate timings line and per-task elapsed times render from block timestamps.
+    let key = ledger_proto::SigningKey::from_bytes(&[7u8; 32]);
+    let base_ns: i64 = 1_700_000_000_000_000_000;
+    let b_g1 = ledger_proto::sign_block(
+        &key,
+        0,
+        [0u8; 32],
+        base_ns,
+        ledger_proto::Tx::IntentSubmitted {
+            instructions_hash: [1u8; 32],
+            external_auditor_pubkey: [2u8; 32],
+            oracle_pubkey: [3u8; 32],
+            coordinator_pubkey: [4u8; 32],
+        },
+    )
+    .expect("g1");
+    let b_lock = ledger_proto::sign_block(
+        &key,
+        1,
+        [0u8; 32],
+        base_ns + 10_000_000_000,
+        ledger_proto::Tx::LockClaim {
+            task_id: "t-ir".to_string(),
+            lease_until_ns: base_ns + 60_000_000_000,
+        },
+    )
+    .expect("lock");
+    let b_done = ledger_proto::sign_block(
+        &key,
+        2,
+        [0u8; 32],
+        base_ns + 95_000_000_000,
+        ledger_proto::Tx::ProofVerified {
+            task_id: "t-ir".to_string(),
+            git_commit_hash: "a".repeat(40),
+            artifact_hash: [3u8; 32],
+        },
+    )
+    .expect("done");
+    let b_lock2 = ledger_proto::sign_block(
+        &key,
+        3,
+        [0u8; 32],
+        base_ns + 20_000_000_000,
+        ledger_proto::Tx::LockClaim {
+            task_id: "t-oracle".to_string(),
+            lease_until_ns: base_ns + 120_000_000_000,
+        },
+    )
+    .expect("lock2");
+    let timed_blocks = vec![b_g1, b_lock, b_done, b_lock2];
+    let gline = crate::tui::render_gate_timings_line(&timed_blocks, base_ns + 100_000_000_000)
+        .expect("timing line");
+    assert!(gline.contains("Elapsed: 1m40s"));
+    assert!(gline.contains("G1:0s"));
+    assert_eq!(
+        crate::tui::compute_task_elapsed(
+            &timed_blocks,
+            "t-ir",
+            TaskStatus::Completed,
+            base_ns + 100_000_000_000
+        ),
+        "1m25s"
+    );
+    assert_eq!(
+        crate::tui::compute_task_elapsed(
+            &timed_blocks,
+            "t-oracle",
+            TaskStatus::Locked,
+            base_ns + 65_000_000_000
+        ),
+        "45s*"
+    );
+    assert_eq!(
+        crate::tui::compute_task_elapsed(
+            &timed_blocks,
+            "t-cli",
+            TaskStatus::Blocked,
+            base_ns + 65_000_000_000
+        ),
+        "-"
+    );
+    assert!(crate::tui::render_gate_timings_line(&[], base_ns).is_none());
+    let mut timed_snap = snap.clone();
+    timed_snap.blocks = timed_blocks;
+    let timed_frame = render_tui_frame(&timed_snap, false);
+    assert!(timed_frame.contains("Elapsed:"));
+    assert!(timed_frame.contains("1m25s"));
 
     // Color mode and empty DAG state.
     let mut empty = snap.clone();
