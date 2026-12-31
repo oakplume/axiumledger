@@ -5,6 +5,7 @@ pub mod board;
 pub mod config;
 pub mod crypto;
 pub mod doctor;
+pub mod events;
 pub mod manifest;
 pub mod models;
 pub mod pregate;
@@ -41,6 +42,7 @@ use crate::crypto::{
     prompt_new_passphrase_tty, protect_plaintext_key_file,
 };
 use crate::doctor::{run_doctor, run_new_run};
+use crate::events::{format_events_output, read_events, record_event, EventRecord, LogLevel};
 use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
 use crate::models::{discover_models_for_harness, format_models_list};
 use crate::pregate::{
@@ -53,7 +55,7 @@ use crate::registry::{
 };
 use crate::supervisor::{run_daemon, run_up, DaemonKind, UpOptions};
 use crate::traces::{extract_traces_from_ledger_file, write_traces_jsonl};
-use crate::tui::run_tui_with_key_mode;
+use crate::tui::run_tui_with_filters;
 use crate::wizard::run_guided_wizard;
 use crate::wrap::{
     build_wrap_plan, detect_installed_harnesses, execute_wrap_plan, format_detected_harnesses,
@@ -644,6 +646,21 @@ pub enum Command {
         /// Registered project name or exact path.
         project: String,
     },
+    /// Show filtered cross-process event logs (`~/.axl/events.jsonl`) from CLI, agents, and daemons.
+    Logs {
+        /// Minimum log severity level (`debug`, `info`, `warn`, `error`).
+        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
+        level: LogLevel,
+        /// Optional source filter (`cli`, `tui`, `agent`, `daemon`, `oracle`, or `all`).
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional project name filter.
+        #[arg(long)]
+        project: Option<String>,
+        /// Maximum number of recent matching entries to show.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Open the `btm`-style single-terminal dashboard combining velocity, pipeline, streams, and prompt.
     Tui {
         /// Render a single frame and exit (ideal for scripting/CI).
@@ -652,6 +669,12 @@ pub enum Command {
         /// Disable ANSI truecolor escape codes.
         #[arg(long, default_value_t = false)]
         plain: bool,
+        /// Minimum log severity level shown in `[5:Logs]` (`debug`, `info`, `warn`, `error`).
+        #[arg(long, value_enum, default_value_t = LogLevel::Info)]
+        log_level: LogLevel,
+        /// Optional source filter for `[5:Logs]` (`cli`, `tui`, `agent`, `daemon`, `oracle`, or `all`).
+        #[arg(long)]
+        log_source: Option<String>,
     },
 }
 
@@ -749,6 +772,7 @@ where
             | Command::Stop { .. }
             | Command::Models { .. }
             | Command::Rm { .. }
+            | Command::Logs { .. }
     ) {
         None
     } else if let Some(found) = discover_config(cli.config.as_deref(), &cwd)? {
@@ -847,6 +871,108 @@ fn execute_command_inner<W: Write>(
 }
 
 pub(crate) fn execute_command_with_home<W: Write>(
+    command: Command,
+    cfg: Option<&LoadedConfig>,
+    allow_plaintext_key: bool,
+    axl_home: &std::path::Path,
+    stop: &AtomicBool,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let logged_action = command_log_name(&command);
+    let project_label = cfg
+        .and_then(|c| c.root_dir.file_name())
+        .and_then(|n| n.to_str())
+        .map(ToOwned::to_owned);
+    if let Some(action) = logged_action {
+        record_event(
+            axl_home,
+            &EventRecord::now(
+                LogLevel::Info,
+                "cli",
+                project_label.clone(),
+                action,
+                "start",
+                format!("started axL {action}"),
+            ),
+        );
+    }
+    let result = execute_command_dispatch(command, cfg, allow_plaintext_key, axl_home, stop, out);
+    if let Some(action) = logged_action {
+        match &result {
+            Ok(()) => record_event(
+                axl_home,
+                &EventRecord::now(
+                    LogLevel::Info,
+                    "cli",
+                    project_label,
+                    action,
+                    "ok",
+                    format!("completed axL {action}"),
+                ),
+            ),
+            Err(err) => record_event(
+                axl_home,
+                &EventRecord::now(
+                    LogLevel::Error,
+                    "cli",
+                    project_label,
+                    action,
+                    "fail",
+                    err.to_string(),
+                ),
+            ),
+        }
+    }
+    result
+}
+
+fn command_log_name(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Init { .. } => Some("init"),
+        Command::Up { .. } => Some("up"),
+        Command::SubmitIntent { .. } => Some("submit-intent"),
+        Command::AuditBlueprint { .. } => Some("audit-blueprint"),
+        Command::RejectBlueprint { .. } => Some("reject-blueprint"),
+        Command::ConfirmBlueprint { .. } => Some("confirm-blueprint"),
+        Command::ConfirmDag { .. } => Some("confirm-dag"),
+        Command::VerifyWork { .. } => Some("verify-work"),
+        Command::RejectWork { .. } => Some("reject-work"),
+        Command::Seal { .. } => Some("seal"),
+        Command::SubmitCommit { .. } => Some("submit-commit"),
+        Command::PreAudit { .. } => Some("pre-audit"),
+        Command::ExportEvidence { .. } => Some("export-evidence"),
+        Command::ExportTraces { .. } => Some("export-traces"),
+        Command::UpdateIntent { .. } => Some("update-intent"),
+        Command::AmendBlueprint { .. } => Some("amend-blueprint"),
+        Command::UpdateDag { .. } => Some("update-dag"),
+        Command::UnlockTask { .. } => Some("unlock-task"),
+        Command::SetPolicy { .. } => Some("set-policy"),
+        Command::NewRun => Some("new-run"),
+        Command::Wrap { .. } => Some("wrap"),
+        Command::Launch { .. } => Some("launch"),
+        Command::Stop { .. } => Some("stop"),
+        Command::Add { .. } => Some("add"),
+        Command::Use { .. } => Some("use"),
+        Command::Rm { .. } => Some("rm"),
+        Command::Install { .. } => Some("install"),
+        // Read-only / interactive commands skip recursive event logging.
+        Command::Logs { .. }
+        | Command::Tui { .. }
+        | Command::Next { .. }
+        | Command::Projects
+        | Command::Ps
+        | Command::Models { .. }
+        | Command::SwarmBoard { .. }
+        | Command::Doctor { .. }
+        | Command::RenderSummary { .. }
+        | Command::PregateSchema { .. }
+        | Command::Daemon { .. }
+        | Command::Keygen { .. }
+        | Command::ProtectKey { .. } => None,
+    }
+}
+
+fn execute_command_dispatch<W: Write>(
     command: Command,
     cfg: Option<&LoadedConfig>,
     allow_plaintext_key: bool,
@@ -1821,15 +1947,38 @@ pub(crate) fn execute_command_with_home<W: Write>(
             save_registry(axl_home, &registry)?;
             write_line(out, &format!("removed={}", removed.name))
         }
-        Command::Tui { once, plain } => {
+        Command::Logs {
+            level,
+            source,
+            project,
+            limit,
+        } => {
+            let items = read_events(
+                axl_home,
+                level,
+                source.as_deref(),
+                project.as_deref(),
+                limit,
+            );
+            write!(out, "{}", format_events_output(&items))?;
+            Ok(())
+        }
+        Command::Tui {
+            once,
+            plain,
+            log_level,
+            log_source,
+        } => {
             let stdin = io::stdin();
             let mut reader = stdin.lock();
-            run_tui_with_key_mode(
+            run_tui_with_filters(
                 axl_home,
                 cfg,
                 once,
                 plain,
                 allow_plaintext_key,
+                log_level,
+                log_source,
                 &mut reader,
                 out,
             )

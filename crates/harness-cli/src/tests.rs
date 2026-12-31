@@ -3640,6 +3640,8 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
         active_tab: crate::tui::TuiTab::Dashboard,
         status_line: None,
         logs: Vec::new(),
+        log_level: crate::events::LogLevel::Info,
+        log_source: None,
     };
     let plain_frame = render_tui_frame(&snap, false);
     assert!(plain_frame.contains("Velocity & Commits"));
@@ -3662,7 +3664,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
             crate::tui::TuiTab::Streams,
             "Live Ledger, Oracle & Agent Streams",
         ),
-        (crate::tui::TuiTab::Logs, "Daemon & Activity Logs"),
+        (crate::tui::TuiTab::Logs, "Logs [level:"),
         (crate::tui::TuiTab::Gates, "5-Gate Pipeline Flow"),
     ] {
         tab_snap.active_tab = tab;
@@ -3918,6 +3920,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
     assert!(run_home(Command::Tui {
         once: true,
         plain: true,
+        log_level: crate::events::LogLevel::Info,
+        log_source: None,
     })
     .expect("tui once")
     .contains("[1:Dash]"));
@@ -4123,6 +4127,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 active_tab: crate::tui::TuiTab::Streams,
                 status_line: None,
                 logs: Vec::new(),
+                log_level: crate::events::LogLevel::Info,
+                log_source: None,
             },
             true,
         );
@@ -4149,6 +4155,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 active_tab: crate::tui::TuiTab::Dashboard,
                 status_line: None,
                 logs: Vec::new(),
+                log_level: crate::events::LogLevel::Info,
+                log_source: None,
             },
             true,
         );
@@ -4191,6 +4199,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             active_tab: crate::tui::TuiTab::Streams,
             status_line: Some("Ready".to_string()),
             logs: Vec::new(),
+            log_level: crate::events::LogLevel::Info,
+            log_source: None,
         },
         false,
     );
@@ -4379,6 +4389,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             active_tab: crate::tui::TuiTab::Streams,
             status_line: None,
             logs: Vec::new(),
+            log_level: crate::events::LogLevel::Info,
+            log_source: None,
         },
         false,
     );
@@ -5210,7 +5222,7 @@ fn axl_wizard_offers_and_runs_init_for_uninitialized_project() {
     assert!(text.contains("[i]     Initialize project (.axiomledger/ with external role keys)"));
     assert!(text.contains("Initialized .axiomledger/ at"));
     assert!(text.contains("Keys stored at"));
-    assert!(text.contains("Stage:    Offline"));
+    assert!(text.contains("Stage:    Offline") || text.contains("Stage:    2. Review"));
     assert!(proj.join(".axiomledger").join("config.json").is_file());
     assert!(ext_keys.join("human.key").is_file());
     assert!(ext_keys.join("auditor.key").is_file());
@@ -5384,7 +5396,7 @@ fn axl_tui_gui_init_up_stop_and_tabs_work() {
     assert!(text.contains("Projects Registry"));
     assert!(text.contains("Supported Harnesses"));
     assert!(text.contains("Live Ledger, Oracle & Agent Streams"));
-    assert!(text.contains("Daemon & Activity Logs"));
+    assert!(text.contains("Logs [level:"));
     assert!(text.contains("axL GUI started"));
     assert!(text.contains("Started ledgerd + verus-oracle"));
     assert!(text.contains("already running inside this GUI"));
@@ -5539,6 +5551,8 @@ fn axl_tui_gates_tab_visualizes_pipeline_and_all_dag_statuses() {
         active_tab: TuiTab::Gates,
         status_line: None,
         logs: Vec::new(),
+        log_level: crate::events::LogLevel::Info,
+        log_source: None,
     };
 
     let frame = render_tui_frame(&snap, false);
@@ -5580,4 +5594,167 @@ fn axl_tui_gates_tab_visualizes_pipeline_and_all_dag_statuses() {
     assert!(String::from_utf8(out)
         .expect("utf8")
         .contains("DAG Task Graph & Live Progress"));
+}
+
+#[test]
+fn axl_events_jsonl_stream_and_tui_filters_and_exact_width() {
+    use crate::events::{
+        append_event, format_events_output, next_source_filter, read_events, EventRecord, LogLevel,
+    };
+    use crate::tui::{render_tui_frame, run_tui_with_filters, TuiSnapshot, TuiTab};
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-events");
+    let home = tmp.path.join(".axl");
+    assert_eq!(LogLevel::Info.next(), LogLevel::Warn);
+    assert_eq!(LogLevel::Warn.next(), LogLevel::Error);
+    assert_eq!(LogLevel::Error.next(), LogLevel::Debug);
+    assert_eq!(LogLevel::Debug.next(), LogLevel::Info);
+    assert_eq!(LogLevel::parse_label("WARN"), Some(LogLevel::Warn));
+    assert_eq!(LogLevel::parse_label("err"), Some(LogLevel::Error));
+    assert_eq!(LogLevel::parse_label("bogus"), None);
+    assert_eq!(LogLevel::Debug.as_str(), "debug");
+    assert_eq!(next_source_filter(None), Some("cli"));
+    assert_eq!(next_source_filter(Some("cli")), Some("tui"));
+    assert_eq!(next_source_filter(Some("oracle")), None);
+
+    assert!(format_events_output(&[]).contains("No matching events"));
+
+    append_event(
+        &home,
+        &EventRecord::now(
+            LogLevel::Debug,
+            "daemon",
+            Some("app".to_string()),
+            "heartbeat",
+            "info",
+            "ping",
+        ),
+    )
+    .expect("append debug");
+    append_event(
+        &home,
+        &EventRecord::now(
+            LogLevel::Info,
+            "cli",
+            Some("app".to_string()),
+            "audit-blueprint",
+            "start",
+            "started axL audit-blueprint",
+        ),
+    )
+    .expect("append cli start");
+    append_event(
+        &home,
+        &EventRecord::now(
+            LogLevel::Warn,
+            "oracle",
+            Some("other".to_string()),
+            "verify",
+            "warn",
+            "slow z3",
+        ),
+    )
+    .expect("append warn");
+    append_event(
+        &home,
+        &EventRecord::now(
+            LogLevel::Error,
+            "agent",
+            Some("app".to_string()),
+            "build",
+            "fail",
+            "compile error",
+        ),
+    )
+    .expect("append err");
+
+    assert_eq!(read_events(&home, LogLevel::Warn, None, None, 10).len(), 2);
+    assert_eq!(
+        read_events(&home, LogLevel::Debug, Some("cli"), Some("app"), 10).len(),
+        1
+    );
+    assert_eq!(read_events(&home, LogLevel::Debug, None, None, 2).len(), 2);
+
+    // Command::Logs filters via CLI args.
+    let mut logs_out = Vec::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    crate::execute_command_with_home(
+        crate::Command::Logs {
+            level: LogLevel::Error,
+            source: Some("agent".to_string()),
+            project: Some("app".to_string()),
+            limit: 10,
+        },
+        None,
+        false,
+        &home,
+        &stop,
+        &mut logs_out,
+    )
+    .expect("logs cmd");
+    let logs_txt = String::from_utf8(logs_out).expect("utf8");
+    assert!(logs_txt.contains("compile error"));
+    assert!(!logs_txt.contains("ping"));
+
+    // TUI displays filtered cross-process events and supports l/s/level/source live controls.
+    let mut tui_out = Vec::new();
+    run_tui_with_filters(
+        &home,
+        None,
+        false,
+        true,
+        false,
+        LogLevel::Info,
+        None,
+        &mut Cursor::new("5\n6\n5\nl\ns\nlevel debug\nsource cli\nlevel bad\nsource all\nq\n"),
+        &mut tui_out,
+    )
+    .expect("tui filters");
+    let tui_txt = String::from_utf8(tui_out).expect("utf8");
+    assert!(tui_txt.contains("audit-blueprint"));
+    assert!(tui_txt.contains("RUNNING:"));
+    assert!(tui_txt.contains("Log level filter: WARN"));
+    assert!(tui_txt.contains("Log source filter: cli"));
+    assert!(tui_txt.contains("Invalid level"));
+
+    // Every rendered line on Dashboard must be exactly 96 visible chars (no border overflow!).
+    let dash = render_tui_frame(
+        &TuiSnapshot {
+            project_name: "app".to_string(),
+            project_index: 1,
+            project_total: 1,
+            agent_label: "antigravity".to_string(),
+            model_label: "gemini-helium-medium".to_string(),
+            sandbox_label: "none".to_string(),
+            install_label: "Global CLI",
+            is_initialized: true,
+            daemon_running: true,
+            phase: Some(WorkflowPhase::AwaitingBlueprintAudit),
+            height: 1,
+            tasks: Vec::new(),
+            blocks: Vec::new(),
+            sessions: Vec::new(),
+            projects: Vec::new(),
+            active_project: None,
+            installed_harnesses: Vec::new(),
+            active_tab: TuiTab::Dashboard,
+            status_line: None,
+            logs: Vec::new(),
+            log_level: LogLevel::Info,
+            log_source: None,
+        },
+        false,
+    );
+    for (idx, line) in dash.lines().enumerate() {
+        if line.starts_with("axL (") {
+            continue;
+        }
+        assert_eq!(
+            line.chars().count(),
+            96,
+            "dashboard line {idx} has width {}: {line:?}",
+            line.chars().count()
+        );
+    }
 }

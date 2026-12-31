@@ -16,6 +16,7 @@ use swarm_runtime::SandboxMode;
 
 use crate::config::LoadedConfig;
 use crate::crypto::prompt_new_passphrase_tty;
+use crate::events::{next_source_filter, read_events, record_event, EventRecord, LogLevel};
 use crate::registry::{
     is_local_install, load_registry, save_registry, ProjectEntry, ProjectRegistry,
 };
@@ -156,6 +157,8 @@ pub struct TuiSnapshot {
     pub active_tab: TuiTab,
     pub status_line: Option<String>,
     pub logs: Vec<String>,
+    pub log_level: LogLevel,
+    pub log_source: Option<String>,
 }
 
 struct ManagedSupervisor {
@@ -279,7 +282,7 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
 fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
     // Row 1: Velocity graph (wide left) + Harness list (narrow right)
     let vel_series = velocity_series(&snap.blocks);
-    let vel_rows = render_braille_chart(&vel_series, LEFT_WIDE - 8, 4, ANSI_CYAN, c);
+    let vel_rows = render_braille_chart(&vel_series, LEFT_WIDE - 10, 4, ANSI_CYAN, c);
     let left_top_lines = vec![
         format!("100% │{}", vel_rows[0]),
         format!("     │{}", vel_rows[1]),
@@ -344,7 +347,7 @@ fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, 
     let pct = (done_tasks * 100).checked_div(total_tasks).unwrap_or(0);
 
     let mem_series = verification_series(&snap.blocks);
-    let mem_rows = render_braille_chart(&mem_series, LEFT_HALF - 8, 3, ANSI_PURPLE, c);
+    let mem_rows = render_braille_chart(&mem_series, LEFT_HALF - 10, 3, ANSI_PURPLE, c);
     let left_mid_lines = vec![
         format!(
             "100% │{} ",
@@ -388,7 +391,7 @@ fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, 
 
     // Row 3: Stream Activity (left half) + Projects & Sessions (right half)
     let stream_series = stream_activity_series(&snap.blocks, &snap.sessions);
-    let st_rows = render_braille_chart(&stream_series, LEFT_HALF - 8, 3, ANSI_AMBER, c);
+    let st_rows = render_braille_chart(&stream_series, LEFT_HALF - 10, 3, ANSI_AMBER, c);
     let left_bot_lines = vec![
         format!("  Hi │{}", st_rows[0]),
         format!("     │{}", st_rows[1]),
@@ -594,17 +597,15 @@ fn render_streams_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out:
 }
 
 fn render_logs_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
-    out.push_str(&format!(
-        "{}\n",
-        box_top(
-            " Daemon & Activity Logs ([5:Logs], [r] refresh) ",
-            TOTAL_WIDTH,
-            c
-        )
-    ));
+    let src_label = snap.log_source.as_deref().unwrap_or("all");
+    let title = format!(
+        " Logs [level:{} src:{src_label}] (l:level s:src r:ref) ",
+        snap.log_level.label()
+    );
+    out.push_str(&format!("{}\n", box_top(&title, TOTAL_WIDTH, c)));
     let summary = format!(
-        "Project: {}  |  Initialized: {}  |  Daemon: {}  |  Phase: {}  |  Height: {}",
-        truncate(&snap.project_name, 16),
+        "Proj:{} | Init:{} | Daemon:{} | Stage:{} | H:{}",
+        truncate(&snap.project_name, 14),
         if snap.is_initialized { "yes" } else { "no" },
         if snap.daemon_running {
             "ONLINE"
@@ -628,7 +629,7 @@ fn render_logs_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &m
             box_line(
                 &c(
                     ANSI_MUTED,
-                    "[no log entries yet — press [i], [u], or submit intent.md to see live output]"
+                    "[no events match current filter — press l/s to adjust or run any axL command]"
                 ),
                 TOTAL_WIDTH,
                 c
@@ -640,7 +641,7 @@ fn render_logs_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &m
                 ANSI_RED
             } else if entry.contains("[WARN]") || entry.contains("WARN") {
                 ANSI_AMBER
-            } else if entry.contains("[OK]") {
+            } else if entry.contains("[OK]") || entry.contains("(ok)") {
                 ANSI_GREEN
             } else {
                 ANSI_MUTED
@@ -724,6 +725,29 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
         "{}\n",
         box_line(&truncate(&summary, TOTAL_WIDTH - 4), TOTAL_WIDTH, c)
     ));
+    let gate_activity = if let Some(last) = snap.logs.iter().rev().find(|l| l.contains("(start)")) {
+        c(
+            ANSI_AMBER,
+            &truncate(&format!("RUNNING: {last}"), TOTAL_WIDTH - 4),
+        )
+    } else if snap.daemon_running {
+        c(
+            ANSI_MUTED,
+            &truncate(
+                &format!(
+                    "IDLE (waiting for user) — next: {}",
+                    recommend_next_step(snap.phase).suggested_command
+                ),
+                TOTAL_WIDTH - 4,
+            ),
+        )
+    } else {
+        c(
+            ANSI_MUTED,
+            "OFFLINE — press [u] to start ledgerd + verus-oracle",
+        )
+    };
+    out.push_str(&format!("{}\n", box_line(&gate_activity, TOTAL_WIDTH, c)));
     out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
 
     // Bottom box: DAG Task Graph & Live Progress
@@ -796,10 +820,50 @@ pub fn run_tui<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
 ) -> Result<(), CliError> {
-    run_tui_with_key_mode(axl_home, cfg, once, plain, false, reader, out)
+    run_tui_with_filters(
+        axl_home,
+        cfg,
+        once,
+        plain,
+        false,
+        LogLevel::Info,
+        None,
+        reader,
+        out,
+    )
+}
+
+/// Runs `axL tui` with explicit plaintext-key opt-in and initial `[5:Logs]` filters.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_tui_with_filters<R: BufRead, W: Write>(
+    axl_home: &Path,
+    cfg: Option<&LoadedConfig>,
+    once: bool,
+    plain: bool,
+    allow_plaintext_key: bool,
+    log_level: LogLevel,
+    log_source: Option<String>,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<(), CliError> {
+    let mut prompt = |label: &str| prompt_new_passphrase_tty(label);
+    run_tui_with_all_hooks(
+        axl_home,
+        cfg,
+        once,
+        plain,
+        allow_plaintext_key,
+        log_level,
+        log_source,
+        None,
+        &mut prompt,
+        reader,
+        out,
+    )
 }
 
 /// Runs `axL tui` with explicit plaintext-key opt-in forwarding for Gate 1 drag/paste intake.
+#[cfg(test)]
 pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
     axl_home: &Path,
     cfg: Option<&LoadedConfig>,
@@ -809,15 +873,14 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
 ) -> Result<(), CliError> {
-    let mut prompt = |label: &str| prompt_new_passphrase_tty(label);
-    run_tui_with_hooks(
+    run_tui_with_filters(
         axl_home,
         cfg,
         once,
         plain,
         allow_plaintext_key,
+        LogLevel::Info,
         None,
-        &mut prompt,
         reader,
         out,
     )
@@ -825,6 +888,7 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
 
 /// Internal TUI runner with injectable keys directory and passphrase prompter for unit tests.
 // Test-injection entry point keeping `run_tui` signature clean and stable.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
     axl_home: &Path,
@@ -832,6 +896,36 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
     once: bool,
     plain: bool,
     allow_plaintext_key: bool,
+    keys_dir_override: Option<&Path>,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<(), CliError> {
+    run_tui_with_all_hooks(
+        axl_home,
+        cfg,
+        once,
+        plain,
+        allow_plaintext_key,
+        LogLevel::Info,
+        None,
+        keys_dir_override,
+        prompt_fn,
+        reader,
+        out,
+    )
+}
+
+// Unified internal loop with injected filter defaults and test hooks.
+#[allow(clippy::too_many_arguments)]
+fn run_tui_with_all_hooks<R: BufRead, W: Write>(
+    axl_home: &Path,
+    cfg: Option<&LoadedConfig>,
+    once: bool,
+    plain: bool,
+    allow_plaintext_key: bool,
+    mut log_level: LogLevel,
+    mut log_source: Option<String>,
     keys_dir_override: Option<&Path>,
     prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
     reader: &mut R,
@@ -855,12 +949,54 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
     let mut managed: Option<ManagedSupervisor> = None;
     let mut dynamic_cfg: Option<LoadedConfig> = cfg.cloned();
     let log_buf = LogBufferWriter::new();
-    log_buf.push_event("INFO", "axL GUI started (press 5 for Logs)");
+    let mut registry_init = load_registry(axl_home).ok();
+    let init_proj = registry_init
+        .take()
+        .and_then(|r| r.active_project().map(|p| p.name.clone()));
+    record_event(
+        axl_home,
+        &EventRecord::now(
+            LogLevel::Info,
+            "tui",
+            init_proj,
+            "gui",
+            "start",
+            "axL GUI started",
+        ),
+    );
+    log_buf.push_event("INFO", "axL GUI started (press 5 for Logs, 6 for Gates)");
 
     loop {
         let mut registry = load_registry(axl_home)?;
         let sessions = load_sessions(axl_home)?.sessions;
         let effective_cfg = dynamic_cfg.as_ref().or(cfg);
+        let mut combined_logs: Vec<String> =
+            read_events(axl_home, log_level, log_source.as_deref(), None, 32)
+                .into_iter()
+                .map(|ev| ev.format_line())
+                .collect();
+        for line in log_buf.snapshot() {
+            if log_source.is_none()
+                || log_source.as_deref().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("daemon") || s.eq_ignore_ascii_case("tui")
+                })
+            {
+                let passes_level = match log_level {
+                    LogLevel::Debug => true,
+                    LogLevel::Info => !line.contains("[DEBUG]"),
+                    LogLevel::Warn => {
+                        line.contains("[WARN]")
+                            || line.contains("WARN")
+                            || line.contains("[ERR]")
+                            || line.contains("ERROR")
+                    }
+                    LogLevel::Error => line.contains("[ERR]") || line.contains("ERROR"),
+                };
+                if passes_level && !combined_logs.contains(&line) {
+                    combined_logs.push(line);
+                }
+            }
+        }
         let snap = build_snapshot(
             &registry,
             effective_cfg,
@@ -869,7 +1005,9 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             &installed_harnesses,
             active_tab,
             status_line.clone(),
-            log_buf.snapshot(),
+            combined_logs,
+            log_level,
+            log_source.clone(),
         );
         if color && !once {
             write!(out, "{ANSI_CLEAR}")?;
@@ -894,6 +1032,39 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             "4" => active_tab = TuiTab::Streams,
             "5" | "logs" => active_tab = TuiTab::Logs,
             "6" | "gates" | "dag" => active_tab = TuiTab::Gates,
+            "l" => {
+                log_level = log_level.next();
+                status_line = Some(format!("Log level filter: {}", log_level.label()));
+            }
+            "s" => {
+                log_source = next_source_filter(log_source.as_deref()).map(ToOwned::to_owned);
+                status_line = Some(format!(
+                    "Log source filter: {}",
+                    log_source.as_deref().unwrap_or("all")
+                ));
+            }
+            other if other.starts_with("level ") => {
+                let raw = other.trim_start_matches("level ").trim();
+                if let Some(parsed) = LogLevel::parse_label(raw) {
+                    log_level = parsed;
+                    status_line = Some(format!("Log level filter: {}", log_level.label()));
+                } else {
+                    status_line =
+                        Some("Invalid level. Use: debug, info, warn, or error.".to_string());
+                }
+            }
+            other if other.starts_with("source ") => {
+                let raw = other.trim_start_matches("source ").trim();
+                log_source = if raw.is_empty() || raw.eq_ignore_ascii_case("all") {
+                    None
+                } else {
+                    Some(raw.to_ascii_lowercase())
+                };
+                status_line = Some(format!(
+                    "Log source filter: {}",
+                    log_source.as_deref().unwrap_or("all")
+                ));
+            }
             "p" | "projects" => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let switched = prompt_for_project(&mut registry, &cwd, axl_home, reader, out)?;
@@ -1126,6 +1297,8 @@ fn build_snapshot(
     active_tab: TuiTab,
     status_line: Option<String>,
     logs: Vec<String>,
+    log_level: LogLevel,
+    log_source: Option<String>,
 ) -> TuiSnapshot {
     let active = registry.active_project();
     let (project_index, project_total) = registry.active_position().unwrap_or((1, 1));
@@ -1185,6 +1358,8 @@ fn build_snapshot(
         active_tab,
         status_line,
         logs,
+        log_level,
+        log_source,
     }
 }
 
