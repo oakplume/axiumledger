@@ -2,11 +2,12 @@
 //! braille dot-matrix telemetry graphs, blue active-row highlights, workspace tabs, and built-in
 //! `init`, `up`, `stop`, project switching, harness/model selection, and Gate 1–5 controls.
 
-use std::io::{self, BufRead, Write};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ledger_core::{TaskState, TaskStatus, WorkflowPhase};
 use ledger_proto::{Block, Tx};
@@ -53,6 +54,7 @@ pub enum TuiTab {
     Projects,
     Harnesses,
     Streams,
+    Logs,
 }
 
 impl TuiTab {
@@ -62,7 +64,70 @@ impl TuiTab {
             Self::Projects => 2,
             Self::Harnesses => 3,
             Self::Streams => 4,
+            Self::Logs => 5,
         }
+    }
+}
+
+/// Thread-safe ring buffer writer used to capture `supervisor::run_up` and GUI events for `[5:Logs]`.
+#[derive(Debug, Clone, Default)]
+struct LogBufferWriter {
+    lines: Arc<Mutex<Vec<String>>>,
+    partial: String,
+}
+
+impl LogBufferWriter {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push_event(&self, level: &str, msg: &str) {
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() % 86_400)
+            .unwrap_or(0);
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        self.push_line(format!("[{h:02}:{m:02}:{s:02}] [{level}] {msg}"));
+    }
+
+    fn push_line(&self, line: String) {
+        if let Ok(mut guard) = self.lines.lock() {
+            guard.push(line);
+            if guard.len() > 200 {
+                let overflow = guard.len() - 200;
+                guard.drain(0..overflow);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> Vec<String> {
+        self.lines.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+}
+
+impl Write for LogBufferWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        self.partial.push_str(&text);
+        while let Some(pos) = self.partial.find('\n') {
+            let line = self.partial[..pos].trim_end_matches('\r').to_string();
+            self.partial.drain(..=pos);
+            if !line.trim().is_empty() {
+                self.push_line(line);
+            }
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.partial.trim().is_empty() {
+            let line = self.partial.trim_end_matches('\r').to_string();
+            self.partial.clear();
+            self.push_line(line);
+        }
+        Ok(())
     }
 }
 
@@ -88,6 +153,7 @@ pub struct TuiSnapshot {
     pub installed_harnesses: Vec<String>,
     pub active_tab: TuiTab,
     pub status_line: Option<String>,
+    pub logs: Vec<String>,
 }
 
 struct ManagedSupervisor {
@@ -116,13 +182,19 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
     let rec = recommend_next_step(snap.phase);
 
     // Top bar (styled like the cyan bar in `btm`).
-    let tab_labels = [(1, "Dash"), (2, "Projects"), (3, "Harness"), (4, "Streams")];
+    let tab_labels = [
+        (1, "Dash"),
+        (2, "Proj"),
+        (3, "Harness"),
+        (4, "Streams"),
+        (5, "Logs"),
+    ];
     let mut tabs = String::new();
     for (idx, name) in tab_labels {
         if snap.active_tab.index() == idx {
             tabs.push_str(&format!("[{idx}:{name}] "));
         } else {
-            tabs.push_str(&format!(" {idx}:{name}  "));
+            tabs.push_str(&format!("{idx}:{name} "));
         }
     }
     let state_badge = if !snap.is_initialized {
@@ -133,11 +205,10 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         "OFFLINE"
     };
     let bar_text = format!(
-        " {tabs}| {} [{}/{}] | {state_badge} | {} | H:{} ",
-        truncate(&snap.project_name, 16),
+        " {tabs}| {} [{}/{}] | {state_badge} | H:{} ",
+        truncate(&snap.project_name, 14),
         snap.project_index,
         snap.project_total,
-        snap.install_label,
         snap.height,
     );
     out.push_str(&format!(
@@ -150,6 +221,7 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         TuiTab::Projects => render_projects_tab(snap, &c, &mut out),
         TuiTab::Harnesses => render_harnesses_tab(snap, &c, &mut out),
         TuiTab::Streams => render_streams_tab(snap, &c, &mut out),
+        TuiTab::Logs => render_logs_tab(snap, &c, &mut out),
     }
 
     // Bottom command / action dock (everything accessible inside the GUI).
@@ -166,22 +238,30 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
     if let Some(msg) = &snap.status_line {
         out.push_str(&format!(
             "{}\n",
-            box_line(&c(ANSI_AMBER, &format!("* {msg}")), TOTAL_WIDTH, &c)
+            box_line(
+                &c(ANSI_AMBER, &truncate(&format!("* {msg}"), TOTAL_WIDTH - 4)),
+                TOTAL_WIDTH,
+                &c
+            )
         ));
     } else {
         out.push_str(&format!(
             "{}\n",
-            box_line(&format!("* Next: {}", rec.prompt), TOTAL_WIDTH, &c)
+            box_line(
+                &truncate(&format!("* Next: {}", rec.prompt), TOTAL_WIDTH - 4),
+                TOTAL_WIDTH,
+                &c
+            )
         ));
     }
     let controls = if snap.is_initialized {
         if snap.daemon_running {
-            "[i] Init  [x] Stop  [p] Projects  [h] Harness/Model  [a] Next  [w] Sessions  [r] Refresh  [q] Quit"
+            "[i] Init [x] Stop [p] Proj [h] Model [a] Next [w] Sess [1-5] Tabs [r] Ref [q] Quit"
         } else {
-            "[i] Init  [u] Up    [p] Projects  [h] Harness/Model  [a] Next  [w] Sessions  [r] Refresh  [q] Quit"
+            "[i] Init [u] Up   [p] Proj [h] Model [a] Next [w] Sess [1-5] Tabs [r] Ref [q] Quit"
         }
     } else {
-        "[i] INIT PROJECT   [p] Projects   [h] Harness/Model   [1-4] Tabs   [?] Help   [q] Quit"
+        "[i] INIT PROJECT  [p] Proj  [h] Model  [1-5] Tabs  [?] Help  [q] Quit"
     };
     out.push_str(&format!(
         "{}\n",
@@ -201,7 +281,7 @@ fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, 
         format!("     │{}", vel_rows[1]),
         format!("  0% │{}", vel_rows[2]),
         format!("     │{}", vel_rows[3]),
-        format!("      0s{}Now", " ".repeat((LEFT_WIDE - 15).max(1))),
+        format!("      0s{}Now", " ".repeat((LEFT_WIDE - 20).max(1))),
     ];
 
     let mut right_top_lines = Vec::new();
@@ -504,6 +584,71 @@ fn render_streams_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out:
     out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
 }
 
+fn render_logs_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
+    out.push_str(&format!(
+        "{}\n",
+        box_top(
+            " Daemon & Activity Logs ([5:Logs], [r] refresh) ",
+            TOTAL_WIDTH,
+            c
+        )
+    ));
+    let summary = format!(
+        "Project: {}  |  Initialized: {}  |  Daemon: {}  |  Phase: {}  |  Height: {}",
+        truncate(&snap.project_name, 16),
+        if snap.is_initialized { "yes" } else { "no" },
+        if snap.daemon_running {
+            "ONLINE"
+        } else {
+            "OFFLINE"
+        },
+        recommend_next_step(snap.phase).stage_label,
+        snap.height,
+    );
+    out.push_str(&format!(
+        "{}\n",
+        box_line(
+            &c(ANSI_CYAN, &truncate(&summary, TOTAL_WIDTH - 4)),
+            TOTAL_WIDTH,
+            c
+        )
+    ));
+    if snap.logs.is_empty() {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(
+                &c(
+                    ANSI_MUTED,
+                    "[no log entries yet — press [i], [u], or submit intent.md to see live output]"
+                ),
+                TOTAL_WIDTH,
+                c
+            )
+        ));
+    } else {
+        for entry in snap.logs.iter().rev().take(16).rev() {
+            let color_code = if entry.contains("[ERR]") || entry.contains("ERROR") {
+                ANSI_RED
+            } else if entry.contains("[WARN]") || entry.contains("WARN") {
+                ANSI_AMBER
+            } else if entry.contains("[OK]") {
+                ANSI_GREEN
+            } else {
+                ANSI_MUTED
+            };
+            out.push_str(&format!(
+                "{}\n",
+                box_line(
+                    &c(color_code, &truncate(entry, TOTAL_WIDTH - 4)),
+                    TOTAL_WIDTH,
+                    c
+                )
+            ));
+        }
+    }
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+}
+
 /// Runs `axL tui` (single snapshot with `--once`, or interactive command loop otherwise).
 pub fn run_tui<R: BufRead, W: Write>(
     axl_home: &Path,
@@ -571,6 +716,8 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
     let mut status_line: Option<String> = None;
     let mut managed: Option<ManagedSupervisor> = None;
     let mut dynamic_cfg: Option<LoadedConfig> = cfg.cloned();
+    let log_buf = LogBufferWriter::new();
+    log_buf.push_event("INFO", "axL GUI started (press 5 for Logs)");
 
     loop {
         let mut registry = load_registry(axl_home)?;
@@ -584,6 +731,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             &installed_harnesses,
             active_tab,
             status_line.clone(),
+            log_buf.snapshot(),
         );
         if color && !once {
             write!(out, "{ANSI_CLEAR}")?;
@@ -606,11 +754,14 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             "2" => active_tab = TuiTab::Projects,
             "3" => active_tab = TuiTab::Harnesses,
             "4" => active_tab = TuiTab::Streams,
+            "5" | "logs" => active_tab = TuiTab::Logs,
             "p" | "projects" => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 let switched = prompt_for_project(&mut registry, &cwd, axl_home, reader, out)?;
                 dynamic_cfg = discover_project_config(&switched)?;
-                status_line = Some(format!("Switched project to '{}'", switched.name));
+                let msg = format!("Switched project to '{}'", switched.name);
+                log_buf.push_event("INFO", &msg);
+                status_line = Some(msg);
                 writeln!(out, "{}", crate::registry::format_projects_table(&registry))?;
             }
             "h" | "harness" | "model" => {
@@ -622,11 +773,13 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                         reader,
                         out,
                     )?;
-                    status_line = Some(format!(
+                    let msg = format!(
                         "Harness: {} | Model: {}",
                         updated.agent_preset.as_deref().unwrap_or("unset"),
                         updated.model.as_deref().unwrap_or("unset")
-                    ));
+                    );
+                    log_buf.push_event("INFO", &msg);
+                    status_line = Some(msg);
                 } else {
                     status_line =
                         Some("No active project. Press [p] to add/select one.".to_string());
@@ -639,15 +792,19 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                             active.config_path = Some(loaded.config_path.clone());
                             registry.upsert(active.clone(), true);
                             save_registry(axl_home, &registry)?;
-                            status_line = Some(format!(
+                            let msg = format!(
                                 "Initialized '{}' at {}",
                                 active.name,
                                 loaded.config_path.display()
-                            ));
+                            );
+                            log_buf.push_event("OK", &msg);
+                            status_line = Some(msg);
                             dynamic_cfg = Some(loaded);
                         }
                         Err(err) => {
-                            status_line = Some(format!("Init failed: {err}"));
+                            let msg = format!("Init failed: {err}");
+                            log_buf.push_event("ERR", &msg);
+                            status_line = Some(msg);
                         }
                     }
                 } else {
@@ -660,6 +817,8 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                 } else if let Some(loaded) = effective_cfg.cloned() {
                     let stop = Arc::new(AtomicBool::new(false));
                     let stop_clone = Arc::clone(&stop);
+                    let mut thread_log = log_buf.clone();
+                    thread_log.push_event("INFO", "Starting ledgerd + verus-oracle supervisor...");
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("axL"));
                     let handle = thread::spawn(move || {
                         let opts = UpOptions {
@@ -692,12 +851,16 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                             assistant_cmd: None,
                             assistant_args: Vec::new(),
                         };
-                        let mut sink = io::sink();
-                        let _ = run_up(&exe, &loaded, &opts, &stop_clone, &mut sink);
+                        if let Err(err) = run_up(&exe, &loaded, &opts, &stop_clone, &mut thread_log)
+                        {
+                            thread_log.push_event("ERR", &format!("supervisor exited: {err}"));
+                        } else {
+                            thread_log.push_event("INFO", "supervisor stopped cleanly");
+                        }
                     });
                     managed = Some(ManagedSupervisor { stop, handle });
                     status_line = Some(
-                        "Started background ledgerd + verus-oracle (press [x] to stop)."
+                        "Started ledgerd + verus-oracle (press [5] for Logs, [x] to stop)."
                             .to_string(),
                     );
                 } else {
@@ -708,6 +871,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
             "x" | "stop" => {
                 if let Some(sup) = managed.take() {
                     sup.stop_and_join();
+                    log_buf.push_event("WARN", "Stopped GUI-managed daemons");
                     status_line = Some("Stopped GUI-managed daemons.".to_string());
                 } else {
                     status_line = Some("No GUI-managed daemons running.".to_string());
@@ -738,6 +902,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                             effective_cfg,
                             maybe_path.to_path_buf(),
                             allow_plaintext_key,
+                            &log_buf,
                             out,
                         )?;
                     } else {
@@ -759,7 +924,7 @@ pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
                 } else {
                     writeln!(
                         out,
-                        "Unknown TUI action '{other}'. Use i, u, x, p, h, a, w, r, 1-4, ?, or q."
+                        "Unknown TUI action '{other}'. Use i, u, x, p, h, a, w, r, 1-5, ?, or q."
                     )?;
                 }
             }
@@ -777,6 +942,7 @@ fn submit_intent_in_tui<W: Write>(
     cfg: Option<&LoadedConfig>,
     file: PathBuf,
     allow_plaintext_key: bool,
+    log_buf: &LogBufferWriter,
     out: &mut W,
 ) -> Result<(), CliError> {
     let stop = AtomicBool::new(false);
@@ -796,12 +962,22 @@ fn submit_intent_in_tui<W: Write>(
         out,
     );
     match result {
-        Ok(()) => writeln!(out, "Submitted Gate 1 intent from {}", file.display())?,
-        Err(err) => writeln!(out, "Failed to submit intent '{}': {err}", file.display())?,
+        Ok(()) => {
+            let msg = format!("Submitted Gate 1 intent from {}", file.display());
+            log_buf.push_event("OK", &msg);
+            writeln!(out, "{msg}")?;
+        }
+        Err(err) => {
+            let msg = format!("Failed to submit intent '{}': {err}", file.display());
+            log_buf.push_event("ERR", &msg);
+            writeln!(out, "{msg}")?;
+        }
     }
     Ok(())
 }
 
+// Snapshot assembler collects registry, live ledger, harness, tab, and log state.
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot(
     registry: &ProjectRegistry,
     cfg: Option<&LoadedConfig>,
@@ -810,6 +986,7 @@ fn build_snapshot(
     installed_harnesses: &[String],
     active_tab: TuiTab,
     status_line: Option<String>,
+    logs: Vec<String>,
 ) -> TuiSnapshot {
     let active = registry.active_project();
     let (project_index, project_total) = registry.active_position().unwrap_or((1, 1));
@@ -868,6 +1045,7 @@ fn build_snapshot(
         installed_harnesses: installed_harnesses.to_vec(),
         active_tab,
         status_line,
+        logs,
     }
 }
 
@@ -939,7 +1117,7 @@ fn render_braille_chart(
     color_code: &str,
     c: &dyn Fn(&str, &str) -> String,
 ) -> Vec<String> {
-    const DOTS: [char; 9] = ['⠀', '⡀', '⣀', '⣄', '⣤', '⣦', '⣶', '⣷', '⣿'];
+    const DOTS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
     let mut lines = Vec::with_capacity(rows);
     for r in 0..rows {
         let row_from_bottom = rows - 1 - r;

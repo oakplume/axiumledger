@@ -3639,6 +3639,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
         installed_harnesses: vec!["codex".to_string(), "ollama".to_string()],
         active_tab: crate::tui::TuiTab::Dashboard,
         status_line: None,
+        logs: Vec::new(),
     };
     let plain_frame = render_tui_frame(&snap, false);
     assert!(plain_frame.contains("Velocity & Commits"));
@@ -3661,6 +3662,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
             crate::tui::TuiTab::Streams,
             "Live Ledger, Oracle & Agent Streams",
         ),
+        (crate::tui::TuiTab::Logs, "Daemon & Activity Logs"),
     ] {
         tab_snap.active_tab = tab;
         assert!(render_tui_frame(&tab_snap, true).contains(needle));
@@ -4119,6 +4121,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 installed_harnesses: Vec::new(),
                 active_tab: crate::tui::TuiTab::Streams,
                 status_line: None,
+                logs: Vec::new(),
             },
             true,
         );
@@ -4144,6 +4147,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 installed_harnesses: Vec::new(),
                 active_tab: crate::tui::TuiTab::Dashboard,
                 status_line: None,
+                logs: Vec::new(),
             },
             true,
         );
@@ -4185,6 +4189,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             installed_harnesses: Vec::new(),
             active_tab: crate::tui::TuiTab::Streams,
             status_line: Some("Ready".to_string()),
+            logs: Vec::new(),
         },
         false,
     );
@@ -4372,6 +4377,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             installed_harnesses: Vec::new(),
             active_tab: crate::tui::TuiTab::Streams,
             status_line: None,
+            logs: Vec::new(),
         },
         false,
     );
@@ -5358,7 +5364,7 @@ fn axl_tui_gui_init_up_stop_and_tabs_work() {
     let mut prompt = |_label: &str| Ok("gui-passphrase-123".to_string());
     // Uninitialized -> show INIT PROJECT, press [i] to init, press [2],[3],[4],[1],
     // press [u] to start supervisor, [u] again (already running), [x] to stop, [q] to quit.
-    let input = "i\n2\n3\n4\n1\nu\nu\nx\nq\n";
+    let input = "i\n2\n3\n4\n5\n1\nu\nu\nx\n5\nq\n";
     run_tui_with_hooks(
         &home,
         None,
@@ -5377,7 +5383,9 @@ fn axl_tui_gui_init_up_stop_and_tabs_work() {
     assert!(text.contains("Projects Registry"));
     assert!(text.contains("Supported Harnesses"));
     assert!(text.contains("Live Ledger, Oracle & Agent Streams"));
-    assert!(text.contains("Started background ledgerd + verus-oracle"));
+    assert!(text.contains("Daemon & Activity Logs"));
+    assert!(text.contains("axL GUI started"));
+    assert!(text.contains("Started ledgerd + verus-oracle"));
     assert!(text.contains("already running inside this GUI"));
     assert!(text.contains("Stopped GUI-managed daemons"));
     assert!(proj.join(".axiomledger").join("config.json").is_file());
