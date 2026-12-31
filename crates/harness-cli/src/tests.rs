@@ -3642,6 +3642,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
         logs: Vec::new(),
         log_level: crate::events::LogLevel::Info,
         log_source: None,
+        active_event: None,
     };
     let plain_frame = render_tui_frame(&snap, false);
     assert!(plain_frame.contains("Velocity & Commits"));
@@ -3676,7 +3677,7 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
     let mut tui_out = Vec::new();
     run_tui(&home, None, false, true, &mut tui_in, &mut tui_out).expect("tui loop");
     let tui_text = String::from_utf8(tui_out).expect("utf8");
-    assert!(tui_text.contains("Suggested:"));
+    assert!(tui_text.contains("Project not initialized yet"));
     assert!(tui_text.contains("Unknown TUI action 'bogus'"));
     assert!(tui_text.contains("Project not initialized yet"));
     assert!(tui_text.contains("No GUI-managed daemons running"));
@@ -4129,6 +4130,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 logs: Vec::new(),
                 log_level: crate::events::LogLevel::Info,
                 log_source: None,
+                active_event: None,
             },
             true,
         );
@@ -4157,6 +4159,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 logs: Vec::new(),
                 log_level: crate::events::LogLevel::Info,
                 log_source: None,
+                active_event: None,
             },
             true,
         );
@@ -4201,6 +4204,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             logs: Vec::new(),
             log_level: crate::events::LogLevel::Info,
             log_source: None,
+            active_event: None,
         },
         false,
     );
@@ -4391,6 +4395,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             logs: Vec::new(),
             log_level: crate::events::LogLevel::Info,
             log_source: None,
+            active_event: None,
         },
         false,
     );
@@ -5341,7 +5346,7 @@ fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
     assert!(live_text.contains("Suggested:"));
     assert!(live_text.contains("Unknown TUI action 'bogus'"));
     assert!(live_text.contains("Goal noted."));
-    assert!(live_text.contains("Submitted Gate 1 intent from"));
+    assert!(live_text.contains("Submitted Gate 1 intent"));
     assert!(live_text.contains("2. Review"));
 }
 
@@ -5553,6 +5558,7 @@ fn axl_tui_gates_tab_visualizes_pipeline_and_all_dag_statuses() {
         logs: Vec::new(),
         log_level: crate::events::LogLevel::Info,
         log_source: None,
+        active_event: None,
     };
 
     let frame = render_tui_frame(&snap, false);
@@ -5743,6 +5749,7 @@ fn axl_events_jsonl_stream_and_tui_filters_and_exact_width() {
             logs: Vec::new(),
             log_level: LogLevel::Info,
             log_source: None,
+            active_event: None,
         },
         false,
     );
@@ -5757,4 +5764,216 @@ fn axl_events_jsonl_stream_and_tui_filters_and_exact_width() {
             line.chars().count()
         );
     }
+
+    // find_active_event ignores tui gui startup events and clears once ok/fail arrives.
+    use crate::events::find_active_event;
+    let only_gui = vec![EventRecord::now(
+        LogLevel::Info,
+        "tui",
+        Some("app".to_string()),
+        "gui",
+        "start",
+        "axL GUI started",
+    )];
+    assert!(find_active_event(&only_gui).is_none());
+    let mut with_cli = only_gui;
+    with_cli.push(EventRecord::now(
+        LogLevel::Info,
+        "cli",
+        Some("app".to_string()),
+        "audit-blueprint",
+        "start",
+        "started",
+    ));
+    assert_eq!(
+        find_active_event(&with_cli).map(|e| e.action.as_str()),
+        Some("audit-blueprint")
+    );
+    with_cli.push(EventRecord::now(
+        LogLevel::Info,
+        "cli",
+        Some("app".to_string()),
+        "audit-blueprint",
+        "ok",
+        "done",
+    ));
+    assert!(find_active_event(&with_cli).is_none());
+}
+
+#[test]
+fn axl_tui_submits_all_gates_1_through_5b_and_artifacts() {
+    use crate::config::{init_workspace, InitOptions};
+    use crate::tui::{run_gate_prompt_in_tui, submit_artifact_for_phase_in_tui, LogBufferWriter};
+    use ledger_core::WorkflowPhase;
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-tui-all-gates");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("app");
+    let keys = tmp.path.join("keys");
+    let specs = proj.join("specs");
+    fs::create_dir_all(&specs).expect("mkdir specs");
+    fs::write(specs.join("spec.md"), "# Spec\n").expect("write spec");
+    fs::write(proj.join("intent.md"), "# Intent\n").expect("write intent");
+    fs::write(proj.join("audit.md"), "# Audit\nPASS\n").expect("write audit");
+    fs::write(proj.join("test_report.md"), "# Test Report\nPASS\n").expect("write report");
+    fs::write(proj.join("dag.json"), "[]\n").expect("write dag");
+
+    let propose_addr = format!("inproc://tui-gates-p-{}", std::process::id());
+    let tip_addr = format!("inproc://tui-gates-t-{}", std::process::id());
+    let loaded = init_workspace(&InitOptions {
+        root_dir: proj.clone(),
+        repo: proj.clone(),
+        keys_dir: Some(keys),
+        propose_addr: propose_addr.clone(),
+        tip_addr: tip_addr.clone(),
+        force: false,
+        human_passphrase: None,
+        auditor_passphrase: None,
+        unsafe_plaintext_keys: true,
+    })
+    .expect("init ws");
+
+    let _srv = ledgerd::SequencerServer::start(ledgerd::SequencerConfig {
+        ledger_path: loaded.ledger_path(),
+        meta_ledger_path: loaded.meta_ledger_path(),
+        blobs_dir: None,
+        human_root_pubkey: decode_hex_32("human", loaded.pubkey(KeyRole::Human)).expect("pk"),
+        propose_addr,
+        tip_addr,
+        max_clock_skew_ns: None,
+        http: None,
+    })
+    .expect("start srv");
+
+    let log_buf = LogBufferWriter::new();
+    let mut out = Vec::new();
+
+    // Gate 1 via interactive [a] prompt (uses relative default resolved under root).
+    let g1 = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::Uninitialized),
+        true,
+        &log_buf,
+        &mut Cursor::new(format!("{}\n", proj.join("intent.md").display())),
+        &mut out,
+    )
+    .expect("gate 1");
+    assert!(g1.contains("Submitted Gate 1"));
+
+    // Gate 2 via interactive [a] prompt (audit-blueprint).
+    let g2 = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingBlueprintAudit),
+        true,
+        &log_buf,
+        &mut Cursor::new("\n\n"),
+        &mut out,
+    )
+    .expect("gate 2");
+    assert!(g2.contains("Completed audit-blueprint") || g2.contains("Failed audit-blueprint"));
+
+    // Gate 3 via interactive [a] prompt (confirm-blueprint).
+    let g3 = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingBlueprintConfirm),
+        true,
+        &log_buf,
+        &mut Cursor::new("\n"),
+        &mut out,
+    )
+    .expect("gate 3");
+    assert!(g3.contains("confirm-blueprint"));
+
+    // Gate 4 via interactive [a] prompt (confirm-dag).
+    let g4 = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingDagConfirm),
+        true,
+        &log_buf,
+        &mut Cursor::new("\n"),
+        &mut out,
+    )
+    .expect("gate 4");
+    assert!(g4.contains("confirm-dag"));
+
+    // Gate 5a via interactive [a] prompt (verify-work).
+    let g5a = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingExternalVerification),
+        true,
+        &log_buf,
+        &mut Cursor::new("\n\n"),
+        &mut out,
+    )
+    .expect("gate 5a");
+    assert!(g5a.contains("verify-work"));
+
+    // Gate 5b via interactive [a] prompt (seal).
+    let g5b = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingSeal),
+        true,
+        &log_buf,
+        &mut Cursor::new(""),
+        &mut out,
+    )
+    .expect("gate 5b");
+    assert!(g5b.contains("seal"));
+
+    // Default/Sealed branch prints Suggested hint.
+    let sealed = run_gate_prompt_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::Sealed),
+        true,
+        &log_buf,
+        &mut Cursor::new(""),
+        &mut out,
+    )
+    .expect("sealed hint");
+    assert!(sealed.contains("Suggested:"));
+
+    // Direct drag/paste artifact dispatch for Gate 2, Gate 4, and fallback phase.
+    let a2 = submit_artifact_for_phase_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingBlueprintAudit),
+        proj.join("audit.md"),
+        true,
+        &log_buf,
+        &mut out,
+    )
+    .expect("artifact gate 2");
+    assert!(a2.contains("audit-blueprint"));
+
+    let a4 = submit_artifact_for_phase_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::AwaitingDagConfirm),
+        proj.join("dag.json"),
+        true,
+        &log_buf,
+        &mut out,
+    )
+    .expect("artifact gate 4");
+    assert!(a4.contains("confirm-dag"));
+
+    let af = submit_artifact_for_phase_in_tui(
+        &home,
+        &loaded,
+        Some(WorkflowPhase::Sealed),
+        proj.join("audit.md"),
+        true,
+        &log_buf,
+        &mut out,
+    )
+    .expect("artifact fallback");
+    assert!(af.contains("Selected"));
 }

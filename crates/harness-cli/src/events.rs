@@ -210,6 +210,24 @@ pub fn format_events_output(events: &[EventRecord]) -> String {
     out
 }
 
+/// Returns the most recent non-GUI action whose latest status is still `"start"` (no matching
+/// `"ok"` or `"fail"` yet). Ignores `source == "tui"` `gui` lifecycle events so an open TUI
+/// window never falsely reports itself as a running gate command.
+pub fn find_active_event(events: &[EventRecord]) -> Option<&EventRecord> {
+    let mut latest: std::collections::BTreeMap<(&str, Option<&str>, &str), &EventRecord> =
+        std::collections::BTreeMap::new();
+    for ev in events {
+        if ev.source.eq_ignore_ascii_case("tui") && ev.action == "gui" {
+            continue;
+        }
+        latest.insert((&ev.source, ev.project.as_deref(), &ev.action), ev);
+    }
+    latest
+        .into_values()
+        .filter(|ev| ev.status.eq_ignore_ascii_case("start"))
+        .max_by_key(|ev| ev.ts_unix_secs)
+}
+
 /// Cycles the TUI source filter (`all -> cli -> tui -> agent -> daemon -> oracle -> all`).
 pub fn next_source_filter(current: Option<&str>) -> Option<&'static str> {
     match current.map(|s| s.to_ascii_lowercase()).as_deref() {

@@ -16,7 +16,9 @@ use swarm_runtime::SandboxMode;
 
 use crate::config::LoadedConfig;
 use crate::crypto::prompt_new_passphrase_tty;
-use crate::events::{next_source_filter, read_events, record_event, EventRecord, LogLevel};
+use crate::events::{
+    find_active_event, next_source_filter, read_events, record_event, EventRecord, LogLevel,
+};
 use crate::registry::{
     is_local_install, load_registry, save_registry, ProjectEntry, ProjectRegistry,
 };
@@ -74,13 +76,13 @@ impl TuiTab {
 
 /// Thread-safe ring buffer writer used to capture `supervisor::run_up` and GUI events for `[5:Logs]`.
 #[derive(Debug, Clone, Default)]
-struct LogBufferWriter {
+pub(crate) struct LogBufferWriter {
     lines: Arc<Mutex<Vec<String>>>,
     partial: String,
 }
 
 impl LogBufferWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
@@ -159,6 +161,7 @@ pub struct TuiSnapshot {
     pub logs: Vec<String>,
     pub log_level: LogLevel,
     pub log_source: Option<String>,
+    pub active_event: Option<String>,
 }
 
 struct ManagedSupervisor {
@@ -252,13 +255,16 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
             )
         ));
     } else {
+        let next_line = if !snap.is_initialized {
+            "* Next: press [i] to initialize .axiomledger/".to_string()
+        } else if let Some(active) = &snap.active_event {
+            format!("* RUNNING: {active}")
+        } else {
+            format!("* Next: {}", rec.suggested_command)
+        };
         out.push_str(&format!(
             "{}\n",
-            box_line(
-                &truncate(&format!("* Next: {}", rec.prompt), TOTAL_WIDTH - 4),
-                TOTAL_WIDTH,
-                &c
-            )
+            box_line(&truncate(&next_line, TOTAL_WIDTH - 4), TOTAL_WIDTH, &c)
         ));
     }
     let controls = if snap.is_initialized {
@@ -725,17 +731,17 @@ fn render_gates_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &
         "{}\n",
         box_line(&truncate(&summary, TOTAL_WIDTH - 4), TOTAL_WIDTH, c)
     ));
-    let gate_activity = if let Some(last) = snap.logs.iter().rev().find(|l| l.contains("(start)")) {
+    let gate_activity = if let Some(active) = &snap.active_event {
         c(
             ANSI_AMBER,
-            &truncate(&format!("RUNNING: {last}"), TOTAL_WIDTH - 4),
+            &truncate(&format!("RUNNING: {active}"), TOTAL_WIDTH - 4),
         )
     } else if snap.daemon_running {
         c(
             ANSI_MUTED,
             &truncate(
                 &format!(
-                    "IDLE (waiting for user) — next: {}",
+                    "IDLE (waiting for input) — run: {}",
                     recommend_next_step(snap.phase).suggested_command
                 ),
                 TOTAL_WIDTH - 4,
@@ -970,6 +976,8 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
         let mut registry = load_registry(axl_home)?;
         let sessions = load_sessions(axl_home)?.sessions;
         let effective_cfg = dynamic_cfg.as_ref().or(cfg);
+        let raw_events = read_events(axl_home, LogLevel::Debug, None, None, 64);
+        let active_event = find_active_event(&raw_events).map(EventRecord::format_line);
         let mut combined_logs: Vec<String> =
             read_events(axl_home, log_level, log_source.as_deref(), None, 32)
                 .into_iter()
@@ -1008,6 +1016,7 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
             combined_logs,
             log_level,
             log_source.clone(),
+            active_event,
         );
         if color && !once {
             write!(out, "{ANSI_CLEAR}")?;
@@ -1192,8 +1201,20 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
                 writeln!(out, "{}", format_sessions_table(&sreg))?;
             }
             "a" | "next" => {
-                let rec = recommend_next_step(snap.phase);
-                writeln!(out, "Suggested: {}", rec.suggested_command)?;
+                if let Some(loaded) = effective_cfg {
+                    status_line = Some(run_gate_prompt_in_tui(
+                        axl_home,
+                        loaded,
+                        snap.phase,
+                        allow_plaintext_key,
+                        &log_buf,
+                        reader,
+                        out,
+                    )?);
+                } else {
+                    status_line =
+                        Some("Project not initialized yet. Press [i] to init first.".to_string());
+                }
             }
             _ if cmd.starts_with('?') || cmd.starts_with("ask ") => {
                 writeln!(
@@ -1206,15 +1227,16 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
                 let normalized = normalize_dragged_path(other);
                 let maybe_path = Path::new(&normalized);
                 if maybe_path.is_file() {
-                    if snap.phase == Some(WorkflowPhase::Uninitialized) && effective_cfg.is_some() {
-                        submit_intent_in_tui(
+                    if let Some(loaded) = effective_cfg {
+                        status_line = Some(submit_artifact_for_phase_in_tui(
                             axl_home,
-                            effective_cfg,
+                            loaded,
+                            snap.phase,
                             maybe_path.to_path_buf(),
                             allow_plaintext_key,
                             &log_buf,
                             out,
-                        )?;
+                        )?);
                     } else {
                         writeln!(out, "Selected artifact: {normalized}")?;
                         writeln!(
@@ -1247,43 +1269,242 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn submit_intent_in_tui<W: Write>(
+pub(crate) fn run_gate_prompt_in_tui<R: BufRead, W: Write>(
     axl_home: &Path,
-    cfg: Option<&LoadedConfig>,
+    cfg: &LoadedConfig,
+    phase: Option<WorkflowPhase>,
+    allow_plaintext_key: bool,
+    log_buf: &LogBufferWriter,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<String, CliError> {
+    let read_opt =
+        |prompt: &str, default: &str, r: &mut R, w: &mut W| -> Result<String, CliError> {
+            write!(w, "{prompt} [{default}]: ")?;
+            w.flush()?;
+            let mut buf = String::new();
+            r.read_line(&mut buf)?;
+            let val = normalize_dragged_path(&buf);
+            Ok(if val.is_empty() {
+                default.to_string()
+            } else {
+                val
+            })
+        };
+
+    match phase {
+        Some(WorkflowPhase::Uninitialized) => {
+            let file = read_opt("Intent file", "intent.md", reader, out)?;
+            submit_artifact_for_phase_in_tui(
+                axl_home,
+                cfg,
+                phase,
+                PathBuf::from(file),
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
+        }
+        Some(WorkflowPhase::AwaitingBlueprintAudit | WorkflowPhase::AwaitingBlueprintRevision) => {
+            let report = read_opt("Audit report file", "audit.md", reader, out)?;
+            let specs = read_opt("Specs directory", "specs", reader, out)?;
+            run_tui_cmd(
+                axl_home,
+                cfg,
+                "audit-blueprint",
+                Command::AuditBlueprint {
+                    report: resolve_under_root(cfg, &report),
+                    specs: resolve_under_root(cfg, &specs),
+                    repo_root: None,
+                    key: None,
+                    propose_addr: None,
+                },
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
+        }
+        Some(WorkflowPhase::AwaitingBlueprintConfirm) => {
+            let specs = read_opt("Specs directory", "specs", reader, out)?;
+            run_tui_cmd(
+                axl_home,
+                cfg,
+                "confirm-blueprint",
+                Command::ConfirmBlueprint {
+                    specs: resolve_under_root(cfg, &specs),
+                    repo_root: None,
+                    key: None,
+                    propose_addr: None,
+                },
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
+        }
+        Some(WorkflowPhase::AwaitingDagConfirm) => {
+            let dag = read_opt("DAG JSON file", "dag.json", reader, out)?;
+            run_tui_cmd(
+                axl_home,
+                cfg,
+                "confirm-dag",
+                Command::ConfirmDag {
+                    dag: resolve_under_root(cfg, &dag),
+                    key: None,
+                    propose_addr: None,
+                },
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
+        }
+        Some(WorkflowPhase::AwaitingExternalVerification) => {
+            let report = read_opt("Verification report file", "test_report.md", reader, out)?;
+            let commit = read_opt("Commit hash", "HEAD", reader, out)?;
+            run_tui_cmd(
+                axl_home,
+                cfg,
+                "verify-work",
+                Command::VerifyWork {
+                    report: resolve_under_root(cfg, &report),
+                    commit,
+                    key: None,
+                    propose_addr: None,
+                },
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
+        }
+        Some(WorkflowPhase::AwaitingSeal) => run_tui_cmd(
+            axl_home,
+            cfg,
+            "seal",
+            Command::Seal {
+                key: None,
+                propose_addr: None,
+            },
+            allow_plaintext_key,
+            log_buf,
+            out,
+        ),
+        _ => {
+            let rec = recommend_next_step(phase);
+            writeln!(out, "Suggested: {}", rec.suggested_command)?;
+            Ok(format!("Suggested: {}", rec.suggested_command))
+        }
+    }
+}
+
+pub(crate) fn submit_artifact_for_phase_in_tui<W: Write>(
+    axl_home: &Path,
+    cfg: &LoadedConfig,
+    phase: Option<WorkflowPhase>,
     file: PathBuf,
     allow_plaintext_key: bool,
     log_buf: &LogBufferWriter,
     out: &mut W,
-) -> Result<(), CliError> {
-    let stop = AtomicBool::new(false);
-    let result = execute_command_with_home(
-        Command::SubmitIntent {
-            file: file.clone(),
-            key: None,
-            auditor_pubkey: None,
-            oracle_pubkey: None,
-            coordinator_pubkey: None,
-            propose_addr: None,
-        },
-        cfg,
-        allow_plaintext_key,
-        axl_home,
-        &stop,
-        out,
-    );
-    match result {
-        Ok(()) => {
-            let msg = format!("Submitted Gate 1 intent from {}", file.display());
-            log_buf.push_event("OK", &msg);
-            writeln!(out, "{msg}")?;
+) -> Result<String, CliError> {
+    match phase {
+        Some(WorkflowPhase::Uninitialized) => run_tui_cmd(
+            axl_home,
+            cfg,
+            "submit-intent",
+            Command::SubmitIntent {
+                file,
+                key: None,
+                auditor_pubkey: None,
+                oracle_pubkey: None,
+                coordinator_pubkey: None,
+                propose_addr: None,
+            },
+            allow_plaintext_key,
+            log_buf,
+            out,
+        ),
+        Some(WorkflowPhase::AwaitingBlueprintAudit | WorkflowPhase::AwaitingBlueprintRevision) => {
+            let specs = cfg.root_dir.join("specs");
+            run_tui_cmd(
+                axl_home,
+                cfg,
+                "audit-blueprint",
+                Command::AuditBlueprint {
+                    report: file,
+                    specs,
+                    repo_root: None,
+                    key: None,
+                    propose_addr: None,
+                },
+                allow_plaintext_key,
+                log_buf,
+                out,
+            )
         }
-        Err(err) => {
-            let msg = format!("Failed to submit intent '{}': {err}", file.display());
-            log_buf.push_event("ERR", &msg);
-            writeln!(out, "{msg}")?;
+        Some(WorkflowPhase::AwaitingDagConfirm) => run_tui_cmd(
+            axl_home,
+            cfg,
+            "confirm-dag",
+            Command::ConfirmDag {
+                dag: file,
+                key: None,
+                propose_addr: None,
+            },
+            allow_plaintext_key,
+            log_buf,
+            out,
+        ),
+        _ => {
+            let normalized = file.display().to_string();
+            let cmd_hint = command_for_artifact(phase, &normalized);
+            writeln!(out, "Selected artifact: {normalized}")?;
+            writeln!(out, "Run `{cmd_hint}` to apply it.")?;
+            Ok(format!("Selected {normalized}"))
         }
     }
-    Ok(())
+}
+
+fn resolve_under_root(cfg: &LoadedConfig, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        p
+    } else {
+        cfg.root_dir.join(p)
+    }
+}
+
+fn run_tui_cmd<W: Write>(
+    axl_home: &Path,
+    cfg: &LoadedConfig,
+    label: &str,
+    cmd: Command,
+    allow_plaintext_key: bool,
+    log_buf: &LogBufferWriter,
+    out: &mut W,
+) -> Result<String, CliError> {
+    let stop = AtomicBool::new(false);
+    let result =
+        execute_command_with_home(cmd, Some(cfg), allow_plaintext_key, axl_home, &stop, out);
+    match result {
+        Ok(()) => {
+            let msg = if label == "submit-intent" {
+                "Submitted Gate 1 intent".to_string()
+            } else {
+                format!("Completed {label}")
+            };
+            log_buf.push_event("OK", &msg);
+            writeln!(out, "{msg}")?;
+            Ok(msg)
+        }
+        Err(err) => {
+            let msg = if label == "submit-intent" {
+                format!("Failed to submit intent: {err}")
+            } else {
+                format!("Failed {label}: {err}")
+            };
+            log_buf.push_event("ERR", &msg);
+            writeln!(out, "{msg}")?;
+            Ok(msg)
+        }
+    }
 }
 
 // Snapshot assembler collects registry, live ledger, harness, tab, and log state.
@@ -1299,6 +1520,7 @@ fn build_snapshot(
     logs: Vec<String>,
     log_level: LogLevel,
     log_source: Option<String>,
+    active_event: Option<String>,
 ) -> TuiSnapshot {
     let active = registry.active_project();
     let (project_index, project_total) = registry.active_position().unwrap_or((1, 1));
@@ -1360,6 +1582,7 @@ fn build_snapshot(
         logs,
         log_level,
         log_source,
+        active_event,
     }
 }
 
