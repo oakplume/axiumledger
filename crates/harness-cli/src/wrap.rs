@@ -316,7 +316,17 @@ pub fn build_wrap_plan(
 ) -> Result<WrapPlan, CliError> {
     let (raw_program, mut args) = if let Some((first, rest)) = opts.command.split_first() {
         (first.clone(), rest.to_vec())
-    } else if let Some(&default_bin) = opts.harness.candidate_binaries().first() {
+    } else if let Some(default_bin) = opts
+        .harness
+        .candidate_binaries()
+        .iter()
+        .copied()
+        .find(|bin| {
+            let resolved = resolve_program_in_path(bin, path_env);
+            resolved != Path::new(bin)
+        })
+        .or_else(|| opts.harness.candidate_binaries().first().copied())
+    {
         (default_bin.to_string(), Vec::new())
     } else {
         return Err(CliError::InvalidArgument(

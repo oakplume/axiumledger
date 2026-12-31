@@ -6056,4 +6056,31 @@ fn axl_tui_submits_all_gates_1_through_5b_and_artifacts() {
     )
     .expect("ok wrap");
     assert!(ok_wrap.contains("Launched custom (test-model)"));
+
+    // build_wrap_plan picks the installed candidate binary (e.g. `agy`) instead of stopping at `.first()`.
+    let fake_bin = tmp.path.join("fake-bin");
+    fs::create_dir_all(&fake_bin).expect("mkdir fake-bin");
+    let agy_name = if cfg!(windows) { "agy.exe" } else { "agy" };
+    let agy_path = fake_bin.join(agy_name);
+    fs::write(&agy_path, "").expect("write fake agy");
+    let agy_plan = crate::wrap::build_wrap_plan(
+        &crate::wrap::WrapOptions {
+            project_name: "app".to_string(),
+            harness: crate::wrap::HarnessKind::Antigravity,
+            model: Some("gemini-helium-medium".to_string()),
+            worktree: proj.clone(),
+            proxy_url: None,
+            user_data_dir: None,
+            force_gui: true,
+            detach: true,
+            dry_run: true,
+            allow_env: Vec::new(),
+            command: Vec::new(),
+        },
+        &home,
+        Some(&loaded),
+        Some(fake_bin.as_os_str()),
+    )
+    .expect("build agy wrap plan");
+    assert_eq!(agy_plan.program, agy_path);
 }
