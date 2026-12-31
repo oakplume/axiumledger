@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ledger_core::{TaskState, TaskStatus, WorkflowPhase};
 use ledger_proto::{Block, Tx};
 use ledgerd::{LedgerClient, ProposeResponse};
-use swarm_runtime::SandboxMode;
+use swarm_runtime::{SandboxMode, WorkerPreset};
 
 use crate::config::LoadedConfig;
 use crate::crypto::prompt_new_passphrase_tty;
@@ -1144,42 +1144,27 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
                 if managed.is_some() {
                     status_line = Some("Daemons are already running inside this GUI.".to_string());
                 } else if let Some(loaded) = effective_cfg.cloned() {
+                    let active = registry.active_project().cloned();
+                    let opts = build_tui_up_options(active.as_ref(), &loaded);
+                    let worker_desc = if opts.no_swarm {
+                        "ledgerd + verus-oracle".to_string()
+                    } else if let Some(cmd) = &opts.worker_cmd {
+                        format!(
+                            "ledgerd + verus-oracle + swarm-runtime (cmd={cmd} workers={})",
+                            opts.workers
+                        )
+                    } else {
+                        format!(
+                            "ledgerd + verus-oracle + swarm-runtime (preset={:?} workers={})",
+                            opts.worker, opts.workers
+                        )
+                    };
                     let stop = Arc::new(AtomicBool::new(false));
                     let stop_clone = Arc::clone(&stop);
                     let mut thread_log = log_buf.clone();
-                    thread_log.push_event("INFO", "Starting ledgerd + verus-oracle supervisor...");
+                    thread_log.push_event("INFO", &format!("Starting {worker_desc}..."));
                     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("axL"));
                     let handle = thread::spawn(move || {
-                        let opts = UpOptions {
-                            worker: None,
-                            workers: 1,
-                            worker_cmd: None,
-                            worker_args: Vec::new(),
-                            lease_secs: 900,
-                            sandbox: SandboxMode::None,
-                            mock_verus: false,
-                            verus_bin: None,
-                            verify_cmd: None,
-                            verify_args: Vec::new(),
-                            oracle_timeout_secs: None,
-                            oracle_rlimit: None,
-                            holdout_cmd: None,
-                            holdout_args: Vec::new(),
-                            vacuity_cmd: None,
-                            vacuity_args: Vec::new(),
-                            mutation_cmd: None,
-                            mutation_args: Vec::new(),
-                            bench_cmd: None,
-                            bench_args: Vec::new(),
-                            no_swarm: true,
-                            http_addr: None,
-                            api_token: None,
-                            tls_cert: None,
-                            tls_key: None,
-                            tls_client_ca: None,
-                            assistant_cmd: None,
-                            assistant_args: Vec::new(),
-                        };
                         if let Err(err) = run_up(&exe, &loaded, &opts, &stop_clone, &mut thread_log)
                         {
                             thread_log.push_event("ERR", &format!("supervisor exited: {err}"));
@@ -1188,10 +1173,9 @@ fn run_tui_with_all_hooks<R: BufRead, W: Write>(
                         }
                     });
                     managed = Some(ManagedSupervisor { stop, handle });
-                    status_line = Some(
-                        "Started ledgerd + verus-oracle (press [5] for Logs, [x] to stop)."
-                            .to_string(),
-                    );
+                    status_line = Some(format!(
+                        "Started {worker_desc} (press [5] for Logs, [x] to stop)."
+                    ));
                 } else {
                     status_line =
                         Some("Project not initialized yet. Press [i] to init first.".to_string());
@@ -1504,6 +1488,82 @@ pub(crate) fn execute_wrap_with_events<W: Write>(
             writeln!(out, "{msg}")?;
             Ok(msg)
         }
+    }
+}
+
+/// Builds [`UpOptions`] for the in-GUI `[u]` supervisor from the active project's selected
+/// harness and model so `swarm-runtime` claims DAG tasks automatically instead of running `no_swarm`.
+pub(crate) fn build_tui_up_options(
+    active: Option<&ProjectEntry>,
+    loaded: &LoadedConfig,
+) -> UpOptions {
+    let harness = active
+        .and_then(|p| p.agent_preset.as_deref())
+        .and_then(HarnessKind::from_label);
+    let model = active
+        .and_then(|p| p.model.as_deref())
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unset"));
+
+    let (worker, worker_cmd, worker_args, workers, no_swarm) = match harness {
+        Some(HarnessKind::Antigravity) => {
+            let mut args = vec![
+                "--print".to_string(),
+                "{prompt}".to_string(),
+                "--add-dir".to_string(),
+                "{worktree_path}".to_string(),
+                "--mode".to_string(),
+                "auto".to_string(),
+            ];
+            if let Some(m) = model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            (None, Some("agy".to_string()), args, 4, false)
+        }
+        Some(HarnessKind::Codex) => (Some(WorkerPreset::Codex), None, Vec::new(), 4, false),
+        Some(HarnessKind::Opencode) => (Some(WorkerPreset::Opencode), None, Vec::new(), 1, false),
+        _ => (None, None, Vec::new(), 1, true),
+    };
+
+    let (verify_cmd, verify_args) = if loaded.repo_path().join("Cargo.toml").is_file() {
+        (
+            Some("cargo".to_string()),
+            vec!["test".to_string(), "--locked".to_string()],
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    UpOptions {
+        worker,
+        workers,
+        worker_cmd,
+        worker_args,
+        lease_secs: 900,
+        sandbox: SandboxMode::None,
+        mock_verus: false,
+        verus_bin: None,
+        verify_cmd,
+        verify_args,
+        oracle_timeout_secs: None,
+        oracle_rlimit: None,
+        holdout_cmd: None,
+        holdout_args: Vec::new(),
+        vacuity_cmd: None,
+        vacuity_args: Vec::new(),
+        mutation_cmd: None,
+        mutation_args: Vec::new(),
+        bench_cmd: None,
+        bench_args: Vec::new(),
+        no_swarm,
+        http_addr: None,
+        api_token: None,
+        tls_cert: None,
+        tls_key: None,
+        tls_client_ca: None,
+        assistant_cmd: None,
+        assistant_args: Vec::new(),
     }
 }
 

@@ -6083,4 +6083,89 @@ fn axl_tui_submits_all_gates_1_through_5b_and_artifacts() {
     )
     .expect("build agy wrap plan");
     assert_eq!(agy_plan.program, agy_path);
+
+    // build_tui_up_options wires swarm-runtime automatically for agy, codex, and opencode.
+    use crate::tui::build_tui_up_options;
+    let entry_for = |preset: &str, model: Option<&str>| crate::registry::ProjectEntry {
+        name: "app".to_string(),
+        path: proj.clone(),
+        config_path: Some(loaded.config_path.clone()),
+        agent_preset: Some(preset.to_string()),
+        model: model.map(ToOwned::to_owned),
+        sandbox: Some("none".to_string()),
+        proxy_url: None,
+        endpoint_url: None,
+    };
+    let agy_up = build_tui_up_options(
+        Some(&entry_for("antigravity", Some("gemini-helium-medium"))),
+        &loaded,
+    );
+    assert!(!agy_up.no_swarm);
+    assert_eq!(agy_up.worker_cmd.as_deref(), Some("agy"));
+    assert!(agy_up.worker_args.contains(&"--print".to_string()));
+    assert!(agy_up
+        .worker_args
+        .contains(&"gemini-helium-medium".to_string()));
+    assert_eq!(agy_up.workers, 4);
+
+    let codex_up = build_tui_up_options(Some(&entry_for("codex", None)), &loaded);
+    assert!(!codex_up.no_swarm);
+    assert_eq!(codex_up.worker, Some(swarm_runtime::WorkerPreset::Codex));
+
+    let oc_up = build_tui_up_options(Some(&entry_for("opencode", None)), &loaded);
+    assert!(!oc_up.no_swarm);
+    assert_eq!(oc_up.worker, Some(swarm_runtime::WorkerPreset::Opencode));
+
+    let sc_up = build_tui_up_options(Some(&entry_for("sidecar", None)), &loaded);
+    assert!(sc_up.no_swarm);
+
+    // Re-running Command::Init preserves existing harness/model/sandbox/proxy/endpoint in projects.json.
+    let mut pre_reg = crate::registry::ProjectRegistry::default();
+    pre_reg.upsert(
+        crate::registry::ProjectEntry {
+            name: crate::registry::derive_project_name(&proj),
+            path: proj.clone(),
+            config_path: None,
+            agent_preset: Some("antigravity".to_string()),
+            model: Some("gemini-helium-medium".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: Some("http://127.0.0.1:8080".to_string()),
+            endpoint_url: Some("http://127.0.0.1:11434".to_string()),
+        },
+        true,
+    );
+    crate::registry::save_registry(&home, &pre_reg).expect("save pre_reg");
+    let mut init_out = Vec::new();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    crate::execute_command_with_home(
+        crate::Command::Init {
+            dir: Some(proj.clone()),
+            repo: None,
+            keys_dir: Some(tmp.path.join("init-keys")),
+            propose_addr: "tcp://127.0.0.1:17100".to_string(),
+            tip_addr: "tcp://127.0.0.1:17101".to_string(),
+            force: true,
+            unsafe_plaintext_keys: true,
+            local: false,
+            no_register: false,
+        },
+        None,
+        true,
+        &home,
+        &stop,
+        &mut init_out,
+    )
+    .expect("re-init preserves registry");
+    let post_reg = crate::registry::load_registry(&home).expect("load post_reg");
+    let preserved = post_reg.active_project().expect("active project");
+    assert_eq!(preserved.agent_preset.as_deref(), Some("antigravity"));
+    assert_eq!(preserved.model.as_deref(), Some("gemini-helium-medium"));
+    assert_eq!(
+        preserved.proxy_url.as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    assert_eq!(
+        preserved.endpoint_url.as_deref(),
+        Some("http://127.0.0.1:11434")
+    );
 }

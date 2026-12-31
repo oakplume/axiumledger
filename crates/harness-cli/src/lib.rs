@@ -1016,22 +1016,30 @@ fn execute_command_dispatch<W: Write>(
                 unsafe_plaintext_keys,
             })?;
             if !no_register {
-                let axl_home = resolve_axl_home();
-                let mut registry = load_registry(&axl_home)?;
+                let mut registry = load_registry(axl_home)?;
+                let name = derive_project_name(&root_dir);
+                let existing = registry
+                    .projects
+                    .iter()
+                    .find(|p| p.name == name || p.path == root_dir)
+                    .cloned();
                 registry.upsert(
                     ProjectEntry {
-                        name: derive_project_name(&root_dir),
+                        name,
                         path: root_dir,
                         config_path: Some(loaded.config_path.clone()),
-                        agent_preset: None,
-                        model: None,
-                        sandbox: Some("none".to_string()),
-                        proxy_url: None,
-                        endpoint_url: None,
+                        agent_preset: existing.as_ref().and_then(|e| e.agent_preset.clone()),
+                        model: existing.as_ref().and_then(|e| e.model.clone()),
+                        sandbox: existing
+                            .as_ref()
+                            .and_then(|e| e.sandbox.clone())
+                            .or_else(|| Some("none".to_string())),
+                        proxy_url: existing.as_ref().and_then(|e| e.proxy_url.clone()),
+                        endpoint_url: existing.as_ref().and_then(|e| e.endpoint_url.clone()),
                     },
                     true,
                 );
-                save_registry(&axl_home, &registry)?;
+                save_registry(axl_home, &registry)?;
             }
             let keys_dir_display = loaded
                 .keys_dir()
