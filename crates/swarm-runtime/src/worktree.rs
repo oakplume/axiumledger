@@ -138,7 +138,7 @@ pub fn merge_commit_into_branch(
     )?;
 
     let merge_result = (|| -> Result<String, SwarmError> {
-        run_git_checked(
+        let merge_output = run_git(
             Command::new("git")
                 .arg("-C")
                 .arg(&merge_wt_path)
@@ -153,6 +153,15 @@ pub fn merge_commit_into_branch(
                 .arg(commit_hash),
             "git merge --no-ff",
         )?;
+        if !merge_output.status.success() {
+            return Err(classify_merge_failure(
+                &merge_wt_path,
+                branch_name,
+                commit_hash,
+                &merge_output.stdout,
+                &merge_output.stderr,
+            ));
+        }
         let merged_head = resolve_ref(&merge_wt_path, "HEAD")?;
         run_git_checked(
             Command::new("git")
@@ -171,6 +180,47 @@ pub fn merge_commit_into_branch(
     let merged = merge_result?;
     cleanup_result?;
     Ok(merged)
+}
+
+pub(crate) fn classify_merge_failure(
+    merge_wt_path: &Path,
+    branch_name: &str,
+    commit_hash: &str,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> SwarmError {
+    let out_str = String::from_utf8_lossy(stdout);
+    let err_str = String::from_utf8_lossy(stderr);
+    let unmerged = run_git(
+        Command::new("git")
+            .arg("-C")
+            .arg(merge_wt_path)
+            .arg("diff")
+            .arg("--name-only")
+            .arg("--diff-filter=U"),
+        "git diff --diff-filter=U",
+    )
+    .ok()
+    .filter(|out| out.status.success())
+    .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    .unwrap_or_default();
+    if !unmerged.is_empty() || out_str.contains("CONFLICT") || err_str.contains("CONFLICT") {
+        let details = if !unmerged.is_empty() {
+            format!("unmerged files: {}", unmerged.replace('\n', ", "))
+        } else {
+            format!("{}{}", err_str.trim(), out_str.trim())
+        };
+        return SwarmError::MergeConflict {
+            branch: branch_name.to_string(),
+            commit: commit_hash.to_string(),
+            details,
+        };
+    }
+    SwarmError::Git(format!(
+        "git merge --no-ff failed: {}{}",
+        err_str.trim(),
+        out_str.trim()
+    ))
 }
 
 fn is_ancestor(repo_path: &Path, ancestor: &str, descendant: &str) -> Result<bool, SwarmError> {

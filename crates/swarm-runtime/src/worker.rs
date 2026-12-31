@@ -222,7 +222,24 @@ where
             if !depends_on.is_empty() {
                 let blocks = fetch_blocks()?;
                 for parent_commit in collect_verified_parent_commits(depends_on, &blocks) {
-                    worktrees.merge_commit_into_branch(branch, &parent_commit)?;
+                    if let Err(err) = worktrees.merge_commit_into_branch(branch, &parent_commit) {
+                        match err {
+                            SwarmError::MergeConflict {
+                                branch: conflict_branch,
+                                commit,
+                                details,
+                            } => {
+                                tracing::warn!(
+                                    task_id,
+                                    branch = %conflict_branch,
+                                    parent_commit = %commit,
+                                    details = %details,
+                                    "skipping conflicting parent commit merge; continuing task from integration branch"
+                                );
+                            }
+                            other => return Err(other),
+                        }
+                    }
                 }
             }
             worktrees.create_worktree_from(task_id, branch)
@@ -505,14 +522,74 @@ fn execute_claimed_task(session: &WorkerSession<'_>, task: &TaskState) -> Result
                 .iter()
                 .any(|t| t.id == task_id && t.status == TaskStatus::Completed);
             if is_completed {
-                session
-                    .worktrees
-                    .merge_commit_into_branch(branch, &candidate_commit)?;
+                merge_completed_commit_or_escalate(
+                    session.worker_idx,
+                    session.client,
+                    session.worker_key,
+                    session.worktrees,
+                    task_id,
+                    branch,
+                    &candidate_commit,
+                )?;
             }
         }
     }
 
     Ok(())
+}
+
+/// Merges a verified task commit into `integration_branch`. If a git merge conflict occurs,
+/// records a warning and posts a `BoardPostKind::Escalation` on the ledger instead of aborting
+/// the swarm daemon so independent tasks continue running.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn merge_completed_commit_or_escalate(
+    worker_idx: usize,
+    client: &LedgerClient,
+    worker_key: &SigningKey,
+    worktrees: &WorktreeManager,
+    task_id: &str,
+    branch: &str,
+    candidate_commit: &str,
+) -> Result<(), SwarmError> {
+    match worktrees.merge_commit_into_branch(branch, candidate_commit) {
+        Ok(_) => Ok(()),
+        Err(SwarmError::MergeConflict {
+            branch: conflict_branch,
+            commit,
+            details,
+        }) => {
+            tracing::warn!(
+                worker = worker_idx,
+                task_id,
+                branch = %conflict_branch,
+                commit = %commit,
+                details = %details,
+                "merge conflict integrating verified task commit; escalating instead of crashing swarm"
+            );
+            let msg = format!(
+                "merge conflict integrating verified commit {commit} for task '{task_id}' into '{conflict_branch}': {details}. Rebase onto '{conflict_branch}' and re-apply changes."
+            );
+            let payload_hash = client.put_blob(msg.as_bytes())?;
+            let esc_outcome =
+                propose_tx_with_cas(client, worker_key, DEFAULT_CAS_RETRIES, |latest, _| {
+                    (latest.phase == WorkflowPhase::AutonomousExecution).then(|| Tx::BoardPost {
+                        task_id: task_id.to_string(),
+                        kind: BoardPostKind::Escalation,
+                        payload_hash,
+                    })
+                })?;
+            if let CasOutcome::Rejected(reason) = esc_outcome {
+                tracing::warn!(
+                    worker = worker_idx,
+                    task_id,
+                    reason,
+                    "merge conflict escalation post rejected"
+                );
+            }
+            Ok(())
+        }
+        Err(other) => Err(other),
+    }
 }
 
 fn wait_for_task_resolution(

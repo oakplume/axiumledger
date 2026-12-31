@@ -17,6 +17,13 @@ pub enum SwarmError {
     #[error("git worktree error: {0}")]
     Git(String),
 
+    #[error("git merge conflict merging {commit} into '{branch}': {details}")]
+    MergeConflict {
+        branch: String,
+        commit: String,
+        details: String,
+    },
+
     #[error("worker execution failed for task '{task_id}': {message}")]
     Execution { task_id: String, message: String },
 

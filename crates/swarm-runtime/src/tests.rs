@@ -330,7 +330,7 @@ fn integration_branch_and_diamond_merge_work_without_touching_main_tree() {
         Err(SwarmError::Git(_))
     ));
 
-    // Conflicting merge fails cleanly with SwarmError::Git and removes the temporary merge worktree.
+    // Conflicting merge fails cleanly with SwarmError::MergeConflict and removes the temporary merge worktree.
     let wt_conflict = manager
         .create_worktree_from("task_conflict", &initial_head)
         .expect("wt_conflict");
@@ -344,7 +344,7 @@ fn integration_branch_and_diamond_merge_work_without_touching_main_tree() {
         .expect("commit conflict");
     assert!(matches!(
         manager.merge_commit_into_branch(branch, &conflict_commit),
-        Err(SwarmError::Git(_))
+        Err(SwarmError::MergeConflict { .. })
     ));
     let remaining_merge_wts: Vec<_> = fs::read_dir(tmp.path.join(".worktrees"))
         .expect("read .worktrees")
@@ -1854,4 +1854,132 @@ fn prompt_includes_intent_handoffs_and_rejection_log() {
     assert!(prompt.contains("[task_base]: Exposed RingBuf::capacity()"));
     assert!(prompt.contains("--- Previous Attempt Rejected"));
     assert!(prompt.contains("postcondition failed on line 42"));
+}
+
+#[test]
+fn merge_conflict_in_prepare_and_post_verify_escalates_instead_of_crashing() {
+    use crate::worker::merge_completed_commit_or_escalate;
+
+    let tmp = TempTestDir::new("merge-conflict-resilience");
+    let repo_dir = tmp.path.join("repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_test_git_repo(&repo_dir);
+    let initial_head = resolve_ref(&repo_dir, "HEAD").expect("initial head");
+
+    let manager = WorktreeManager::new(repo_dir.clone());
+    let branch = "swarm/conflict-test";
+    manager.ensure_integration_branch(branch).expect("branch");
+
+    let wt_a = manager
+        .create_worktree_from("t_a", &initial_head)
+        .expect("wt_a");
+    fs::write(wt_a.path().join("lib.rs"), "pub mod a;\n").expect("write a");
+    let commit_a = wt_a.commit_all("add mod a").expect("commit a");
+    manager
+        .merge_commit_into_branch(branch, &commit_a)
+        .expect("merge a");
+    wt_a.cleanup().expect("cleanup a");
+
+    let wt_b = manager
+        .create_worktree_from("t_b", &initial_head)
+        .expect("wt_b");
+    fs::write(wt_b.path().join("lib.rs"), "pub mod b;\n").expect("write b");
+    let commit_b = wt_b.commit_all("add mod b").expect("commit b");
+    wt_b.cleanup().expect("cleanup b");
+
+    let keys = TestKeys::from_base(140);
+    let parent_blocks = vec![sign_block(
+        &keys.oracle,
+        5,
+        [0u8; 32],
+        100,
+        Tx::ProofVerified {
+            task_id: "t_b".to_string(),
+            git_commit_hash: commit_b.clone(),
+            artifact_hash: [0u8; 32],
+        },
+    )
+    .expect("sign parent proof verified block")];
+    let wt_child = prepare_task_worktree(
+        &manager,
+        "t_child",
+        &["t_b".to_string()],
+        Some(branch),
+        || Ok(parent_blocks),
+    )
+    .expect("prepare_task_worktree survives parent merge conflict");
+    assert_eq!(wt_child.base_commit_hash(), commit_a);
+    wt_child.cleanup().expect("cleanup child");
+
+    let tasks = vec![TaskNode {
+        id: "t_b".to_string(),
+        target_module: "lib.rs".to_string(),
+        depends_on: Vec::new(),
+    }];
+    let (_server, client) =
+        start_sequencer_at_autonomous(&tmp.path, "conflict-esc", &keys, tasks, Vec::new());
+
+    merge_completed_commit_or_escalate(
+        0,
+        &client,
+        &keys.coordinator,
+        &manager,
+        "t_b",
+        branch,
+        &commit_b,
+    )
+    .expect("merge conflict must escalate instead of failing");
+
+    let snap = fetch_state_snapshot(&client).expect("snapshot");
+    let esc = snap
+        .swarm_board
+        .iter()
+        .find(|e| e.task_id == "t_b" && e.kind == BoardPostKind::Escalation)
+        .expect("escalation posted");
+    let body = String::from_utf8(client.get_blob(esc.payload_hash).expect("esc blob"))
+        .expect("utf8 esc blob");
+    assert!(body.contains("merge conflict"));
+    assert!(body.contains("lib.rs"));
+
+    // Fast path: already-merged commit returns Ok(()) without posting an escalation.
+    merge_completed_commit_or_escalate(
+        0,
+        &client,
+        &keys.coordinator,
+        &manager,
+        "t_a",
+        branch,
+        &commit_a,
+    )
+    .expect("idempotent merge ok");
+
+    // Non-conflict git error still propagates as Err.
+    assert!(matches!(
+        merge_completed_commit_or_escalate(
+            0,
+            &client,
+            &keys.coordinator,
+            &manager,
+            "t_b",
+            branch,
+            "0000000000000000000000000000000000000000",
+        ),
+        Err(SwarmError::Git(_))
+    ));
+
+    // classify_merge_failure covers CONFLICT-text fallback and non-conflict errors.
+    assert!(matches!(
+        crate::worktree::classify_merge_failure(
+            &repo_dir,
+            branch,
+            &commit_b,
+            b"CONFLICT (content): Merge conflict in lib.rs",
+            b"",
+        ),
+        SwarmError::MergeConflict { .. }
+    ));
+    assert!(matches!(
+        crate::worktree::classify_merge_failure(&repo_dir, branch, &commit_b, b"", b"fatal: bad"),
+        SwarmError::Git(_)
+    ));
 }
