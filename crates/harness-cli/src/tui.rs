@@ -1,26 +1,70 @@
-//! Pure-Rust `btm`-style single-terminal dashboard (`axL tui`) combining verification velocity,
-//! 5-stage pipeline checklist + keybinds, multiplexed ledger/oracle/agent streams, and guided prompt.
+//! Pure-Rust `bottom` (`btm`)–style multi-pane terminal GUI (`axL tui`) with cyan box borders,
+//! braille dot-matrix telemetry graphs, blue active-row highlights, workspace tabs, and built-in
+//! `init`, `up`, `stop`, project switching, harness/model selection, and Gate 1–5 controls.
 
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 use ledger_core::{TaskState, TaskStatus, WorkflowPhase};
 use ledger_proto::{Block, Tx};
 use ledgerd::{LedgerClient, ProposeResponse};
+use swarm_runtime::SandboxMode;
 
 use crate::config::LoadedConfig;
-use crate::registry::{is_local_install, load_registry, ProjectRegistry};
-use crate::wizard::{command_for_artifact, normalize_dragged_path, recommend_next_step};
-use crate::wrap::{format_sessions_table, load_sessions, SessionEntry};
+use crate::crypto::prompt_new_passphrase_tty;
+use crate::registry::{
+    is_local_install, load_registry, save_registry, ProjectEntry, ProjectRegistry,
+};
+use crate::supervisor::{run_up, UpOptions};
+use crate::wizard::{
+    command_for_artifact, discover_project_config, init_project_from_wizard,
+    normalize_dragged_path, prompt_for_harness_and_model, prompt_for_project, recommend_next_step,
+    HARNESS_CHOICES,
+};
+use crate::wrap::{detect_installed_harnesses, format_sessions_table, load_sessions, SessionEntry};
 use crate::{execute_command_with_home, CliError, Command};
 
 const ANSI_RESET: &str = "\x1b[0m";
-const ANSI_CYAN: &str = "\x1b[38;2;87;148;242m";
+const ANSI_CLEAR: &str = "\x1b[2J\x1b[H";
+const ANSI_BORDER: &str = "\x1b[38;2;102;217;239m";
+const ANSI_HEADER_BG: &str = "\x1b[48;2;45;140;160;38;2;12;20;24m";
+const ANSI_SELECT: &str = "\x1b[48;2;0;135;255;38;2;255;255;255m";
+const ANSI_PURPLE: &str = "\x1b[38;2;174;129;255m";
+const ANSI_AMBER: &str = "\x1b[38;2;255;209;102m";
 const ANSI_GREEN: &str = "\x1b[38;2;115;191;105m";
-const ANSI_AMBER: &str = "\x1b[38;2;255;152;48m";
 const ANSI_RED: &str = "\x1b[38;2;242;73;92m";
-const ANSI_MUTED: &str = "\x1b[38;2;142;142;142m";
+const ANSI_CYAN: &str = "\x1b[38;2;102;217;239m";
+const ANSI_MUTED: &str = "\x1b[38;2;130;148;158m";
+
+const TOTAL_WIDTH: usize = 96;
+const LEFT_WIDE: usize = 66;
+const RIGHT_NARROW: usize = 29;
+const LEFT_HALF: usize = 46;
+const RIGHT_HALF: usize = 49;
+
+/// Active workspace tab shown in the top bar (mirrors `1 2 3 4` in `btm`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TuiTab {
+    #[default]
+    Dashboard,
+    Projects,
+    Harnesses,
+    Streams,
+}
+
+impl TuiTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Dashboard => 1,
+            Self::Projects => 2,
+            Self::Harnesses => 3,
+            Self::Streams => 4,
+        }
+    }
+}
 
 /// Snapshot fed into the pure [`render_tui_frame`] renderer.
 #[derive(Debug, Clone)]
@@ -29,13 +73,33 @@ pub struct TuiSnapshot {
     pub project_index: usize,
     pub project_total: usize,
     pub agent_label: String,
+    pub model_label: String,
     pub sandbox_label: String,
     pub install_label: &'static str,
+    pub is_initialized: bool,
+    pub daemon_running: bool,
     pub phase: Option<WorkflowPhase>,
     pub height: u64,
     pub tasks: Vec<TaskState>,
     pub blocks: Vec<Block>,
     pub sessions: Vec<SessionEntry>,
+    pub projects: Vec<ProjectEntry>,
+    pub active_project: Option<String>,
+    pub installed_harnesses: Vec<String>,
+    pub active_tab: TuiTab,
+    pub status_line: Option<String>,
+}
+
+struct ManagedSupervisor {
+    stop: Arc<AtomicBool>,
+    handle: JoinHandle<()>,
+}
+
+impl ManagedSupervisor {
+    fn stop_and_join(self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = self.handle.join();
+    }
 }
 
 /// Renders one complete `btm`-style terminal dashboard frame (ANSI color or plain text).
@@ -48,34 +112,130 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         }
     };
 
-    let rec = recommend_next_step(snap.phase);
     let mut out = String::new();
+    let rec = recommend_next_step(snap.phase);
 
-    // Header bar
-    let header = format!(
-        " axL v{} | Project: {} [{}/{}] | Stage: {} | Agent: {} ({}) | {} ",
-        env!("CARGO_PKG_VERSION"),
-        snap.project_name,
+    // Top bar (styled like the cyan bar in `btm`).
+    let tab_labels = [(1, "Dash"), (2, "Projects"), (3, "Harness"), (4, "Streams")];
+    let mut tabs = String::new();
+    for (idx, name) in tab_labels {
+        if snap.active_tab.index() == idx {
+            tabs.push_str(&format!("[{idx}:{name}] "));
+        } else {
+            tabs.push_str(&format!(" {idx}:{name}  "));
+        }
+    }
+    let state_badge = if !snap.is_initialized {
+        "UNINIT"
+    } else if snap.daemon_running {
+        "ONLINE"
+    } else {
+        "OFFLINE"
+    };
+    let bar_text = format!(
+        " {tabs}| {} [{}/{}] | {state_badge} | {} | H:{} ",
+        truncate(&snap.project_name, 16),
         snap.project_index,
         snap.project_total,
-        rec.stage_label,
-        snap.agent_label,
-        snap.sandbox_label,
         snap.install_label,
+        snap.height,
     );
-    out.push_str(&format!("{}\n", c(ANSI_CYAN, &header)));
-    out.push_str(&format!("{}\n", "-".repeat(header.len().max(78))));
+    out.push_str(&format!(
+        "{}\n",
+        c(ANSI_HEADER_BG, &pad_to(&bar_text, TOTAL_WIDTH))
+    ));
 
-    // Top panes: Velocity & Tasks + Pipeline & Quick Actions
-    let done_tasks = snap
-        .tasks
-        .iter()
-        .filter(|t| t.status == TaskStatus::Completed)
-        .count();
-    let total_tasks = snap.tasks.len();
-    let pct = (done_tasks * 100).checked_div(total_tasks).unwrap_or(0);
-    let spark = render_velocity_sparkline(&snap.blocks);
-    let bar = render_progress_bar(pct, 12);
+    match snap.active_tab {
+        TuiTab::Dashboard => render_dashboard_panes(snap, &c, &mut out),
+        TuiTab::Projects => render_projects_tab(snap, &c, &mut out),
+        TuiTab::Harnesses => render_harnesses_tab(snap, &c, &mut out),
+        TuiTab::Streams => render_streams_tab(snap, &c, &mut out),
+    }
+
+    // Bottom command / action dock (everything accessible inside the GUI).
+    let dock_title = format!(
+        " axL ({}) — {} ",
+        truncate(&snap.project_name, 18),
+        if snap.is_initialized {
+            rec.stage_label
+        } else {
+            "Not Initialized"
+        }
+    );
+    out.push_str(&format!("{}\n", box_top(&dock_title, TOTAL_WIDTH, &c)));
+    if let Some(msg) = &snap.status_line {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(&c(ANSI_AMBER, &format!("* {msg}")), TOTAL_WIDTH, &c)
+        ));
+    } else {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(&format!("* Next: {}", rec.prompt), TOTAL_WIDTH, &c)
+        ));
+    }
+    let controls = if snap.is_initialized {
+        if snap.daemon_running {
+            "[i] Init  [x] Stop  [p] Projects  [h] Harness/Model  [a] Next  [w] Sessions  [r] Refresh  [q] Quit"
+        } else {
+            "[i] Init  [u] Up    [p] Projects  [h] Harness/Model  [a] Next  [w] Sessions  [r] Refresh  [q] Quit"
+        }
+    } else {
+        "[i] INIT PROJECT   [p] Projects   [h] Harness/Model   [1-4] Tabs   [?] Help   [q] Quit"
+    };
+    out.push_str(&format!(
+        "{}\n",
+        box_line(&c(ANSI_MUTED, controls), TOTAL_WIDTH, &c)
+    ));
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, &c)));
+    out.push_str(&c(ANSI_CYAN, &format!("axL ({}) > ", snap.project_name)));
+    out
+}
+
+fn render_dashboard_panes(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
+    // Row 1: Velocity graph (wide left) + Harness list (narrow right)
+    let vel_series = velocity_series(&snap.blocks);
+    let vel_rows = render_braille_chart(&vel_series, LEFT_WIDE - 8, 4, ANSI_CYAN, c);
+    let left_top_lines = vec![
+        format!("100% │{}", vel_rows[0]),
+        format!("     │{}", vel_rows[1]),
+        format!("  0% │{}", vel_rows[2]),
+        format!("     │{}", vel_rows[3]),
+        format!("      0s{}Now", " ".repeat((LEFT_WIDE - 15).max(1))),
+    ];
+
+    let mut right_top_lines = Vec::new();
+    right_top_lines.push(format!("{:<13} {:<10}", "Harness", "Status"));
+    for h in HARNESS_CHOICES.iter().take(4) {
+        let name = h.as_str();
+        let active = snap.agent_label.eq_ignore_ascii_case(name);
+        let status = if snap.installed_harnesses.iter().any(|k| k == name) {
+            if h.is_local_server() {
+                "local"
+            } else {
+                "installed"
+            }
+        } else if h.is_local_server() {
+            "server"
+        } else {
+            "-"
+        };
+        let row = format!("{:<13} {:<10}", truncate(name, 13), status);
+        if active {
+            right_top_lines.push(c(ANSI_SELECT, &pad_to(&row, RIGHT_NARROW - 4)));
+        } else {
+            right_top_lines.push(row);
+        }
+    }
+
+    push_side_by_side(
+        (" Velocity & Commits ", LEFT_WIDE, &left_top_lines),
+        (" Harness ", RIGHT_NARROW, &right_top_lines),
+        c,
+        out,
+    );
+
+    // Row 2: Ledger & Verification graph (left half) + Pipeline & Gates table (right half)
     let verified = snap
         .blocks
         .iter()
@@ -91,101 +251,257 @@ pub fn render_tui_frame(snap: &TuiSnapshot, color: bool) -> String {
         .iter()
         .filter(|b| matches!(b.tx, Tx::ProofRejected { .. }))
         .count();
+    let done_tasks = snap
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::Completed)
+        .count();
+    let total_tasks = snap.tasks.len();
+    let pct = (done_tasks * 100).checked_div(total_tasks).unwrap_or(0);
 
-    let stage_idx = phase_to_stage_index(snap.phase);
-    let stage_lines = [
-        format_stage_line(1, "Plan", stage_idx, &c),
-        format_stage_line(2, "Review", stage_idx, &c),
-        format_stage_line(3, "Freeze", stage_idx, &c),
-        format_stage_line(4, "Build", stage_idx, &c),
-        format_stage_line(5, "Verify & Ship", stage_idx, &c),
+    let mem_series = verification_series(&snap.blocks);
+    let mem_rows = render_braille_chart(&mem_series, LEFT_HALF - 8, 3, ANSI_PURPLE, c);
+    let left_mid_lines = vec![
+        format!(
+            "100% │{} ",
+            c(
+                ANSI_PURPLE,
+                &truncate(
+                    &format!("Ver:{verified}  Rej:{rejected}  Blk:{}", snap.blocks.len()),
+                    LEFT_HALF - 10
+                )
+            )
+        ),
+        format!("     │{}", mem_rows[0]),
+        format!("  0% │{}", mem_rows[1]),
+        format!(
+            "  Tasks:{pct:>3}% {} {done_tasks}/{total_tasks}",
+            render_progress_bar(pct, 12)
+        ),
+        format!("  Model: {}", truncate(&snap.model_label, LEFT_HALF - 12)),
     ];
 
-    out.push_str(&format!(
-        "{:<42} | {}\n",
-        " Verification & Commit Velocity", " Pipeline & Quick Actions"
-    ));
-    out.push_str(&format!(" {:<41} | {}\n", spark, stage_lines[0]));
-    out.push_str(&format!(
-        " {:<41} | {}\n",
+    let stage_idx = phase_to_stage_index(snap.phase);
+    let right_mid_lines = vec![
+        format!("{:<20} {:<10} {}", "Gate / Stage", "Status", "Next"),
+        format_gate_row(1, "Plan", stage_idx, "intent.md", c),
+        format_gate_row(2, "Review", stage_idx, "audit.md", c),
+        format_gate_row(3, "Freeze", stage_idx, "specs/", c),
+        format_gate_row(4, "Build / Ship", stage_idx, "dag/seal", c),
+    ];
+
+    push_side_by_side(
+        (" Verification ", LEFT_HALF, &left_mid_lines),
+        (" Pipeline & Gates ", RIGHT_HALF, &right_mid_lines),
+        c,
+        out,
+    );
+
+    // Row 3: Stream Activity (left half) + Projects & Sessions (right half)
+    let stream_series = stream_activity_series(&snap.blocks, &snap.sessions);
+    let st_rows = render_braille_chart(&stream_series, LEFT_HALF - 8, 3, ANSI_AMBER, c);
+    let left_bot_lines = vec![
+        format!("  Hi │{}", st_rows[0]),
+        format!("     │{}", st_rows[1]),
+        format!("   0 │{}", st_rows[2]),
         format!(
-            "Height: {:<6} Verified: {verified:<4} Rej: {rejected}",
-            snap.height
+            "  Daemon: {}  Wrapped: {}",
+            if snap.daemon_running { "ON " } else { "OFF" },
+            count_running(&snap.sessions)
         ),
-        stage_lines[1]
-    ));
+    ];
+
+    let mut right_bot_lines = vec![format!(
+        "{:<15} {:<11} {:<9} {}",
+        "Name", "Stage", "Harness", "Stat"
+    )];
+    for p in snap.projects.iter().take(2) {
+        let is_active = snap.active_project.as_deref() == Some(p.name.as_str());
+        let p_stage = if is_active {
+            if !snap.is_initialized {
+                "Uninit"
+            } else {
+                recommend_next_step(snap.phase).stage_label
+            }
+        } else if p.config_path.is_some() {
+            "Init"
+        } else {
+            "Uninit"
+        };
+        let stat = if is_active && snap.daemon_running {
+            "ONLINE"
+        } else if p.config_path.is_some() {
+            "READY"
+        } else {
+            "NEW"
+        };
+        let row = format!(
+            "{:<15} {:<11} {:<9} {}",
+            truncate(&p.name, 15),
+            truncate(p_stage, 11),
+            truncate(p.agent_preset.as_deref().unwrap_or("-"), 9),
+            stat
+        );
+        if is_active {
+            right_bot_lines.push(c(ANSI_SELECT, &pad_to(&row, RIGHT_HALF - 4)));
+        } else {
+            right_bot_lines.push(row);
+        }
+    }
+    if let Some(sess) = snap.sessions.last() {
+        let row = format!(
+            "{:<15} {:<11} {:<9} {}",
+            truncate(&sess.id, 15),
+            "wrapped",
+            truncate(&sess.harness, 9),
+            sess.status.to_ascii_uppercase()
+        );
+        right_bot_lines.push(c(ANSI_GREEN, &row));
+    } else if snap.projects.is_empty() {
+        right_bot_lines.push(c(ANSI_MUTED, "(no projects registered yet — press p)"));
+    }
+
+    push_side_by_side(
+        (" Activity ", LEFT_HALF, &left_bot_lines),
+        (" Projects & Sessions ", RIGHT_HALF, &right_bot_lines),
+        c,
+        out,
+    );
+}
+
+fn render_projects_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
     out.push_str(&format!(
-        " {:<41} | {}\n",
-        format!("Tasks: {pct:>3}% {bar} {done_tasks}/{total_tasks}"),
-        stage_lines[2]
-    ));
-    out.push_str(&format!(
-        " {:<41} | {}\n",
-        format!("Active wrapped sessions: {}", count_running(&snap.sessions)),
-        stage_lines[3]
-    ));
-    out.push_str(&format!(" {:<41} | {}\n", "", stage_lines[4]));
-    out.push_str(&format!(
-        " {}\n",
-        c(
-            ANSI_MUTED,
-            "[a] Approve  [r] Refresh  [p] Projects  [w] Sessions  [?] Ask AI  [q] Quit"
+        "{}\n",
+        box_top(
+            " Projects Registry ([p] switch/add/rm, [i] init) ",
+            TOTAL_WIDTH,
+            c
         )
     ));
-    out.push_str(&format!("{}\n", "-".repeat(78)));
+    let header = format!(
+        "{:<4} {:<18} {:<12} {:<18} {}",
+        "#", "Name", "Harness", "Model", "Path"
+    );
+    out.push_str(&format!("{}\n", box_line(&header, TOTAL_WIDTH, c)));
+    if snap.projects.is_empty() {
+        out.push_str(&format!(
+            "{}\n",
+            box_line(&c(ANSI_MUTED, "(no projects registered)"), TOTAL_WIDTH, c)
+        ));
+    } else {
+        for (idx, p) in snap.projects.iter().enumerate() {
+            let is_active = snap.active_project.as_deref() == Some(p.name.as_str());
+            let row = format!(
+                "{:<4} {:<18} {:<12} {:<18} {}",
+                idx + 1,
+                truncate(&p.name, 18),
+                truncate(p.agent_preset.as_deref().unwrap_or("unset"), 12),
+                truncate(p.model.as_deref().unwrap_or("unset"), 18),
+                truncate(&p.path.display().to_string(), 34),
+            );
+            let styled = if is_active {
+                c(ANSI_SELECT, &pad_to(&row, TOTAL_WIDTH - 4))
+            } else {
+                row
+            };
+            out.push_str(&format!("{}\n", box_line(&styled, TOTAL_WIDTH, c)));
+        }
+    }
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+}
 
-    // Middle pane: Live App, Agent & Oracle Streams
-    out.push_str(" Live App, Agent & Oracle Streams\n");
+fn render_harnesses_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
+    out.push_str(&format!(
+        "{}\n",
+        box_top(
+            " Supported Harnesses ([h] select harness & live models) ",
+            TOTAL_WIDTH,
+            c
+        )
+    ));
+    let header = format!(
+        "{:<14} {:<14} {:<12} {}",
+        "Harness", "Type", "Detected", "Default Endpoint"
+    );
+    out.push_str(&format!("{}\n", box_line(&header, TOTAL_WIDTH, c)));
+    for h in HARNESS_CHOICES {
+        let active = snap.agent_label.eq_ignore_ascii_case(h.as_str());
+        let kind = if h.is_local_server() {
+            "local server"
+        } else if h.is_gui() {
+            "gui"
+        } else {
+            "cli"
+        };
+        let detected = if snap.installed_harnesses.iter().any(|k| k == h.as_str()) {
+            "yes"
+        } else {
+            "no"
+        };
+        let ep = h.default_endpoint().unwrap_or("-");
+        let row = format!("{:<14} {:<14} {:<12} {}", h.as_str(), kind, detected, ep);
+        let styled = if active {
+            c(ANSI_SELECT, &pad_to(&row, TOTAL_WIDTH - 4))
+        } else {
+            row
+        };
+        out.push_str(&format!("{}\n", box_line(&styled, TOTAL_WIDTH, c)));
+    }
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
+}
+
+fn render_streams_tab(snap: &TuiSnapshot, c: &dyn Fn(&str, &str) -> String, out: &mut String) {
+    out.push_str(&format!(
+        "{}\n",
+        box_top(" Live Ledger, Oracle & Agent Streams ", TOTAL_WIDTH, c)
+    ));
     if snap.blocks.is_empty() && snap.sessions.is_empty() {
         out.push_str(&format!(
-            "  {}\n",
-            c(
-                ANSI_MUTED,
-                "[idle] waiting for ledger blocks or wrapped sessions..."
+            "{}\n",
+            box_line(
+                &c(
+                    ANSI_MUTED,
+                    "[idle] waiting for ledger blocks or wrapped sessions..."
+                ),
+                TOTAL_WIDTH,
+                c
             )
         ));
     } else {
-        for blk in snap.blocks.iter().rev().take(6).rev() {
+        for blk in snap.blocks.iter().rev().take(12).rev() {
             let (source, badge, badge_color, desc) = classify_block(&blk.tx);
             let hash_short = ledger_proto::block_hash(blk)
                 .map(|h| short_hex(&h))
                 .unwrap_or_else(|_| "--------".to_string());
-            out.push_str(&format!(
-                "  H{:<4} [{:<7}] {hash_short} {:<38} {}\n",
+            let row = format!(
+                "H{:<4} [{:<7}] {hash_short} {:<56} {}",
                 blk.header.height,
                 source,
-                truncate(&desc, 38),
+                truncate(&desc, 56),
                 c(badge_color, badge)
-            ));
+            );
+            out.push_str(&format!("{}\n", box_line(&row, TOTAL_WIDTH, c)));
         }
-        for sess in snap.sessions.iter().rev().take(3) {
+        for sess in snap.sessions.iter().rev().take(4) {
             let badge_color = if sess.status == "running" {
                 ANSI_GREEN
             } else {
                 ANSI_MUTED
             };
-            out.push_str(&format!(
-                "  LIVE  [{:<7}] {:<8} {:<38} {}\n",
+            let row = format!(
+                "LIVE  [{:<7}] {:<8} {:<56} {}",
                 truncate(&sess.harness, 7),
                 truncate(&sess.id, 8),
-                truncate(&sess.worktree.display().to_string(), 38),
+                truncate(&sess.worktree.display().to_string(), 56),
                 c(
                     badge_color,
                     &format!("[{}]", sess.status.to_ascii_uppercase())
                 )
-            ));
+            );
+            out.push_str(&format!("{}\n", box_line(&row, TOTAL_WIDTH, c)));
         }
     }
-    out.push_str(&format!("{}\n", "-".repeat(78)));
-
-    // Bottom pane: Interactive Workspace & Guided Next Step
-    out.push_str(" Interactive Workspace & Guided Next Step\n");
-    out.push_str(&format!("  * Next Step: {}\n", rec.prompt));
-    out.push_str(&format!(
-        "  {}\n",
-        c(ANSI_CYAN, &format!("axL ({}) >", snap.project_name))
-    ));
-    out
+    out.push_str(&format!("{}\n", box_bottom(TOTAL_WIDTH, c)));
 }
 
 /// Runs `axL tui` (single snapshot with `--once`, or interactive command loop otherwise).
@@ -210,6 +526,34 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
     reader: &mut R,
     out: &mut W,
 ) -> Result<(), CliError> {
+    let mut prompt = |label: &str| prompt_new_passphrase_tty(label);
+    run_tui_with_hooks(
+        axl_home,
+        cfg,
+        once,
+        plain,
+        allow_plaintext_key,
+        None,
+        &mut prompt,
+        reader,
+        out,
+    )
+}
+
+/// Internal TUI runner with injectable keys directory and passphrase prompter for unit tests.
+// Test-injection entry point keeping `run_tui` signature clean and stable.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_tui_with_hooks<R: BufRead, W: Write>(
+    axl_home: &Path,
+    cfg: Option<&LoadedConfig>,
+    once: bool,
+    plain: bool,
+    allow_plaintext_key: bool,
+    keys_dir_override: Option<&Path>,
+    prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<(), CliError> {
     let color = !plain;
     let exe_path = std::env::current_exe().unwrap_or_default();
     let install_label = if is_local_install(&exe_path) {
@@ -217,11 +561,33 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
     } else {
         "Global CLI"
     };
+    let installed_harnesses: Vec<String> =
+        detect_installed_harnesses(std::env::var_os("PATH").as_deref())
+            .into_iter()
+            .map(|h| h.kind.as_str().to_string())
+            .collect();
+
+    let mut active_tab = TuiTab::Dashboard;
+    let mut status_line: Option<String> = None;
+    let mut managed: Option<ManagedSupervisor> = None;
+    let mut dynamic_cfg: Option<LoadedConfig> = cfg.cloned();
 
     loop {
-        let registry = load_registry(axl_home)?;
+        let mut registry = load_registry(axl_home)?;
         let sessions = load_sessions(axl_home)?.sessions;
-        let snap = build_snapshot(&registry, cfg, sessions, install_label);
+        let effective_cfg = dynamic_cfg.as_ref().or(cfg);
+        let snap = build_snapshot(
+            &registry,
+            effective_cfg,
+            sessions,
+            install_label,
+            &installed_harnesses,
+            active_tab,
+            status_line.clone(),
+        );
+        if color && !once {
+            write!(out, "{ANSI_CLEAR}")?;
+        }
         write!(out, "{}", render_tui_frame(&snap, color))?;
         out.flush()?;
         if once {
@@ -233,10 +599,119 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
             break;
         }
         let cmd = line.trim();
+        status_line = None;
         match cmd {
             "q" | "quit" | "exit" => break,
+            "1" => active_tab = TuiTab::Dashboard,
+            "2" => active_tab = TuiTab::Projects,
+            "3" => active_tab = TuiTab::Harnesses,
+            "4" => active_tab = TuiTab::Streams,
             "p" | "projects" => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let switched = prompt_for_project(&mut registry, &cwd, axl_home, reader, out)?;
+                dynamic_cfg = discover_project_config(&switched)?;
+                status_line = Some(format!("Switched project to '{}'", switched.name));
                 writeln!(out, "{}", crate::registry::format_projects_table(&registry))?;
+            }
+            "h" | "harness" | "model" => {
+                if let Some(active) = registry.active_project().cloned() {
+                    let updated = prompt_for_harness_and_model(
+                        &mut registry,
+                        &active.name,
+                        axl_home,
+                        reader,
+                        out,
+                    )?;
+                    status_line = Some(format!(
+                        "Harness: {} | Model: {}",
+                        updated.agent_preset.as_deref().unwrap_or("unset"),
+                        updated.model.as_deref().unwrap_or("unset")
+                    ));
+                } else {
+                    status_line =
+                        Some("No active project. Press [p] to add/select one.".to_string());
+                }
+            }
+            "i" | "init" => {
+                if let Some(mut active) = registry.active_project().cloned() {
+                    match init_project_from_wizard(&active, keys_dir_override, prompt_fn) {
+                        Ok(loaded) => {
+                            active.config_path = Some(loaded.config_path.clone());
+                            registry.upsert(active.clone(), true);
+                            save_registry(axl_home, &registry)?;
+                            status_line = Some(format!(
+                                "Initialized '{}' at {}",
+                                active.name,
+                                loaded.config_path.display()
+                            ));
+                            dynamic_cfg = Some(loaded);
+                        }
+                        Err(err) => {
+                            status_line = Some(format!("Init failed: {err}"));
+                        }
+                    }
+                } else {
+                    status_line = Some("Select or add a project first with [p].".to_string());
+                }
+            }
+            "u" | "up" => {
+                if managed.is_some() {
+                    status_line = Some("Daemons are already running inside this GUI.".to_string());
+                } else if let Some(loaded) = effective_cfg.cloned() {
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let stop_clone = Arc::clone(&stop);
+                    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("axL"));
+                    let handle = thread::spawn(move || {
+                        let opts = UpOptions {
+                            worker: None,
+                            workers: 1,
+                            worker_cmd: None,
+                            worker_args: Vec::new(),
+                            lease_secs: 900,
+                            sandbox: SandboxMode::None,
+                            mock_verus: false,
+                            verus_bin: None,
+                            verify_cmd: None,
+                            verify_args: Vec::new(),
+                            oracle_timeout_secs: None,
+                            oracle_rlimit: None,
+                            holdout_cmd: None,
+                            holdout_args: Vec::new(),
+                            vacuity_cmd: None,
+                            vacuity_args: Vec::new(),
+                            mutation_cmd: None,
+                            mutation_args: Vec::new(),
+                            bench_cmd: None,
+                            bench_args: Vec::new(),
+                            no_swarm: true,
+                            http_addr: None,
+                            api_token: None,
+                            tls_cert: None,
+                            tls_key: None,
+                            tls_client_ca: None,
+                            assistant_cmd: None,
+                            assistant_args: Vec::new(),
+                        };
+                        let mut sink = io::sink();
+                        let _ = run_up(&exe, &loaded, &opts, &stop_clone, &mut sink);
+                    });
+                    managed = Some(ManagedSupervisor { stop, handle });
+                    status_line = Some(
+                        "Started background ledgerd + verus-oracle (press [x] to stop)."
+                            .to_string(),
+                    );
+                } else {
+                    status_line =
+                        Some("Project not initialized yet. Press [i] to init first.".to_string());
+                }
+            }
+            "x" | "stop" => {
+                if let Some(sup) = managed.take() {
+                    sup.stop_and_join();
+                    status_line = Some("Stopped GUI-managed daemons.".to_string());
+                } else {
+                    status_line = Some("No GUI-managed daemons running.".to_string());
+                }
             }
             "w" | "sessions" | "ps" => {
                 let sreg = load_sessions(axl_home)?;
@@ -257,10 +732,10 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
                 let normalized = normalize_dragged_path(other);
                 let maybe_path = Path::new(&normalized);
                 if maybe_path.is_file() {
-                    if snap.phase == Some(WorkflowPhase::Uninitialized) && cfg.is_some() {
+                    if snap.phase == Some(WorkflowPhase::Uninitialized) && effective_cfg.is_some() {
                         submit_intent_in_tui(
                             axl_home,
-                            cfg,
+                            effective_cfg,
                             maybe_path.to_path_buf(),
                             allow_plaintext_key,
                             out,
@@ -284,11 +759,15 @@ pub(crate) fn run_tui_with_key_mode<R: BufRead, W: Write>(
                 } else {
                     writeln!(
                         out,
-                        "Unknown TUI action '{other}'. Use a, r, p, w, ?, or q."
+                        "Unknown TUI action '{other}'. Use i, u, x, p, h, a, w, r, 1-4, ?, or q."
                     )?;
                 }
             }
         }
+    }
+
+    if let Some(sup) = managed.take() {
+        sup.stop_and_join();
     }
     Ok(())
 }
@@ -328,6 +807,9 @@ fn build_snapshot(
     cfg: Option<&LoadedConfig>,
     sessions: Vec<SessionEntry>,
     install_label: &'static str,
+    installed_harnesses: &[String],
+    active_tab: TuiTab,
+    status_line: Option<String>,
 ) -> TuiSnapshot {
     let active = registry.active_project();
     let (project_index, project_total) = registry.active_position().unwrap_or((1, 1));
@@ -342,11 +824,14 @@ fn build_snapshot(
     let agent_label = active
         .and_then(|p| p.agent_preset.clone())
         .unwrap_or_else(|| "unset".to_string());
+    let model_label = active
+        .and_then(|p| p.model.clone())
+        .unwrap_or_else(|| "unset".to_string());
     let sandbox_label = active
         .and_then(|p| p.sandbox.clone())
         .unwrap_or_else(|| "none".to_string());
 
-    let (phase, height, tasks, blocks) = cfg
+    let (phase, height, tasks, blocks, daemon_running) = cfg
         .and_then(|c| LedgerClient::connect(&c.config.propose_addr).ok())
         .map(|client| {
             let state = match client.get_state().ok() {
@@ -355,56 +840,223 @@ fn build_snapshot(
                     height,
                     tasks,
                     ..
-                }) => (Some(phase), height, tasks),
-                _ => (None, 0, Vec::new()),
+                }) => (Some(phase), height, tasks, true),
+                _ => (None, 0, Vec::new(), false),
             };
             let blocks = client.get_blocks(0).unwrap_or_default();
-            (state.0, state.1, state.2, blocks)
+            (state.0, state.1, state.2, blocks, state.3)
         })
-        .unwrap_or((None, 0, Vec::new(), Vec::new()));
+        .unwrap_or((None, 0, Vec::new(), Vec::new(), false));
 
     TuiSnapshot {
         project_name,
         project_index,
         project_total,
         agent_label,
+        model_label,
         sandbox_label,
         install_label,
+        is_initialized: cfg.is_some(),
+        daemon_running,
         phase,
         height,
         tasks,
         blocks,
         sessions,
+        projects: registry.projects.clone(),
+        active_project: registry.active.clone(),
+        installed_harnesses: installed_harnesses.to_vec(),
+        active_tab,
+        status_line,
     }
 }
 
-fn render_velocity_sparkline(blocks: &[Block]) -> String {
-    const BARS: &[char] = &['_', '.', ':', '-', '=', '+', '*', '#'];
+fn velocity_series(blocks: &[Block]) -> Vec<u8> {
     if blocks.is_empty() {
-        return "Velocity: [................] (no blocks)".to_string();
+        return vec![0; 16];
     }
-    let window: Vec<char> = blocks
+    blocks
         .iter()
         .rev()
-        .take(16)
+        .take(32)
         .rev()
         .map(|b| match b.tx {
-            Tx::ProofVerified { .. } | Tx::ProofVerifiedWithMetrics { .. } => BARS[7],
-            Tx::ProofCandidate { .. } => BARS[5],
-            Tx::ProofRejected { .. } => BARS[2],
-            Tx::LockClaim { .. } => BARS[4],
-            Tx::BlueprintConfirmed { .. } | Tx::DagConfirmed { .. } => BARS[6],
-            _ => BARS[3],
+            Tx::ProofVerified { .. } | Tx::ProofVerifiedWithMetrics { .. } => 100,
+            Tx::BlueprintConfirmed { .. } | Tx::DagConfirmed { .. } => 85,
+            Tx::ProofCandidate { .. } => 70,
+            Tx::LockClaim { .. } => 55,
+            Tx::ProofRejected { .. } => 30,
+            _ => 45,
         })
-        .collect();
-    let s: String = window.into_iter().collect();
-    format!("Velocity: [{s:<16}] ({} blocks)", blocks.len())
+        .collect()
+}
+
+fn verification_series(blocks: &[Block]) -> Vec<u8> {
+    if blocks.is_empty() {
+        return vec![0; 16];
+    }
+    let mut running: u32 = 0;
+    let total = blocks.len().max(1) as u32;
+    blocks
+        .iter()
+        .map(|b| {
+            if matches!(
+                b.tx,
+                Tx::ProofVerified { .. }
+                    | Tx::ProofVerifiedWithMetrics { .. }
+                    | Tx::WorkVerified { .. }
+                    | Tx::BlueprintSealed { .. }
+            ) {
+                running += 1;
+            }
+            ((running * 100) / total).min(100) as u8
+        })
+        .collect()
+}
+
+fn stream_activity_series(blocks: &[Block], sessions: &[SessionEntry]) -> Vec<u8> {
+    let base = (count_running(sessions) as u8).saturating_mul(25).min(100);
+    if blocks.is_empty() {
+        return vec![base; 16];
+    }
+    blocks
+        .iter()
+        .rev()
+        .take(24)
+        .rev()
+        .map(|b| match b.tx {
+            Tx::LockClaim { .. } | Tx::ProofCandidate { .. } => base.max(70),
+            Tx::ProofVerified { .. } | Tx::ProofVerifiedWithMetrics { .. } => base.max(90),
+            _ => base.max(25),
+        })
+        .collect()
+}
+
+fn render_braille_chart(
+    values: &[u8],
+    width: usize,
+    rows: usize,
+    color_code: &str,
+    c: &dyn Fn(&str, &str) -> String,
+) -> Vec<String> {
+    const DOTS: [char; 9] = ['⠀', '⡀', '⣀', '⣄', '⣤', '⣦', '⣶', '⣷', '⣿'];
+    let mut lines = Vec::with_capacity(rows);
+    for r in 0..rows {
+        let row_from_bottom = rows - 1 - r;
+        let lo = (row_from_bottom * 100) / rows;
+        let hi = ((row_from_bottom + 1) * 100) / rows;
+        let mut s = String::with_capacity(width);
+        for x in 0..width {
+            let v = if values.is_empty() {
+                0usize
+            } else {
+                let idx = (x * values.len()) / width.max(1);
+                usize::from(values[idx.min(values.len() - 1)])
+            };
+            let level = if v <= lo {
+                if row_from_bottom == 0 {
+                    1
+                } else {
+                    0
+                }
+            } else if v >= hi {
+                8
+            } else {
+                (((v - lo) * 8) / (hi - lo).max(1)).clamp(1, 8)
+            };
+            s.push(DOTS[level]);
+        }
+        lines.push(c(color_code, &s));
+    }
+    lines
+}
+
+type PaneSpec<'a> = (&'a str, usize, &'a [String]);
+
+fn push_side_by_side(
+    left: PaneSpec<'_>,
+    right: PaneSpec<'_>,
+    c: &dyn Fn(&str, &str) -> String,
+    out: &mut String,
+) {
+    let (left_title, left_w, left_lines) = left;
+    let (right_title, right_w, right_lines) = right;
+    out.push_str(&format!(
+        "{} {}\n",
+        box_top(left_title, left_w, c),
+        box_top(right_title, right_w, c)
+    ));
+    let height = left_lines.len().max(right_lines.len());
+    for i in 0..height {
+        let l = left_lines.get(i).map(String::as_str).unwrap_or("");
+        let r = right_lines.get(i).map(String::as_str).unwrap_or("");
+        out.push_str(&format!(
+            "{} {}\n",
+            box_line(l, left_w, c),
+            box_line(r, right_w, c)
+        ));
+    }
+    out.push_str(&format!(
+        "{} {}\n",
+        box_bottom(left_w, c),
+        box_bottom(right_w, c)
+    ));
+}
+
+fn box_top(title: &str, width: usize, c: &dyn Fn(&str, &str) -> String) -> String {
+    let title_len = title.chars().count();
+    let dashes = width.saturating_sub(title_len + 2);
+    c(ANSI_BORDER, &format!("┌{title}{}┐", "─".repeat(dashes)))
+}
+
+fn box_bottom(width: usize, c: &dyn Fn(&str, &str) -> String) -> String {
+    c(
+        ANSI_BORDER,
+        &format!("└{}┘", "─".repeat(width.saturating_sub(2))),
+    )
+}
+
+fn box_line(content: &str, width: usize, c: &dyn Fn(&str, &str) -> String) -> String {
+    let inner = width.saturating_sub(4);
+    let vis = visible_len(content);
+    let padded = if vis >= inner {
+        content.to_string()
+    } else {
+        format!("{content}{}", " ".repeat(inner - vis))
+    };
+    format!("{} {padded} {}", c(ANSI_BORDER, "│"), c(ANSI_BORDER, "│"))
+}
+
+fn visible_len(s: &str) -> usize {
+    let mut len = 0usize;
+    let mut in_escape = false;
+    for ch in s.chars() {
+        if in_escape {
+            if ch == 'm' {
+                in_escape = false;
+            }
+        } else if ch == '\x1b' {
+            in_escape = true;
+        } else {
+            len += 1;
+        }
+    }
+    len
+}
+
+fn pad_to(s: &str, width: usize) -> String {
+    let vis = visible_len(s);
+    if vis >= width {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(width - vis))
+    }
 }
 
 fn render_progress_bar(pct: usize, width: usize) -> String {
     let filled = (pct.min(100) * width) / 100;
     let empty = width.saturating_sub(filled);
-    format!("[{}{}]", "#".repeat(filled), "-".repeat(empty))
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
 }
 
 fn phase_to_stage_index(phase: Option<WorkflowPhase>) -> usize {
@@ -419,18 +1071,28 @@ fn phase_to_stage_index(phase: Option<WorkflowPhase>) -> usize {
     }
 }
 
-fn format_stage_line(
+fn format_gate_row(
     num: usize,
     label: &str,
     active_stage: usize,
-    colorize: &dyn Fn(&str, &str) -> String,
+    next_hint: &str,
+    c: &dyn Fn(&str, &str) -> String,
 ) -> String {
     if active_stage > num {
-        colorize(ANSI_GREEN, &format!("[x] {num}. {label}"))
+        c(
+            ANSI_GREEN,
+            &format!("[x] {num}. {:<13} {:<10} {}", label, "DONE", next_hint),
+        )
     } else if active_stage == num {
-        colorize(ANSI_CYAN, &format!("[*] {num}. {label} [active]"))
+        c(
+            ANSI_CYAN,
+            &format!("[*] {num}. {:<13} {:<10} {}", label, "ACTIVE", next_hint),
+        )
     } else {
-        colorize(ANSI_MUTED, &format!("[ ] {num}. {label}"))
+        c(
+            ANSI_MUTED,
+            &format!("[ ] {num}. {:<13} {:<10} {}", label, "PENDING", next_hint),
+        )
     }
 }
 

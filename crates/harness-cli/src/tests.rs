@@ -3593,8 +3593,11 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
         project_index: 1,
         project_total: 1,
         agent_label: "codex".to_string(),
+        model_label: "o3".to_string(),
         sandbox_label: "none".to_string(),
         install_label: "Global CLI",
+        is_initialized: true,
+        daemon_running: true,
         phase: Some(WorkflowPhase::AutonomousExecution),
         height: 4,
         tasks: vec![ledger_core::TaskState {
@@ -3622,25 +3625,56 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
             started_unix_secs: 1,
             status: "running".to_string(),
         }],
+        projects: vec![crate::registry::ProjectEntry {
+            name: "sample-app".to_string(),
+            path: proj.clone(),
+            config_path: Some(proj.join(".axiomledger/config.json")),
+            agent_preset: Some("codex".to_string()),
+            model: Some("o3".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        }],
+        active_project: Some("sample-app".to_string()),
+        installed_harnesses: vec!["codex".to_string(), "ollama".to_string()],
+        active_tab: crate::tui::TuiTab::Dashboard,
+        status_line: None,
     };
     let plain_frame = render_tui_frame(&snap, false);
-    assert!(plain_frame.contains("Verification & Commit Velocity"));
-    assert!(plain_frame.contains("Pipeline & Quick Actions"));
-    assert!(plain_frame.contains("4. Build [active]"));
+    assert!(plain_frame.contains("Velocity & Commits"));
+    assert!(plain_frame.contains("Pipeline & Gates"));
+    assert!(plain_frame.contains("Projects & Sessions"));
+    assert!(plain_frame.contains("Build / Ship"));
     assert!(plain_frame.contains("100%"));
-    assert!(plain_frame.contains("[RUNNING]"));
+    assert!(plain_frame.contains("RUNNING"));
     assert!(!plain_frame.contains("\x1b["));
 
     let color_frame = render_tui_frame(&snap, true);
     assert!(color_frame.contains("\x1b["));
 
-    // Interactive TUI loop handles p, w, a, ?, unknown, r, and q cleanly.
-    let mut tui_in = Cursor::new("p\nw\na\n? status\nbogus\nr\nq\n");
+    // All 4 btm workspace tabs render cleanly.
+    let mut tab_snap = snap.clone();
+    for (tab, needle) in [
+        (crate::tui::TuiTab::Projects, "Projects Registry"),
+        (crate::tui::TuiTab::Harnesses, "Supported Harnesses"),
+        (
+            crate::tui::TuiTab::Streams,
+            "Live Ledger, Oracle & Agent Streams",
+        ),
+    ] {
+        tab_snap.active_tab = tab;
+        assert!(render_tui_frame(&tab_snap, true).contains(needle));
+    }
+
+    // Interactive TUI loop handles 1-4, p, h, u, x, w, a, ?, unknown, r, and q cleanly.
+    let mut tui_in = Cursor::new("2\n3\n4\n1\np\n\nh\n1\n1\nu\nx\nw\na\n? status\nbogus\nr\nq\n");
     let mut tui_out = Vec::new();
     run_tui(&home, None, false, true, &mut tui_in, &mut tui_out).expect("tui loop");
     let tui_text = String::from_utf8(tui_out).expect("utf8");
     assert!(tui_text.contains("Suggested:"));
     assert!(tui_text.contains("Unknown TUI action 'bogus'"));
+    assert!(tui_text.contains("Project not initialized yet"));
+    assert!(tui_text.contains("No GUI-managed daemons running"));
 }
 
 #[test]
@@ -3685,8 +3719,8 @@ fn axl_cli_new_subcommands_dispatch_cleanly() {
 
     // `tui --once --plain` renders a clean single-frame dashboard.
     let tui_once = run_cli(&["axL", "tui", "--once", "--plain"]).expect("tui once");
-    assert!(tui_once.contains("axL v"));
-    assert!(tui_once.contains("Interactive Workspace & Guided Next Step"));
+    assert!(tui_once.contains("[1:Dash]"));
+    assert!(tui_once.contains("Pipeline & Gates"));
 }
 
 #[test]
@@ -3883,7 +3917,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
         plain: true,
     })
     .expect("tui once")
-    .contains("axL v"));
+    .contains("[1:Dash]"));
 
     // Spawn a real detached process, verify `ps` + `stop` terminate it cleanly.
     let sleep_cmd = if cfg!(windows) {
@@ -4070,17 +4104,50 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 project_index: 1,
                 project_total: 1,
                 agent_label: "codex".to_string(),
+                model_label: "o3".to_string(),
                 sandbox_label: "none".to_string(),
                 install_label: "Local CLI",
+                is_initialized: true,
+                daemon_running: true,
                 phase,
                 height: 11,
                 tasks: Vec::new(),
                 blocks: blocks.clone(),
                 sessions: Vec::new(),
+                projects: Vec::new(),
+                active_project: None,
+                installed_harnesses: Vec::new(),
+                active_tab: crate::tui::TuiTab::Streams,
+                status_line: None,
             },
             true,
         );
-        assert!(frame.contains("Velocity:"));
+        assert!(frame.contains("Live Ledger, Oracle & Agent Streams"));
+        let dash_frame = render_tui_frame(
+            &TuiSnapshot {
+                project_name: "proj-one".to_string(),
+                project_index: 1,
+                project_total: 1,
+                agent_label: "codex".to_string(),
+                model_label: "o3".to_string(),
+                sandbox_label: "none".to_string(),
+                install_label: "Local CLI",
+                is_initialized: true,
+                daemon_running: true,
+                phase,
+                height: 11,
+                tasks: Vec::new(),
+                blocks: blocks.clone(),
+                sessions: Vec::new(),
+                projects: Vec::new(),
+                active_project: None,
+                installed_harnesses: Vec::new(),
+                active_tab: crate::tui::TuiTab::Dashboard,
+                status_line: None,
+            },
+            true,
+        );
+        assert!(dash_frame.contains("Velocity & Commits"));
     }
 
     // Render earlier blocks too (IntentSubmitted..LockClaim) plus a long session path to exercise
@@ -4091,8 +4158,11 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             project_index: 1,
             project_total: 1,
             agent_label: "codex".to_string(),
+            model_label: "o3".to_string(),
             sandbox_label: "none".to_string(),
             install_label: "Local CLI",
+            is_initialized: true,
+            daemon_running: false,
             phase: Some(WorkflowPhase::AwaitingBlueprintConfirm),
             height: 5,
             tasks: Vec::new(),
@@ -4110,6 +4180,11 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
                 started_unix_secs: 1,
                 status: "exited".to_string(),
             }],
+            projects: Vec::new(),
+            active_project: None,
+            installed_harnesses: Vec::new(),
+            active_tab: crate::tui::TuiTab::Streams,
+            status_line: Some("Ready".to_string()),
         },
         false,
     );
@@ -4282,13 +4357,21 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             project_index: 1,
             project_total: 1,
             agent_label: "codex".to_string(),
+            model_label: "o3".to_string(),
             sandbox_label: "none".to_string(),
             install_label: "Global CLI",
+            is_initialized: true,
+            daemon_running: true,
             phase: Some(WorkflowPhase::AutonomousExecution),
             height: 12,
             tasks: Vec::new(),
             blocks: blocks[11..].to_vec(),
             sessions: Vec::new(),
+            projects: Vec::new(),
+            active_project: None,
+            installed_harnesses: Vec::new(),
+            active_tab: crate::tui::TuiTab::Streams,
+            status_line: None,
         },
         false,
     );
@@ -5240,5 +5323,130 @@ fn axl_tui_accepts_dragged_intent_md_and_goal_notes() {
     assert!(live_text.contains("Unknown TUI action 'bogus'"));
     assert!(live_text.contains("Goal noted."));
     assert!(live_text.contains("Submitted Gate 1 intent from"));
-    assert!(live_text.contains("Stage: 2. Review"));
+    assert!(live_text.contains("2. Review"));
+}
+
+#[test]
+fn axl_tui_gui_init_up_stop_and_tabs_work() {
+    use crate::registry::{load_registry, save_registry, ProjectEntry, ProjectRegistry};
+    use crate::tui::run_tui_with_hooks;
+    use std::io::Cursor;
+
+    let tmp = TempDir::new("axl-tui-gui-controls");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("gui-app");
+    let ext_keys = tmp.path.join("ext-keys");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+
+    let mut reg = ProjectRegistry::default();
+    reg.upsert(
+        ProjectEntry {
+            name: "gui-app".to_string(),
+            path: proj.clone(),
+            config_path: None,
+            agent_preset: Some("antigravity".to_string()),
+            model: Some("gemini-helium-high".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    save_registry(&home, &reg).expect("save reg");
+
+    let mut out = Vec::new();
+    let mut prompt = |_label: &str| Ok("gui-passphrase-123".to_string());
+    // Uninitialized -> show INIT PROJECT, press [i] to init, press [2],[3],[4],[1],
+    // press [u] to start supervisor, [u] again (already running), [x] to stop, [q] to quit.
+    let input = "i\n2\n3\n4\n1\nu\nu\nx\nq\n";
+    run_tui_with_hooks(
+        &home,
+        None,
+        false,
+        true,
+        false,
+        Some(&ext_keys),
+        &mut prompt,
+        &mut Cursor::new(input),
+        &mut out,
+    )
+    .expect("gui controls run");
+    let text = String::from_utf8(out).expect("utf8");
+    assert!(text.contains("INIT PROJECT"));
+    assert!(text.contains("Initialized 'gui-app'"));
+    assert!(text.contains("Projects Registry"));
+    assert!(text.contains("Supported Harnesses"));
+    assert!(text.contains("Live Ledger, Oracle & Agent Streams"));
+    assert!(text.contains("Started background ledgerd + verus-oracle"));
+    assert!(text.contains("already running inside this GUI"));
+    assert!(text.contains("Stopped GUI-managed daemons"));
+    assert!(proj.join(".axiomledger").join("config.json").is_file());
+    assert!(ext_keys.join("human.key").is_file());
+
+    let reloaded = load_registry(&home).expect("reload reg");
+    assert!(reloaded
+        .find("gui-app")
+        .expect("gui-app")
+        .config_path
+        .is_some());
+
+    // Empty-registry TUI exercises no-active-project [h]/[i] messages, color clear screen,
+    // and empty Dashboard/Projects/Streams tab branches.
+    let empty_home = tmp.path.join(".axl-empty");
+    let mut empty_out = Vec::new();
+    run_tui_with_hooks(
+        &empty_home,
+        None,
+        false,
+        false,
+        false,
+        Some(&ext_keys),
+        &mut prompt,
+        &mut Cursor::new("h\ni\n2\n3\n4\n1\nq\n"),
+        &mut empty_out,
+    )
+    .expect("empty gui run");
+    let empty_text = String::from_utf8(empty_out).expect("utf8");
+    assert!(empty_text.contains("\x1b[2J\x1b[H"));
+    assert!(empty_text.contains("No active project"));
+    assert!(empty_text.contains("Select or add a project first"));
+    assert!(empty_text.contains("(no projects registered)"));
+    assert!(empty_text.contains("[idle] waiting for ledger blocks"));
+    assert!(empty_text.contains("no projects registered yet"));
+
+    // Init failure inside TUI (project path points to a regular file) shows status error without crashing.
+    let bad_path = tmp.path.join("not-a-dir");
+    fs::write(&bad_path, "file").expect("write file");
+    let bad_home = tmp.path.join(".axl-bad");
+    let mut bad_reg = ProjectRegistry::default();
+    bad_reg.upsert(
+        ProjectEntry {
+            name: "bad-app".to_string(),
+            path: bad_path,
+            config_path: None,
+            agent_preset: Some("ollama".to_string()),
+            model: Some("qwen3:8b".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    save_registry(&bad_home, &bad_reg).expect("save bad reg");
+    let mut bad_out = Vec::new();
+    run_tui_with_hooks(
+        &bad_home,
+        None,
+        false,
+        true,
+        false,
+        Some(&ext_keys),
+        &mut prompt,
+        &mut Cursor::new("i\nq\n"),
+        &mut bad_out,
+    )
+    .expect("bad init handled");
+    assert!(String::from_utf8(bad_out)
+        .expect("utf8")
+        .contains("Init failed:"));
 }

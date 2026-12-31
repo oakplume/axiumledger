@@ -290,7 +290,9 @@ pub(crate) fn run_guided_wizard_with_prompt<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn discover_project_config(chosen: &ProjectEntry) -> Result<Option<LoadedConfig>, CliError> {
+pub(crate) fn discover_project_config(
+    chosen: &ProjectEntry,
+) -> Result<Option<LoadedConfig>, CliError> {
     match chosen.config_path.as_deref() {
         Some(path) if path.is_file() => discover_config(Some(path), &chosen.path),
         _ => discover_config(None, &chosen.path),
@@ -306,7 +308,7 @@ fn query_live_phase(cfg: Option<&LoadedConfig>) -> Option<WorkflowPhase> {
         })
 }
 
-fn init_project_from_wizard(
+pub(crate) fn init_project_from_wizard(
     chosen: &ProjectEntry,
     keys_dir_override: Option<&Path>,
     prompt_fn: &mut dyn FnMut(&str) -> Result<String, CliError>,
@@ -417,7 +419,7 @@ fn ensure_project_for_cwd(
     Ok(entry)
 }
 
-fn prompt_for_project<R: BufRead, W: Write>(
+pub(crate) fn prompt_for_project<R: BufRead, W: Write>(
     registry: &mut ProjectRegistry,
     cwd: &Path,
     axl_home: &Path,
