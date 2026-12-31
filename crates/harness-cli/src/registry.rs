@@ -34,6 +34,8 @@ pub struct ProjectEntry {
     pub sandbox: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
 }
 
 /// Multi-project registry persisted at `~/.axl/projects.json` (similar to `firebase use`).
@@ -147,6 +149,27 @@ impl ProjectRegistry {
             .find(|p| p.name == selector || p.path == target_path)
     }
 
+    /// Updates saved harness, model, and optional local endpoint defaults for `name`.
+    pub fn update_harness_selection(
+        &mut self,
+        name: &str,
+        harness: Option<String>,
+        model: Option<String>,
+        endpoint_url: Option<String>,
+    ) -> Result<(), CliError> {
+        let entry = self
+            .projects
+            .iter_mut()
+            .find(|p| p.name == name)
+            .ok_or_else(|| CliError::InvalidArgument(format!("unknown project '{name}'")))?;
+        if let Some(h) = harness {
+            entry.agent_preset = Some(h);
+        }
+        entry.model = model;
+        entry.endpoint_url = endpoint_url;
+        Ok(())
+    }
+
     /// Updates saved agent/model defaults for `name`.
     pub fn update_agent_defaults(
         &mut self,
@@ -166,6 +189,23 @@ impl ProjectRegistry {
             entry.model = Some(m);
         }
         Ok(())
+    }
+
+    /// Removes a registered project by name or exact directory path.
+    pub fn remove(&mut self, selector: &str) -> Result<ProjectEntry, CliError> {
+        let target_path = Path::new(selector);
+        let idx = self
+            .projects
+            .iter()
+            .position(|p| p.name == selector || p.path == target_path)
+            .ok_or_else(|| {
+                CliError::InvalidArgument(format!("project '{selector}' is not registered"))
+            })?;
+        let removed = self.projects.remove(idx);
+        if self.active.as_deref() == Some(removed.name.as_str()) {
+            self.active = self.projects.first().map(|p| p.name.clone());
+        }
+        Ok(removed)
     }
 
     /// Returns the 1-based index and total count of the active project for header display.

@@ -34,7 +34,7 @@ const STRIPPED_SECRET_ENV_VARS: &[&str] = &[
     "AXIOMLEDGER_API_TOKEN",
 ];
 
-/// Supported agent and desktop harness targets for `axL wrap` / `axL launch`.
+/// Supported agent, CLI, GUI, and local model server harness targets for `axL`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 pub enum HarnessKind {
     Antigravity,
@@ -43,6 +43,10 @@ pub enum HarnessKind {
     Cursor,
     Vscode,
     Opencode,
+    Ollama,
+    Lmstudio,
+    Vllm,
+    Sidecar,
     Custom,
 }
 
@@ -56,13 +60,50 @@ impl HarnessKind {
             Self::Cursor => "cursor",
             Self::Vscode => "vscode",
             Self::Opencode => "opencode",
+            Self::Ollama => "ollama",
+            Self::Lmstudio => "lmstudio",
+            Self::Vllm => "vllm",
+            Self::Sidecar => "sidecar",
             Self::Custom => "custom",
+        }
+    }
+
+    /// Parses a harness label (including aliases like `agy` and `vmstudio`/`lm-studio`).
+    pub fn from_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "antigravity" | "agy" => Some(Self::Antigravity),
+            "codex" => Some(Self::Codex),
+            "claude" | "claude-code" => Some(Self::Claude),
+            "cursor" => Some(Self::Cursor),
+            "vscode" | "code" => Some(Self::Vscode),
+            "opencode" => Some(Self::Opencode),
+            "ollama" => Some(Self::Ollama),
+            "lmstudio" | "lm-studio" | "vmstudio" => Some(Self::Lmstudio),
+            "vllm" => Some(Self::Vllm),
+            "sidecar" => Some(Self::Sidecar),
+            "custom" => Some(Self::Custom),
+            _ => None,
         }
     }
 
     /// Returns `true` for desktop GUI apps that hold single-instance profile locks.
     pub const fn is_gui(self) -> bool {
         matches!(self, Self::Antigravity | Self::Cursor | Self::Vscode)
+    }
+
+    /// Returns `true` for local HTTP model server harnesses (`ollama`, `lmstudio`, `vllm`).
+    pub const fn is_local_server(self) -> bool {
+        matches!(self, Self::Ollama | Self::Lmstudio | Self::Vllm)
+    }
+
+    /// Default local HTTP endpoint URL for local model servers.
+    pub const fn default_endpoint(self) -> Option<&'static str> {
+        match self {
+            Self::Ollama => Some("http://127.0.0.1:11434"),
+            Self::Lmstudio => Some("http://127.0.0.1:1234"),
+            Self::Vllm => Some("http://127.0.0.1:8000"),
+            _ => None,
+        }
     }
 
     /// Candidate executable names searched on `PATH` for this harness.
@@ -74,7 +115,10 @@ impl HarnessKind {
             Self::Cursor => &["cursor"],
             Self::Vscode => &["code"],
             Self::Opencode => &["opencode"],
-            Self::Custom => &[],
+            Self::Ollama => &["ollama"],
+            Self::Lmstudio => &["lms"],
+            Self::Vllm => &["vllm"],
+            Self::Sidecar | Self::Custom => &[],
         }
     }
 
@@ -187,6 +231,9 @@ pub fn detect_installed_harnesses(path_env: Option<&std::ffi::OsStr>) -> Vec<Det
         HarnessKind::Cursor,
         HarnessKind::Vscode,
         HarnessKind::Opencode,
+        HarnessKind::Ollama,
+        HarnessKind::Lmstudio,
+        HarnessKind::Vllm,
     ];
     let mut found = Vec::new();
     for kind in kinds {
@@ -466,9 +513,15 @@ pub fn format_detected_harnesses(detected: &[DetectedHarness]) -> String {
     }
     let mut out = String::new();
     for item in detected {
-        let mode = if item.kind.is_gui() { "gui" } else { "cli" };
+        let mode = if item.kind.is_local_server() {
+            "local"
+        } else if item.kind.is_gui() {
+            "gui"
+        } else {
+            "cli"
+        };
         out.push_str(&format!(
-            "  {:<12} ({mode}) {}\n",
+            "  {:<12} ({mode:<5}) {}\n",
             item.kind.as_str(),
             item.path.display()
         ));

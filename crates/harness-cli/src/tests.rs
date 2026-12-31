@@ -3290,6 +3290,7 @@ fn axl_registry_upsert_switch_table_and_local_install() {
             model: Some("codex-default".to_string()),
             sandbox: Some("none".to_string()),
             proxy_url: None,
+            endpoint_url: None,
         },
         false,
     );
@@ -3305,6 +3306,7 @@ fn axl_registry_upsert_switch_table_and_local_install() {
             model: None,
             sandbox: Some("none".to_string()),
             proxy_url: None,
+            endpoint_url: None,
         },
         true,
     );
@@ -3334,6 +3336,7 @@ fn axl_registry_upsert_switch_table_and_local_install() {
             model: Some("claude-default".to_string()),
             sandbox: Some("none".to_string()),
             proxy_url: None,
+            endpoint_url: None,
         },
         true,
     );
@@ -3542,17 +3545,18 @@ fn axl_guided_wizard_and_btm_tui_cover_all_phases_and_actions() {
     let intent_file = proj.join("intent.md");
     fs::write(&intent_file, "# Goal\n").expect("write intent");
 
-    // First interactive run registers cwd, chooses agent [2] (codex), and accepts dragged file path.
-    let mut input = Cursor::new(format!("2\n\"{}\"\n", intent_file.display()));
+    // First interactive run registers cwd, picks harness [2] (codex), picks model [1], and pastes file path.
+    let mut input = Cursor::new(format!("2\n1\n\"{}\"\n", intent_file.display()));
     let mut out = Vec::new();
     run_guided_wizard(&home, &proj, None, false, &mut input, &mut out).expect("wizard run 1");
     let text1 = String::from_utf8(out).expect("utf8");
     assert!(text1.contains("Registered current directory"));
-    assert!(text1.contains("codex"));
+    assert!(text1.contains("Harness:  codex"));
+    assert!(text1.contains("Step 2"));
     assert!(text1.contains("Selected artifact:"));
 
-    // Second run lists existing project, selects via 'a' add flow, picks agent 1, and prints note.
-    let mut input2 = Cursor::new("a\n\n1\nmy new goal\n");
+    // Second run lists existing project, selects via 'a' add flow, picks harness 10 (sidecar), and prints note.
+    let mut input2 = Cursor::new("a\n\n10\nmy new goal\n");
     let mut out2 = Vec::new();
     run_guided_wizard(&home, &proj, None, false, &mut input2, &mut out2).expect("wizard run 2");
     let text2 = String::from_utf8(out2).expect("utf8");
@@ -4208,6 +4212,7 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
             model: Some("codex-default".to_string()),
             sandbox: Some("none".to_string()),
             proxy_url: None,
+            endpoint_url: None,
         },
         true,
     );
@@ -4310,8 +4315,8 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
     assert!(String::from_utf8(wiz_noop_out)
         .expect("utf8")
         .contains("Suggested:"));
-    // Wizard picking unknown agent defaults to choice 1 (antigravity).
-    let mut wiz_default_agent_in = Cursor::new("99\nq\n");
+    // Wizard picking unknown agent defaults to harness 1 (antigravity), model [1], then quits.
+    let mut wiz_default_agent_in = Cursor::new("99\n1\nq\n");
     let mut wiz_default_agent_out = Vec::new();
     run_guided_wizard(
         &tmp.path.join(".axl-wiz-def"),
@@ -4408,4 +4413,655 @@ fn axl_coverage_home_dispatch_live_tui_detached_stop_and_wizard_branches() {
     .expect("init --local");
     assert!(init_local_out.contains("initialized="));
     assert!(local_proj.join(".axiomledger/keys/human.key").is_file());
+}
+
+#[test]
+fn axl_models_discovery_parsers_and_separate_harness_wizard() {
+    use crate::models::{
+        discover_models_for_harness, fallback_catalog, format_models_list, http_get_body,
+        parse_agy_models, parse_ollama_list, parse_ollama_tags_json, parse_openai_models_json,
+        parse_opencode_models, ModelDiscoveryResult, ModelOption, ModelSource,
+    };
+    use crate::wizard::{
+        prompt_for_harness_and_model, prompt_model_from_discovery, run_guided_wizard,
+    };
+    use crate::wrap::HarnessKind;
+    use crate::{execute_command_with_home, Command};
+    use std::io::Cursor;
+    use std::sync::atomic::AtomicBool;
+
+    // Exact `agy models` parser matching live CLI format.
+    let agy_out = "Fetching available models...\ngemini-helium-high\tGemini Helium (High)\ngemini-4-hydrogen-low\tGemini Hydrogen (Low)\n\n";
+    let agy_models = parse_agy_models(agy_out);
+    assert_eq!(agy_models.len(), 2);
+    assert_eq!(agy_models[0].id, "gemini-helium-high");
+    assert_eq!(agy_models[0].label, "Gemini Helium (High)");
+    assert_eq!(agy_models[0].source, ModelSource::LiveCli);
+
+    // Ollama `/api/tags` JSON + `ollama list` CLI parser.
+    let ollama_json = r#"{"models":[{"name":"qwen3:8b"},{"name":"phi4:mini"}]}"#;
+    let ollama_http = parse_ollama_tags_json(ollama_json);
+    assert_eq!(ollama_http.len(), 2);
+    assert_eq!(ollama_http[0].source, ModelSource::LiveHttp);
+    assert!(parse_ollama_tags_json("bad json").is_empty());
+
+    let ollama_cli = "NAME ID SIZE MODIFIED\nqwen3:8b abc 5GB now\n";
+    let ollama_parsed = parse_ollama_list(ollama_cli);
+    assert_eq!(ollama_parsed.len(), 1);
+    assert_eq!(ollama_parsed[0].id, "qwen3:8b");
+
+    // OpenAI-compatible `/v1/models` parser (LM Studio & vLLM).
+    let openai_json = r#"{"data":[{"id":"qwen2.5-coder-7b"},{"id":"deepseek-r1"}]}"#;
+    let openai_models = parse_openai_models_json(openai_json);
+    assert_eq!(openai_models.len(), 2);
+    assert_eq!(openai_models[1].id, "deepseek-r1");
+    assert!(parse_openai_models_json("{}").is_empty());
+
+    // OpenCode parser ignores error banners / sentences with spaces.
+    let opencode_out =
+        "Error: Unexpected error\nDatabase is not empty\nollama/qwen3:8b\nopenai/o3\n";
+    let opencode_models = parse_opencode_models(opencode_out);
+    assert_eq!(opencode_models.len(), 2);
+    assert_eq!(opencode_models[0].id, "ollama/qwen3:8b");
+
+    // Harness aliases & local server defaults.
+    assert_eq!(
+        HarnessKind::from_label("agy"),
+        Some(HarnessKind::Antigravity)
+    );
+    assert_eq!(
+        HarnessKind::from_label("vmstudio"),
+        Some(HarnessKind::Lmstudio)
+    );
+    assert_eq!(
+        HarnessKind::from_label("lm-studio"),
+        Some(HarnessKind::Lmstudio)
+    );
+    assert_eq!(HarnessKind::from_label("ollama"), Some(HarnessKind::Ollama));
+    assert_eq!(HarnessKind::from_label("vllm"), Some(HarnessKind::Vllm));
+    assert_eq!(
+        HarnessKind::from_label("claude-code"),
+        Some(HarnessKind::Claude)
+    );
+    assert_eq!(HarnessKind::from_label("cursor"), Some(HarnessKind::Cursor));
+    assert_eq!(HarnessKind::from_label("vscode"), Some(HarnessKind::Vscode));
+    assert_eq!(HarnessKind::from_label("code"), Some(HarnessKind::Vscode));
+    assert_eq!(
+        HarnessKind::from_label("opencode"),
+        Some(HarnessKind::Opencode)
+    );
+    assert_eq!(HarnessKind::from_label("custom"), Some(HarnessKind::Custom));
+    assert_eq!(
+        HarnessKind::from_label("sidecar"),
+        Some(HarnessKind::Sidecar)
+    );
+    assert_eq!(HarnessKind::from_label("unknown"), None);
+    assert!(HarnessKind::Ollama.is_local_server());
+    assert!(HarnessKind::Lmstudio.is_local_server());
+    assert!(HarnessKind::Vllm.is_local_server());
+    assert!(!HarnessKind::Codex.is_local_server());
+    assert_eq!(
+        HarnessKind::Ollama.default_endpoint(),
+        Some("http://127.0.0.1:11434")
+    );
+    assert_eq!(
+        HarnessKind::Lmstudio.default_endpoint(),
+        Some("http://127.0.0.1:1234")
+    );
+    assert_eq!(
+        HarnessKind::Vllm.default_endpoint(),
+        Some("http://127.0.0.1:8000")
+    );
+    assert_eq!(HarnessKind::Codex.default_endpoint(), None);
+
+    // Fallback catalog + formatting + HTTP error paths.
+    assert!(!fallback_catalog(HarnessKind::Antigravity).is_empty());
+    assert!(!fallback_catalog(HarnessKind::Codex).is_empty());
+    assert!(!fallback_catalog(HarnessKind::Claude).is_empty());
+    assert!(!fallback_catalog(HarnessKind::Cursor).is_empty());
+    assert!(http_get_body("https://example.com").is_err());
+
+    let sidecar_res = discover_models_for_harness(HarnessKind::Sidecar, None, None);
+    assert!(sidecar_res.models.is_empty());
+    assert!(format_models_list(&sidecar_res).contains("(none discovered)"));
+
+    let codex_res = discover_models_for_harness(HarnessKind::Codex, None, None);
+    let codex_fmt = format_models_list(&codex_res);
+    assert!(codex_fmt.contains("o3"));
+    assert!(codex_fmt.contains("[catalog]"));
+
+    // Unreachable local server returns empty list with helpful note.
+    let vllm_res = discover_models_for_harness(HarnessKind::Vllm, Some("http://127.0.0.1:1"), None);
+    assert!(vllm_res.models.is_empty());
+    assert!(vllm_res.note.unwrap_or_default().contains("vLLM"));
+
+    // Model prompt supports numbered selection, custom ID, empty-default, and name match.
+    let disc = ModelDiscoveryResult {
+        harness: "ollama".to_string(),
+        endpoint: Some("http://127.0.0.1:11434".to_string()),
+        models: vec![
+            ModelOption {
+                id: "qwen3:8b".to_string(),
+                label: "qwen3:8b".to_string(),
+                source: ModelSource::LiveHttp,
+            },
+            ModelOption {
+                id: "phi4:mini".to_string(),
+                label: "phi4:mini".to_string(),
+                source: ModelSource::LiveHttp,
+            },
+        ],
+        note: None,
+    };
+    let mut out = Vec::new();
+    assert_eq!(
+        prompt_model_from_discovery(&disc, &mut Cursor::new("2\n"), &mut out).expect("pick 2"),
+        Some("phi4:mini".to_string())
+    );
+    assert_eq!(
+        prompt_model_from_discovery(&disc, &mut Cursor::new("c\nmy-custom:q4\n"), &mut out)
+            .expect("custom"),
+        Some("my-custom:q4".to_string())
+    );
+    assert_eq!(
+        prompt_model_from_discovery(&disc, &mut Cursor::new("\n"), &mut out).expect("default"),
+        Some("qwen3:8b".to_string())
+    );
+    assert_eq!(
+        prompt_model_from_discovery(&disc, &mut Cursor::new("phi4:mini\n"), &mut out)
+            .expect("by name"),
+        Some("phi4:mini".to_string())
+    );
+    assert_eq!(
+        prompt_model_from_discovery(&sidecar_res, &mut Cursor::new(""), &mut out).expect("sidecar"),
+        None
+    );
+
+    // Separate harness + model wizard flow and `axL models` / `axL rm` CLI commands.
+    let tmp = TempDir::new("axl-models-wiz");
+    let home = tmp.path.join(".axl");
+    let proj = tmp.path.join("lang-app");
+    fs::create_dir_all(&proj).expect("mkdir proj");
+    let stop = AtomicBool::new(false);
+
+    let mut buf = Vec::new();
+    execute_command_with_home(
+        Command::Add {
+            path: Some(proj.clone()),
+            name: Some("lang-app".to_string()),
+            agent: None,
+            model: None,
+        },
+        None,
+        false,
+        &home,
+        &stop,
+        &mut buf,
+    )
+    .expect("add");
+
+    let mut reg = crate::registry::load_registry(&home).expect("load reg");
+    let mut wiz_out = Vec::new();
+    let updated = prompt_for_harness_and_model(
+        &mut reg,
+        "lang-app",
+        &home,
+        &mut Cursor::new("ollama\nhttp://127.0.0.1:1\nmy-local:q4\n"),
+        &mut wiz_out,
+    )
+    .expect("harness+model ollama");
+    assert_eq!(updated.agent_preset.as_deref(), Some("ollama"));
+    assert_eq!(updated.endpoint_url.as_deref(), Some("http://127.0.0.1:1"));
+    assert_eq!(updated.model.as_deref(), Some("my-local:q4"));
+
+    // Wizard `[h]`, `[w]`, `[t]`, and `d 1` project removal actions.
+    let mut out_h = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("lang-app"),
+        false,
+        &mut Cursor::new("h\ncodex\n1\n"),
+        &mut out_h,
+    )
+    .expect("wizard h");
+    assert!(String::from_utf8(out_h)
+        .expect("utf8")
+        .contains("Harness:  codex"));
+
+    let mut out_w = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("lang-app"),
+        false,
+        &mut Cursor::new("w\n"),
+        &mut out_w,
+    )
+    .expect("wizard w");
+    assert!(String::from_utf8(out_w)
+        .expect("utf8")
+        .contains("axL wrap --harness codex"));
+
+    let mut out_t = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("lang-app"),
+        false,
+        &mut Cursor::new("t\n"),
+        &mut out_t,
+    )
+    .expect("wizard t");
+    assert!(String::from_utf8(out_t).expect("utf8").contains("axL tui"));
+
+    let mut out_p = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("lang-app"),
+        false,
+        &mut Cursor::new("p\n\n"),
+        &mut out_p,
+    )
+    .expect("wizard p");
+    assert!(String::from_utf8(out_p)
+        .expect("utf8")
+        .contains("Select a project"));
+
+    let updated_lm = prompt_for_harness_and_model(
+        &mut reg,
+        "lang-app",
+        &home,
+        &mut Cursor::new("lmstudio\n\nlocal-m\n"),
+        &mut wiz_out,
+    )
+    .expect("harness+model lmstudio");
+    assert_eq!(
+        updated_lm.endpoint_url.as_deref(),
+        Some("http://127.0.0.1:1234")
+    );
+
+    let mut models_buf = Vec::new();
+    execute_command_with_home(
+        Command::Models {
+            harness: HarnessKind::Codex,
+            endpoint: None,
+        },
+        None,
+        false,
+        &home,
+        &stop,
+        &mut models_buf,
+    )
+    .expect("models cmd");
+    assert!(String::from_utf8(models_buf)
+        .expect("utf8")
+        .contains("Models for harness 'codex'"));
+
+    let mut rm_buf = Vec::new();
+    execute_command_with_home(
+        Command::Rm {
+            project: "lang-app".to_string(),
+        },
+        None,
+        false,
+        &home,
+        &stop,
+        &mut rm_buf,
+    )
+    .expect("rm cmd");
+    assert!(String::from_utf8(rm_buf)
+        .expect("utf8")
+        .contains("removed=lang-app"));
+
+    // Spin up a local loopback HTTP mock server to test live Ollama / LM Studio / vLLM discovery
+    // and non-200 HTTP error handling.
+    let spawn_mock_http = |status: &'static str, body: &'static str| -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                use std::io::{Read, Write};
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        format!("http://{addr}")
+    };
+
+    let ollama_ep = spawn_mock_http("200 OK", r#"{"models":[{"name":"qwen3:8b"}]}"#);
+    let ollama_live = discover_models_for_harness(HarnessKind::Ollama, Some(&ollama_ep), None);
+    assert_eq!(ollama_live.models.len(), 1);
+    assert_eq!(ollama_live.models[0].id, "qwen3:8b");
+
+    let empty_bin_early = tmp.path.join("empty-bins-early");
+    fs::create_dir_all(&empty_bin_early).expect("mkdir empty-bins-early");
+    let ollama_empty_ep = spawn_mock_http("200 OK", r#"{"models":[]}"#);
+    let ollama_empty = discover_models_for_harness(
+        HarnessKind::Ollama,
+        Some(&ollama_empty_ep),
+        Some(empty_bin_early.as_os_str()),
+    );
+    assert!(ollama_empty.models.is_empty());
+
+    let lm_empty_ep = spawn_mock_http("200 OK", r#"{"data":[]}"#);
+    let lm_empty = discover_models_for_harness(
+        HarnessKind::Lmstudio,
+        Some(&lm_empty_ep),
+        Some(empty_bin_early.as_os_str()),
+    );
+    assert!(lm_empty.models.is_empty());
+
+    let lm_ep = spawn_mock_http("200 OK", r#"{"data":[{"id":"local-coder-7b"}]}"#);
+    let lm_live = discover_models_for_harness(HarnessKind::Lmstudio, Some(&lm_ep), None);
+    assert_eq!(lm_live.models.len(), 1);
+    assert_eq!(lm_live.models[0].id, "local-coder-7b");
+
+    let err_ep = spawn_mock_http("500 Internal Server Error", "boom");
+    assert!(http_get_body(&format!("{err_ep}/v1/models")).is_err());
+
+    // Fake CLI scripts on a custom PATH exercise `run_cli_with_timeout` for agy, ollama, and opencode.
+    let bin_dir = tmp.path.join("fake-bins");
+    fs::create_dir_all(&bin_dir).expect("mkdir fake-bins");
+    let write_fake = |name: &str, body: &str| {
+        if cfg!(windows) {
+            fs::write(bin_dir.join(format!("{name}.cmd")), body).expect("write cmd");
+        } else {
+            let p = bin_dir.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}\n")).expect("write sh");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mut perms = fs::metadata(&p).expect("meta").permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(&p, perms).expect("chmod");
+            }
+        }
+    };
+    if cfg!(windows) {
+        write_fake("agy", "@echo off\r\necho Fetching available models...\r\necho gemini-helium-high\tGemini Helium (High)\r\n");
+        write_fake(
+            "ollama",
+            "@echo off\r\necho NAME ID SIZE MODIFIED\r\necho qwen3:8b abc 5GB now\r\n",
+        );
+        write_fake("opencode", "@echo off\r\necho ollama/qwen3:8b\r\n");
+    } else {
+        write_fake("agy", "echo 'Fetching available models...'; printf 'gemini-helium-high\\tGemini Helium (High)\\n'");
+        write_fake(
+            "ollama",
+            "echo 'NAME ID SIZE MODIFIED'; echo 'qwen3:8b abc 5GB now'",
+        );
+        write_fake("opencode", "echo 'ollama/qwen3:8b'");
+    }
+    let agy_live =
+        discover_models_for_harness(HarnessKind::Antigravity, None, Some(bin_dir.as_os_str()));
+    assert_eq!(agy_live.models.len(), 1);
+    assert_eq!(agy_live.models[0].id, "gemini-helium-high");
+
+    let oc_live =
+        discover_models_for_harness(HarnessKind::Opencode, None, Some(bin_dir.as_os_str()));
+    assert_eq!(oc_live.models.len(), 1);
+    assert_eq!(oc_live.models[0].id, "ollama/qwen3:8b");
+
+    let ollama_cli_live = discover_models_for_harness(
+        HarnessKind::Ollama,
+        Some("http://127.0.0.1:1"),
+        Some(bin_dir.as_os_str()),
+    );
+    assert_eq!(ollama_cli_live.models.len(), 1);
+    assert_eq!(ollama_cli_live.models[0].id, "qwen3:8b");
+
+    // Empty PATH falls back cleanly for antigravity, ollama, lmstudio, and opencode.
+    let empty_bin = tmp.path.join("empty-bins");
+    fs::create_dir_all(&empty_bin).expect("mkdir empty-bins");
+    let agy_fb =
+        discover_models_for_harness(HarnessKind::Antigravity, None, Some(empty_bin.as_os_str()));
+    assert!(agy_fb.note.is_some());
+    assert!(!agy_fb.models.is_empty());
+
+    let ollama_none = discover_models_for_harness(
+        HarnessKind::Ollama,
+        Some("http://127.0.0.1:1"),
+        Some(empty_bin.as_os_str()),
+    );
+    assert!(ollama_none.models.is_empty());
+    assert!(ollama_none.note.unwrap_or_default().contains("Ollama"));
+
+    let lm_none = discover_models_for_harness(
+        HarnessKind::Lmstudio,
+        Some("http://127.0.0.1:1"),
+        Some(empty_bin.as_os_str()),
+    );
+    assert!(lm_none.models.is_empty());
+    assert!(lm_none.note.unwrap_or_default().contains("LM Studio"));
+
+    let oc_fb =
+        discover_models_for_harness(HarnessKind::Opencode, None, Some(empty_bin.as_os_str()));
+    assert!(oc_fb.note.is_some());
+
+    // Fake CLI returning non-zero exit triggers graceful fallback in `run_cli_with_timeout`.
+    let fail_bin = tmp.path.join("fail-bins");
+    fs::create_dir_all(&fail_bin).expect("mkdir fail-bins");
+    if cfg!(windows) {
+        fs::write(fail_bin.join("agy.cmd"), "@echo off\r\nexit /B 1\r\n").expect("write agy fail");
+    } else {
+        let p = fail_bin.join("agy");
+        fs::write(&p, "#!/bin/sh\nexit 1\n").expect("write sh fail");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&p).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).expect("chmod");
+        }
+    }
+    let agy_err_fb =
+        discover_models_for_harness(HarnessKind::Antigravity, None, Some(fail_bin.as_os_str()));
+    assert!(agy_err_fb.note.is_some());
+
+    // `detect_installed_harnesses` + `format_detected_harnesses` tag local servers as `(local)`.
+    let detected_local = crate::wrap::detect_installed_harnesses(Some(bin_dir.as_os_str()));
+    assert!(crate::wrap::format_detected_harnesses(&detected_local).contains("(local)"));
+    assert!(crate::wrap::format_detected_harnesses(&detected_local).contains("ollama"));
+
+    // Timeout path kills and reaps a slow model-discovery CLI subprocess cleanly.
+    let slow_args: &[&str] = if cfg!(windows) {
+        &["-NoProfile", "-Command", "Start-Sleep -Seconds 5"]
+    } else {
+        &["5"]
+    };
+    let slow_prog = if cfg!(windows) { "powershell" } else { "sleep" };
+    assert!(crate::models::run_cli_with_limit(
+        slow_prog,
+        slow_args,
+        std::env::var_os("PATH").as_deref(),
+        std::time::Duration::from_millis(80),
+    )
+    .is_none());
+
+    // Also verify `parse_ollama_tags_json` rejects non-array `models` and `prompt_for_harness_and_model`
+    // accepts `vllm` with default endpoint and wizard `d <name>` removal.
+    assert!(parse_ollama_tags_json(r#"{"models":"nope"}"#).is_empty());
+    assert!(parse_openai_models_json(r#"{"data":[{"other":1}]}"#).is_empty());
+    let mut out_vllm = Vec::new();
+    let updated_vllm = prompt_for_harness_and_model(
+        &mut reg,
+        "lang-app",
+        &home,
+        &mut Cursor::new("vllm\n\nmy-vllm:7b\n"),
+        &mut out_vllm,
+    )
+    .expect("harness+model vllm");
+    assert_eq!(
+        updated_vllm.endpoint_url.as_deref(),
+        Some("http://127.0.0.1:8000")
+    );
+    let mut out_vllm_summary = Vec::new();
+    run_guided_wizard(
+        &home,
+        &proj,
+        Some("lang-app"),
+        true,
+        &mut Cursor::new(""),
+        &mut out_vllm_summary,
+    )
+    .expect("wizard endpoint summary");
+    assert!(String::from_utf8(out_vllm_summary)
+        .expect("utf8")
+        .contains("Endpoint: http://127.0.0.1:8000"));
+    let updated_num = prompt_for_harness_and_model(
+        &mut reg,
+        "lang-app",
+        &home,
+        &mut Cursor::new("10\n"),
+        &mut out_vllm,
+    )
+    .expect("harness by number sidecar");
+    assert_eq!(updated_num.agent_preset.as_deref(), Some("sidecar"));
+    assert!(fallback_catalog(HarnessKind::Custom).is_empty());
+    assert_eq!(ModelSource::LiveCli.label(), "live");
+    assert_eq!(ModelSource::LiveHttp.label(), "server");
+    assert_eq!(ModelSource::Catalog.label(), "catalog");
+    let ollama_default_ep = prompt_for_harness_and_model(
+        &mut reg,
+        "lang-app",
+        &home,
+        &mut Cursor::new("ollama\n\n1\n"),
+        &mut out_vllm,
+    )
+    .expect("ollama default endpoint");
+    assert_eq!(
+        ollama_default_ep.endpoint_url.as_deref(),
+        Some("http://127.0.0.1:11434")
+    );
+    let mut rm_name_reg = crate::registry::ProjectRegistry::default();
+    rm_name_reg.upsert(
+        crate::registry::ProjectEntry {
+            name: "keep".to_string(),
+            path: tmp.path.join("keep"),
+            config_path: None,
+            agent_preset: Some("codex".to_string()),
+            model: Some("o3".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    rm_name_reg.upsert(
+        crate::registry::ProjectEntry {
+            name: "dropme".to_string(),
+            path: tmp.path.join("dropme"),
+            config_path: None,
+            agent_preset: Some("codex".to_string()),
+            model: Some("o3".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        false,
+    );
+    let rm_name_home = tmp.path.join(".axl-rm-name");
+    crate::registry::save_registry(&rm_name_home, &rm_name_reg).expect("save rm_name_reg");
+    let mut out_rm_name = Vec::new();
+    run_guided_wizard(
+        &rm_name_home,
+        &proj,
+        None,
+        false,
+        &mut Cursor::new("d dropme\nq\n"),
+        &mut out_rm_name,
+    )
+    .expect("wizard remove by name");
+    assert!(String::from_utf8(out_rm_name)
+        .expect("utf8")
+        .contains("Removed project 'dropme'"));
+
+    // Malformed HTTP response and bad URL/host error paths.
+    let bad_http_ep = spawn_mock_http("200 OK", "");
+    let listener_raw = std::net::TcpListener::bind("127.0.0.1:0").expect("bind raw");
+    let raw_addr = listener_raw.local_addr().expect("raw addr");
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener_raw.accept() {
+            use std::io::Write;
+            let _ = s.write_all(b"not-http-at-all");
+        }
+    });
+    assert!(http_get_body(&format!("http://{raw_addr}")).is_err());
+    assert!(http_get_body("http://invalid..host..name:1/api").is_err());
+    assert!(parse_ollama_tags_json(&http_get_body(&bad_http_ep).unwrap_or_default()).is_empty());
+    assert!(parse_agy_models("no-tab-line\n").is_empty());
+    assert!(parse_agy_models("Error: failed\n").is_empty());
+    assert!(parse_ollama_list("NAME ID SIZE\n\n").is_empty());
+    assert!(parse_opencode_models("Error: nope\nDatabase empty\nline with spaces\n").is_empty());
+
+    // Prompt with empty model list leaves unset on Enter and accepts explicit ID.
+    let empty_disc = ModelDiscoveryResult {
+        harness: "vllm".to_string(),
+        endpoint: Some("http://127.0.0.1:8000".to_string()),
+        models: Vec::new(),
+        note: Some("offline".to_string()),
+    };
+    let mut empty_out = Vec::new();
+    assert_eq!(
+        prompt_model_from_discovery(&empty_disc, &mut Cursor::new("\n"), &mut empty_out)
+            .expect("empty enter"),
+        None
+    );
+    assert_eq!(
+        prompt_model_from_discovery(
+            &empty_disc,
+            &mut Cursor::new("my-vllm-model\n"),
+            &mut empty_out
+        )
+        .expect("empty custom"),
+        Some("my-vllm-model".to_string())
+    );
+    assert_eq!(
+        prompt_model_from_discovery(&disc, &mut Cursor::new("other-id\n"), &mut empty_out)
+            .expect("passthrough id"),
+        Some("other-id".to_string())
+    );
+
+    // Registry remove error + update_harness_selection error + wizard `d 1` & `p` flows.
+    assert!(reg.remove("nonexistent").is_err());
+    assert!(reg
+        .update_harness_selection("nonexistent", Some("codex".to_string()), None, None)
+        .is_err());
+    let mut rm_reg = crate::registry::ProjectRegistry::default();
+    rm_reg.upsert(
+        crate::registry::ProjectEntry {
+            name: "stale".to_string(),
+            path: proj.clone(),
+            config_path: None,
+            agent_preset: Some("codex".to_string()),
+            model: Some("o3".to_string()),
+            sandbox: Some("none".to_string()),
+            proxy_url: None,
+            endpoint_url: None,
+        },
+        true,
+    );
+    let rm_home = tmp.path.join(".axl-rm");
+    crate::registry::save_registry(&rm_home, &rm_reg).expect("save rm_reg");
+    let mut out_rm = Vec::new();
+    run_guided_wizard(
+        &rm_home,
+        &proj,
+        None,
+        false,
+        &mut Cursor::new("d 1\n1\n1\nq\n"),
+        &mut out_rm,
+    )
+    .expect("wizard remove project");
+    assert!(String::from_utf8(out_rm)
+        .expect("utf8")
+        .contains("Removed project 'stale'"));
 }

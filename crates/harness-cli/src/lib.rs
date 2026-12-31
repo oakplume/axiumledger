@@ -6,6 +6,7 @@ pub mod config;
 pub mod crypto;
 pub mod doctor;
 pub mod manifest;
+pub mod models;
 pub mod pregate;
 pub mod registry;
 pub mod supervisor;
@@ -41,6 +42,7 @@ use crate::crypto::{
 };
 use crate::doctor::{run_doctor, run_new_run};
 use crate::manifest::{collect_hardened_spec_manifest, hash_spec_manifest, load_dag_file};
+use crate::models::{discover_models_for_harness, format_models_list};
 use crate::pregate::{
     load_typed_artifact, pregate_json_schema, render_summary_from_files,
     run_deterministic_pre_audit, PreAuditConfig,
@@ -628,6 +630,20 @@ pub enum Command {
         /// Session ID printed by `axL ps`.
         session: String,
     },
+    /// List models actually available inside a specific harness (cloud CLI or local server).
+    Models {
+        /// Harness to query (`antigravity`, `codex`, `claude`, `opencode`, `ollama`, `lmstudio`, `vllm`).
+        #[arg(long, value_enum, default_value_t = HarnessKind::Antigravity)]
+        harness: HarnessKind,
+        /// Optional endpoint override for local model servers (`ollama`, `lmstudio`, `vllm`).
+        #[arg(long)]
+        endpoint: Option<String>,
+    },
+    /// Remove a registered project entry from `~/.axl/projects.json`.
+    Rm {
+        /// Registered project name or exact path.
+        project: String,
+    },
     /// Open the `btm`-style single-terminal dashboard combining velocity, pipeline, streams, and prompt.
     Tui {
         /// Render a single frame and exit (ideal for scripting/CI).
@@ -731,6 +747,8 @@ where
             | Command::Install { .. }
             | Command::Ps
             | Command::Stop { .. }
+            | Command::Models { .. }
+            | Command::Rm { .. }
     ) {
         None
     } else if let Some(found) = discover_config(cli.config.as_deref(), &cwd)? {
@@ -883,6 +901,7 @@ pub(crate) fn execute_command_with_home<W: Write>(
                         model: None,
                         sandbox: Some("none".to_string()),
                         proxy_url: None,
+                        endpoint_url: None,
                     },
                     true,
                 );
@@ -1648,6 +1667,7 @@ pub(crate) fn execute_command_with_home<W: Write>(
                     model,
                     sandbox: Some("none".to_string()),
                     proxy_url: None,
+                    endpoint_url: None,
                 },
                 true,
             );
@@ -1785,6 +1805,21 @@ pub(crate) fn execute_command_with_home<W: Write>(
                 out,
                 &format!("stopped={} status={}", stopped.id, stopped.status),
             )
+        }
+        Command::Models { harness, endpoint } => {
+            let result = discover_models_for_harness(
+                harness,
+                endpoint.as_deref(),
+                std::env::var_os("PATH").as_deref(),
+            );
+            write!(out, "{}", format_models_list(&result))?;
+            Ok(())
+        }
+        Command::Rm { project } => {
+            let mut registry = load_registry(axl_home)?;
+            let removed = registry.remove(&project)?;
+            save_registry(axl_home, &registry)?;
+            write_line(out, &format!("removed={}", removed.name))
         }
         Command::Tui { once, plain } => {
             let stdin = io::stdin();

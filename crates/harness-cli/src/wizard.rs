@@ -1,5 +1,5 @@
 //! Zero-flag interactive guided wizard (`axL`) and state-aware `axL next` assistant,
-//! modeled after `firebase` and `create-next-app`.
+//! with separate harness selection and harness-scoped model selection (cloud & local servers).
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -8,19 +8,25 @@ use ledger_core::WorkflowPhase;
 use ledgerd::LedgerClient;
 
 use crate::config::discover_config;
+use crate::models::{discover_models_for_harness, ModelDiscoveryResult};
 use crate::registry::{
     derive_project_name, load_registry, save_registry, ProjectEntry, ProjectRegistry,
 };
-use crate::wrap::{detect_installed_harnesses, format_detected_harnesses};
+use crate::wrap::{detect_installed_harnesses, format_detected_harnesses, HarnessKind};
 use crate::CliError;
 
-/// Agent/model choices presented in the guided first-run wizard.
-pub const AGENT_CHOICES: &[(&str, &str, &str)] = &[
-    ("1", "antigravity", "gemini-4-neon"),
-    ("2", "codex", "codex-default"),
-    ("3", "claude", "claude-default"),
-    ("4", "opencode", "local-default"),
-    ("5", "sidecar", "none"),
+/// Ordered harness choices presented in Step 1 of harness/model configuration.
+pub const HARNESS_CHOICES: &[HarnessKind] = &[
+    HarnessKind::Antigravity,
+    HarnessKind::Codex,
+    HarnessKind::Claude,
+    HarnessKind::Opencode,
+    HarnessKind::Ollama,
+    HarnessKind::Lmstudio,
+    HarnessKind::Vllm,
+    HarnessKind::Cursor,
+    HarnessKind::Vscode,
+    HarnessKind::Sidecar,
 ];
 
 /// Recommended next-step guidance computed deterministically from the ledger phase.
@@ -128,7 +134,7 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
     )?;
     writeln!(out, "----------------------------------------")?;
 
-    let active_entry = if let Some(sel) = project_selector {
+    let mut chosen = if let Some(sel) = project_selector {
         let selected = registry.set_active(sel)?.clone();
         save_registry(axl_home, &registry)?;
         selected
@@ -138,9 +144,8 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
         prompt_for_project(&mut registry, cwd, axl_home, reader, out)?
     };
 
-    let mut chosen = active_entry;
     if chosen.agent_preset.is_none() && !non_interactive {
-        chosen = prompt_for_agent(&mut registry, &chosen.name, axl_home, reader, out)?;
+        chosen = prompt_for_harness_and_model(&mut registry, &chosen.name, axl_home, reader, out)?;
     }
 
     let cfg = match chosen.config_path.as_deref() {
@@ -156,6 +161,84 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
             _ => None,
         });
 
+    print_project_summary(&registry, &chosen, live_phase, out)?;
+
+    if !non_interactive {
+        writeln!(out, "\nActions:")?;
+        writeln!(
+            out,
+            "  [Enter] Keep plan ({})",
+            recommend_next_step(live_phase).suggested_command
+        )?;
+        writeln!(
+            out,
+            "  [h]     Change harness & model (antigravity, codex, opencode, ollama, lmstudio, vllm...)"
+        )?;
+        writeln!(out, "  [p]     Switch / add / remove project")?;
+        writeln!(out, "  [w]     Launch wrapped harness command hint")?;
+        writeln!(out, "  [t]     Open `axL tui` hint")?;
+        writeln!(out, "  [q]     Quit")?;
+        write!(out, "  (or paste a goal / drag-and-drop file path): ")?;
+        out.flush()?;
+        let response = read_line_trimmed(reader)?;
+        match response.to_ascii_lowercase().as_str() {
+            "" | "q" => {}
+            "h" => {
+                let updated = prompt_for_harness_and_model(
+                    &mut registry,
+                    &chosen.name,
+                    axl_home,
+                    reader,
+                    out,
+                )?;
+                print_project_summary(&registry, &updated, live_phase, out)?;
+            }
+            "p" => {
+                let switched = prompt_for_project(&mut registry, cwd, axl_home, reader, out)?;
+                print_project_summary(&registry, &switched, live_phase, out)?;
+            }
+            "w" => {
+                let h = chosen.agent_preset.as_deref().unwrap_or("codex");
+                let model_flag = chosen
+                    .model
+                    .as_deref()
+                    .map(|m| format!(" --model {m}"))
+                    .unwrap_or_default();
+                writeln!(out, "Run `axL wrap --harness {h}{model_flag}` to launch.")?;
+            }
+            "t" => {
+                writeln!(out, "Run `axL tui` to open the live dashboard.")?;
+            }
+            _ => {
+                let normalized = normalize_dragged_path(&response);
+                if Path::new(&normalized).is_file() {
+                    writeln!(out, "Selected artifact: {normalized}")?;
+                    writeln!(
+                        out,
+                        "Run `{}` to apply it.",
+                        command_for_artifact(live_phase, &normalized)
+                    )?;
+                } else {
+                    writeln!(out, "Captured note: {normalized}")?;
+                    writeln!(
+                        out,
+                        "Run `{}` when ready.",
+                        recommend_next_step(live_phase).suggested_command
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn print_project_summary<W: Write>(
+    registry: &ProjectRegistry,
+    chosen: &ProjectEntry,
+    live_phase: Option<WorkflowPhase>,
+    out: &mut W,
+) -> Result<(), CliError> {
     let rec = recommend_next_step(live_phase);
     let pos_label = registry
         .active_position()
@@ -164,18 +247,25 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
 
     writeln!(
         out,
-        "\nProject: {}{pos_label} ({})",
+        "\nProject:  {}{pos_label} ({})",
         chosen.name,
         chosen.path.display()
     )?;
     writeln!(
         out,
-        "Agent:   {} (model: {})",
-        chosen.agent_preset.as_deref().unwrap_or("unset"),
-        chosen.model.as_deref().unwrap_or("-")
+        "Harness:  {}",
+        chosen.agent_preset.as_deref().unwrap_or("unset")
     )?;
-    writeln!(out, "Stage:   {}", rec.stage_label)?;
-    writeln!(out, "Status:  {}", rec.summary)?;
+    writeln!(
+        out,
+        "Model:    {}",
+        chosen.model.as_deref().unwrap_or("(unset)")
+    )?;
+    if let Some(ep) = &chosen.endpoint_url {
+        writeln!(out, "Endpoint: {ep}")?;
+    }
+    writeln!(out, "Stage:    {}", rec.stage_label)?;
+    writeln!(out, "Status:   {}", rec.summary)?;
     writeln!(out, "\nNext Step: {}", rec.prompt)?;
     writeln!(out, "  Suggested: {}", rec.suggested_command)?;
 
@@ -184,30 +274,6 @@ pub fn run_guided_wizard<R: BufRead, W: Write>(
         writeln!(out, "\nDetected local harnesses:")?;
         write!(out, "{}", format_detected_harnesses(&detected))?;
     }
-
-    if !non_interactive {
-        write!(
-            out,
-            "\nPress Enter to keep this plan, or paste a goal/file path (q to exit): "
-        )?;
-        out.flush()?;
-        let response = read_line_trimmed(reader)?;
-        if !response.is_empty() && !response.eq_ignore_ascii_case("q") {
-            let normalized = normalize_dragged_path(&response);
-            if Path::new(&normalized).is_file() {
-                writeln!(out, "Selected artifact: {normalized}")?;
-                writeln!(
-                    out,
-                    "Run `{}` to apply it.",
-                    command_for_artifact(live_phase, &normalized)
-                )?;
-            } else {
-                writeln!(out, "Captured note: {normalized}")?;
-                writeln!(out, "Run `{}` when ready.", rec.suggested_command)?;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -232,6 +298,7 @@ fn ensure_project_for_cwd(
         model: None,
         sandbox: Some("none".to_string()),
         proxy_url: None,
+        endpoint_url: None,
     };
     registry.upsert(entry.clone(), true);
     save_registry(axl_home, registry)?;
@@ -255,7 +322,10 @@ fn prompt_for_project<R: BufRead, W: Write>(
         return Ok(entry);
     }
 
-    writeln!(out, "Select a project (Enter for active, or 'a' to add):")?;
+    writeln!(
+        out,
+        "Select a project (Enter for active, 'a' to add, 'd <num>' to remove):"
+    )?;
     for (idx, p) in registry.projects.iter().enumerate() {
         let marker = if registry.active.as_deref() == Some(p.name.as_str()) {
             "*"
@@ -276,6 +346,18 @@ fn prompt_for_project<R: BufRead, W: Write>(
     if input.is_empty() {
         return ensure_project_for_cwd(registry, cwd, axl_home);
     }
+    if let Some(target) = input.strip_prefix("d ").map(str::trim) {
+        let sel = match target.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= registry.projects.len() => {
+                registry.projects[n - 1].name.clone()
+            }
+            _ => target.to_string(),
+        };
+        let removed = registry.remove(&sel)?;
+        save_registry(axl_home, registry)?;
+        writeln!(out, "Removed project '{}'.", removed.name)?;
+        return ensure_project_for_cwd(registry, cwd, axl_home);
+    }
     if input.eq_ignore_ascii_case("a") {
         write!(out, "Project path (Enter for {}): ", cwd.display())?;
         out.flush()?;
@@ -294,6 +376,7 @@ fn prompt_for_project<R: BufRead, W: Write>(
             model: None,
             sandbox: Some("none".to_string()),
             proxy_url: None,
+            endpoint_url: None,
         };
         registry.upsert(entry.clone(), true);
         save_registry(axl_home, registry)?;
@@ -312,38 +395,149 @@ fn prompt_for_project<R: BufRead, W: Write>(
     Ok(chosen)
 }
 
-fn prompt_for_agent<R: BufRead, W: Write>(
+/// Separate two-step harness selection followed by harness-scoped model selection.
+pub fn prompt_for_harness_and_model<R: BufRead, W: Write>(
     registry: &mut ProjectRegistry,
     project_name: &str,
     axl_home: &Path,
     reader: &mut R,
     out: &mut W,
 ) -> Result<ProjectEntry, CliError> {
-    writeln!(
-        out,
-        "\nPick your default agent & model for '{project_name}':"
-    )?;
-    for (num, agent, model) in AGENT_CHOICES {
-        writeln!(out, "  [{num}] {agent:<12} ({model})")?;
+    let path_env = std::env::var_os("PATH");
+    let installed = detect_installed_harnesses(path_env.as_deref());
+
+    // Step 1: Pick harness only (completely separate from model).
+    writeln!(out, "\nStep 1 — Pick harness for '{project_name}':")?;
+    for (idx, kind) in HARNESS_CHOICES.iter().enumerate() {
+        let tag = if kind.is_local_server() {
+            "local server"
+        } else if kind.is_gui() {
+            "gui"
+        } else if *kind == HarnessKind::Sidecar {
+            "no llm"
+        } else {
+            "cli"
+        };
+        let status = if installed.iter().any(|d| d.kind == *kind) {
+            " [installed]"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "  [{:>2}] {:<12} ({tag}){status}",
+            idx + 1,
+            kind.as_str()
+        )?;
     }
-    write!(out, "Choice [1]: ")?;
+    write!(out, "Harness [1]: ")?;
     out.flush()?;
-    let pick = read_line_trimmed(reader)?;
-    let (_, agent, model) = AGENT_CHOICES
-        .iter()
-        .find(|(num, name, _)| *num == pick || name.eq_ignore_ascii_case(&pick))
-        .copied()
-        .unwrap_or(AGENT_CHOICES[0]);
-    registry.update_agent_defaults(
+    let harness_pick = read_line_trimmed(reader)?;
+    let harness = if let Ok(num) = harness_pick.parse::<usize>() {
+        HARNESS_CHOICES
+            .get(num.saturating_sub(1))
+            .copied()
+            .unwrap_or(HarnessKind::Antigravity)
+    } else {
+        HarnessKind::from_label(&harness_pick).unwrap_or(HarnessKind::Antigravity)
+    };
+
+    // Step 2: Optional local server endpoint for Ollama / LM Studio / vLLM.
+    let endpoint_url = if let Some(default_ep) = harness.default_endpoint() {
+        write!(out, "Server endpoint [{default_ep}]: ")?;
+        out.flush()?;
+        let raw_ep = read_line_trimmed(reader)?;
+        if raw_ep.is_empty() {
+            Some(default_ep.to_string())
+        } else {
+            Some(raw_ep)
+        }
+    } else {
+        None
+    };
+
+    // Step 3: Query models available specifically in the chosen harness.
+    let discovery =
+        discover_models_for_harness(harness, endpoint_url.as_deref(), path_env.as_deref());
+    let chosen_model = prompt_model_from_discovery(&discovery, reader, out)?;
+
+    registry.update_harness_selection(
         project_name,
-        Some(agent.to_string()),
-        Some(model.to_string()),
+        Some(harness.as_str().to_string()),
+        chosen_model,
+        endpoint_url,
     )?;
     save_registry(axl_home, registry)?;
     registry
         .find(project_name)
         .cloned()
         .ok_or_else(|| CliError::InvalidArgument(format!("unknown project '{project_name}'")))
+}
+
+/// Prompts the user to pick a model strictly from `discovery.models` (or explicit custom ID).
+pub(crate) fn prompt_model_from_discovery<R: BufRead, W: Write>(
+    discovery: &ModelDiscoveryResult,
+    reader: &mut R,
+    out: &mut W,
+) -> Result<Option<String>, CliError> {
+    if discovery.harness == HarnessKind::Sidecar.as_str() {
+        return Ok(None);
+    }
+
+    writeln!(
+        out,
+        "\nStep 2 — Pick a model available in '{}':",
+        discovery.harness
+    )?;
+    if let Some(note) = &discovery.note {
+        writeln!(out, "  Note: {note}")?;
+    }
+    if discovery.models.is_empty() {
+        write!(
+            out,
+            "  No models auto-discovered. Enter model ID (or press Enter to leave unset): "
+        )?;
+        out.flush()?;
+        let raw = read_line_trimmed(reader)?;
+        return Ok((!raw.is_empty()).then_some(raw));
+    }
+
+    for (idx, m) in discovery.models.iter().enumerate() {
+        writeln!(
+            out,
+            "  [{:>2}] {} — {} [{}]",
+            idx + 1,
+            m.id,
+            m.label,
+            m.source.label()
+        )?;
+    }
+    writeln!(out, "  [ c] Custom model ID")?;
+    write!(out, "Model [1]: ")?;
+    out.flush()?;
+    let pick = read_line_trimmed(reader)?;
+    if pick.eq_ignore_ascii_case("c") {
+        write!(out, "Custom model ID: ")?;
+        out.flush()?;
+        let custom = read_line_trimmed(reader)?;
+        return Ok((!custom.is_empty()).then_some(custom));
+    }
+    if pick.is_empty() {
+        return Ok(Some(discovery.models[0].id.clone()));
+    }
+    if let Ok(num) = pick.parse::<usize>() {
+        if let Some(item) = discovery.models.get(num.saturating_sub(1)) {
+            return Ok(Some(item.id.clone()));
+        }
+    }
+    if let Some(found) = discovery
+        .models
+        .iter()
+        .find(|m| m.id.eq_ignore_ascii_case(&pick) || m.label.eq_ignore_ascii_case(&pick))
+    {
+        return Ok(Some(found.id.clone()));
+    }
+    Ok(Some(pick))
 }
 
 pub(crate) fn command_for_artifact(phase: Option<WorkflowPhase>, path: &str) -> String {
